@@ -2,10 +2,15 @@
  * All credentials are synthetic; fetch is blocked unless explicitly mocked.
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
 import { test, beforeEach, afterEach, after } from "node:test";
 import { loadWorker, memoryKV } from "./test-helpers.mjs";
 import { formatCheckinReport } from "../src/tg.js";
 import { adapters } from "../src/adapters/index.js";
+import { channelExecutionFingerprint } from "../src/channel-execution.js";
+import { applyChannelResult } from "../src/channel-state.js";
+import { selectRunnerChannels } from "../src/channel-capabilities.js";
 
 const nativeFetch = globalThis.fetch;
 const blockedFetch = async () => assert.fail("Unexpected outbound request: test must mock fetch");
@@ -54,6 +59,185 @@ const apiCall = (env, path, body) => worker.fetch(new Request(`${fakeHub}${path}
   method: "POST", headers: { "Content-Type": "application/json", "X-Access-Password": fakePassword },
   body: JSON.stringify(body),
 }), env);
+const channelSnapshot = async (env, bound = true) => {
+  const response = await worker.fetch(new Request(`${fakeHub}/api/kv/channels${bound ? "?execution=checkin" : ""}`, {
+    headers: { "X-Access-Password": env.ACCESS_PASSWORD },
+  }), env);
+  assert.equal(response.status, 200);
+  return (await response.json()).channels[0];
+};
+
+test("executor snapshots bind identity, credentials and options without changing ordinary reads or KV", async () => {
+  const current = { ...channel(), id: "snapshot-id" }, env = makeEnv([current]);
+  assert.deepEqual(await channelSnapshot(env, false), current);
+  const first = await channelSnapshot(env), second = await channelSnapshot(env);
+  assert.match(first.executionContext.id, /^[a-f\d-]{36}$/i);
+  assert.match(first.executionContext.fingerprint, /^[a-f\d]{64}$/);
+  assert.equal(first.executionContext.fingerprint, await channelExecutionFingerprint(current));
+  assert.notEqual(first.executionContext.id, second.executionContext.id);
+  assert.equal(first.executionContext.fingerprint, second.executionContext.fingerprint);
+  assert.deepEqual(env.CHECKIN_KV.read("channels"), [current]);
+  assert.equal(env.CHECKIN_KV.writes.length, 0);
+});
+
+test("bound callbacks reject account or execution-option edits made after snapshot creation", async () => {
+  for (const patch of [{ auth: { token: "user-edited" } }, { options: { runner: "gha_browser" } }, { options: { retryCount: 0 } }]) {
+    const env = makeEnv(), snapshot = await channelSnapshot(env);
+    const updated = { ...env.CHECKIN_KV.read("channels")[0], ...patch };
+    await env.CHECKIN_KV.put("channels", JSON.stringify([updated]));
+    const writes = env.CHECKIN_KV.writes.length;
+    const response = await callback(env, [failure({ ok: true, executionContext: snapshot.executionContext })]);
+    assert.equal((await response.json()).ignored, 1);
+    assert.deepEqual(env.CHECKIN_KV.read("channels"), [updated]);
+    assert.equal(env.CHECKIN_KV.writes.length, writes);
+  }
+});
+
+test("callbacks for removed channels and malformed entries cannot replace a newer report or notify", async () => {
+  const env = makeEnv([]), lastRun = { marker: "newer report" };
+  await env.CHECKIN_KV.put("last_run", JSON.stringify(lastRun));
+  const writes = env.CHECKIN_KV.writes.length;
+  const response = await callback(env, [failure(), null, "invalid entry"]);
+  const data = await response.json();
+  assert.equal(data.merged, 0);
+  assert.equal(data.ignored, 3);
+  assert.deepEqual(env.CHECKIN_KV.read("last_run"), lastRun);
+  assert.equal(env.CHECKIN_KV.writes.length, writes);
+});
+
+test("malformed, future and previous Shanghai-day execution snapshots are ignored", async t => {
+  const at = Date.parse("2026-11-29T08:30:00+08:00");
+  t.mock.method(Date, "now", () => at);
+  const env = makeEnv(), snapshot = await channelSnapshot(env), context = snapshot.executionContext;
+  for (const invalid of [{}, { ...context, id: "invalid" }, { ...context, fingerprint: "private-value" },
+    { ...context, at: at + 1 }, { ...context, at: at - 86400000 }]) {
+    const response = await callback(env, [failure({ ok: true, executionContext: invalid })]);
+    assert.equal((await response.json()).ignored, 1);
+  }
+  assert.equal(env.CHECKIN_KV.writes.length, 0);
+});
+
+test("same execution can finalize its pending token rotation but a completed callback is idempotent", async t => {
+  let clock = Date.parse("2026-11-29T08:30:00+08:00");
+  t.mock.method(Date, "now", () => clock);
+  const env = makeEnv(), snapshot = await channelSnapshot(env), executionContext = snapshot.executionContext;
+  mockWorkerOutbound(env);
+  clock += 1000;
+  const pending = failure({ pending: true, executionContext, newTokens: { accessToken: "rotated-in-execution", userId: 42 } });
+  assert.equal((await (await callback(env, [pending])).json()).merged, 1);
+  const rotated = env.CHECKIN_KV.read("channels")[0];
+  assert.equal(rotated.auth.token, "rotated-in-execution");
+  assert.notEqual(rotated.lastResult.execution.savedFingerprint, executionContext.fingerprint);
+  clock += 1000;
+  const terminal = { ...pending, pending: false, needsBrowser: false, message: "browser dispatch failed" };
+  assert.equal((await (await callback(env, [terminal])).json()).merged, 1);
+  const finished = env.CHECKIN_KV.read("channels")[0], writes = env.CHECKIN_KV.writes.length;
+  assert.equal(finished.lastResult.pending, false);
+  clock += 1000;
+  assert.equal((await (await callback(env, [terminal])).json()).ignored, 1);
+  assert.deepEqual(env.CHECKIN_KV.read("channels"), [finished]);
+  assert.equal(env.CHECKIN_KV.writes.length, writes);
+});
+
+test("new terminal results supersede an older executor, including after balance queries", async t => {
+  const at = Date.parse("2026-11-29T08:30:00+08:00");
+  t.mock.method(Date, "now", () => at);
+  for (const mode of ["terminal-failure", "success-then-balance", "failure-then-balance"]) {
+    const env = makeEnv(), snapshot = await channelSnapshot(env);
+    let updated = applyChannelResult(snapshot, { ok: mode === "success-then-balance" }, { at: at + 1000 });
+    delete updated.executionContext;
+    if (mode.endsWith("then-balance")) updated = applyChannelResult(updated, { ok: true }, { action: "me", at: at + 2000 });
+    await env.CHECKIN_KV.put("channels", JSON.stringify([updated]));
+    const writes = env.CHECKIN_KV.writes.length;
+    const response = await callback(env, [failure({ ok: true, executionContext: snapshot.executionContext })]);
+    assert.equal((await response.json()).ignored, 1);
+    assert.deepEqual(env.CHECKIN_KV.read("channels"), [updated]);
+    assert.equal(env.CHECKIN_KV.writes.length, writes);
+  }
+});
+
+test("balance queries retain pending token rotation and same-millisecond terminal receipts", async t => {
+  let clock = Date.parse("2026-11-29T08:30:00+08:00");
+  t.mock.method(Date, "now", () => clock);
+  for (const ok of [false, true]) {
+    const env = makeEnv(), snapshot = await channelSnapshot(env), executionContext = snapshot.executionContext;
+    mockWorkerOutbound(env);
+    const pending = failure({ pending: true, executionContext, newTokens: { accessToken: "fixture-rotated-token" } });
+    assert.equal((await (await callback(env, [pending])).json()).merged, 1);
+    let current = applyChannelResult(env.CHECKIN_KV.read("channels")[0], { ok: true }, { action: "me", at: clock });
+    await env.CHECKIN_KV.put("channels", JSON.stringify([current]));
+    const terminal = { ...pending, ok, pending: false, needsBrowser: false, message: "finished" };
+    assert.equal((await (await callback(env, [terminal])).json()).merged, 1);
+    current = applyChannelResult(env.CHECKIN_KV.read("channels")[0], { ok: true }, { action: "me", at: clock });
+    await env.CHECKIN_KV.put("channels", JSON.stringify([current]));
+    const writes = env.CHECKIN_KV.writes.length;
+    assert.equal(current.lastCheckinAttempt.ok, ok);
+    assert.equal(current.lastCheckinAttempt.execution.id, executionContext.id);
+    assert.equal((await (await callback(env, [terminal])).json()).ignored, 1);
+    assert.equal(env.CHECKIN_KV.writes.length, writes);
+    clock += 1000;
+  }
+});
+
+test("duplicate terminal callbacks are ignored even in the snapshot's exact millisecond", async t => {
+  t.mock.method(Date, "now", () => Date.parse("2026-11-29T08:30:00+08:00"));
+  const env = makeEnv(), snapshot = await channelSnapshot(env);
+  mockWorkerOutbound(env);
+  const result = { name: snapshot.name, ok: true, executionContext: snapshot.executionContext };
+  assert.equal((await (await callback(env, [result])).json()).merged, 1);
+  const writes = env.CHECKIN_KV.writes.length;
+  assert.equal((await (await callback(env, [result])).json()).ignored, 1);
+  assert.equal(env.CHECKIN_KV.writes.length, writes);
+});
+
+test("execution binding is rechecked after a callback's queue write interleaves with a configuration edit", async t => {
+  t.mock.method(Date, "now", () => Date.parse("2026-11-29T08:30:00+08:00"));
+  const env = makeEnv([channel("Future API", "newapi", "worker")]), snapshot = await channelSnapshot(env);
+  const put = env.CHECKIN_KV.put;
+  env.CHECKIN_KV.put = async (key, value, options) => {
+    await put(key, value, options);
+    if (key.startsWith("checkin_retry:")) {
+      const channels = env.CHECKIN_KV.read("channels");
+      channels[0].options.runner = "gha_browser";
+      await put("channels", JSON.stringify(channels));
+    }
+  };
+  const result = failure({ needsBrowser: false, retryable: true, deferRetry: true,
+    diagnostic: { code: "UPSTREAM_ERROR", stage: "login", httpStatus: 503 }, executionContext: snapshot.executionContext });
+  const response = await callback(env, [result]);
+  assert.equal((await response.json()).ignored, 1);
+  assert.equal(env.CHECKIN_KV.read("channels")[0].options.runner, "gha_browser");
+  assert.equal(env.CHECKIN_KV.read("channels")[0].lastResult, undefined);
+  assert.equal(env.CHECKIN_KV.read("last_run"), null);
+});
+
+test("normal KV saves preserve a confirmed check-in marker and discard transient snapshot metadata", async () => {
+  const env = makeEnv(), snapshot = await channelSnapshot(env);
+  const current = applyChannelResult(snapshot, { ok: true });
+  const response = await apiCall(env, "/api/kv/channels", { channels: [current] });
+  assert.equal(response.status, 200);
+  assert.deepEqual(env.CHECKIN_KV.read("channels")[0].lastCheckinResult, current.lastCheckinResult);
+  assert.deepEqual(env.CHECKIN_KV.read("channels")[0].lastCheckinAttempt, current.lastCheckinAttempt);
+  assert.equal(env.CHECKIN_KV.read("channels")[0].executionContext, undefined);
+});
+
+test("stale callbacks cannot apply to a reused channel name with a different type, URL or ID", async () => {
+  const current = { ...channel(), id: "current-id" };
+  for (const identity of [{ type: "sub2api" }, { baseUrl: "https://old.invalid" }, { channelId: "deleted-id" }]) {
+    const env = makeEnv([current]);
+    const response = await callback(env, [failure({ ok: true, ...identity })]);
+    const data = await response.json();
+    assert.equal(data.merged, 0);
+    assert.equal(data.ignored, 1);
+    assert.deepEqual(env.CHECKIN_KV.read("channels"), [current]);
+    assert.equal(env.CHECKIN_KV.writes.length, 0);
+  }
+  const disabled = { ...current, enabled: false };
+  const env = makeEnv([disabled]);
+  assert.equal((await (await callback(env, [failure({ ok: true })])).json()).ignored, 1);
+  assert.deepEqual(env.CHECKIN_KV.read("channels"), [disabled]);
+  assert.equal(env.CHECKIN_KV.writes.length, 0);
+});
 function mockWorkerOutbound(env, { githubStatus = 204, onDispatch = async () => {} } = {}) {
   const calls = [], messages = [];
   globalThis.fetch = async (url, init = {}) => {
@@ -75,6 +259,32 @@ function mockWorkerOutbound(env, { githubStatus = 204, onDispatch = async () => 
   };
   return { calls, messages };
 }
+
+test("workflow queues multiple dispatches instead of replacing a pending browser run", () => {
+  const workflow = fs.readFileSync(new URL("../.github/workflows/checkin.yml", import.meta.url), "utf8");
+  const concurrency = workflow.match(/^concurrency:\r?\n((?:[ \t]+[^\r\n]*\r?\n|\r?\n)*)/m)?.[1];
+  assert.ok(concurrency, "workflow must preserve the shared check-in queue");
+  assert.match(concurrency, /^  group: checkin\s*$/m);
+  assert.match(concurrency, /^  cancel-in-progress: false\s*$/m);
+  assert.match(concurrency, /^  queue: max\s*$/m);
+});
+
+test("manual and repository dispatches run only their selected executor jobs", () => {
+  const workflow = fs.readFileSync(new URL("../.github/workflows/checkin.yml", import.meta.url), "utf8");
+  const condition = name => {
+    const block = workflow.match(new RegExp(`^  ${name}:\\r?\\n    if: \\$\\{\\{ (.*) \\}\\}`, "m"));
+    assert.ok(block, `${name} job condition must be tested`);
+    return block[1];
+  };
+  const conditions = [condition("api"), condition("browser")];
+  for (const event of ["repository_dispatch", "workflow_dispatch"]) {
+    for (const [selected, expected] of [["gha_api", [true, false]], ["gha_browser", [false, true]], ["gha_api,gha_browser", [true, true]]]) {
+      const context = { github: { event_name: event, event: { client_payload: { runners: selected.split(",") } } },
+        inputs: { runners: selected }, always: () => true, contains: (value, needle) => !!value?.includes(needle) };
+      assert.deepEqual(conditions.map(expression => vm.runInNewContext(expression, context)), expected, `${event}: ${selected}`);
+    }
+  }
+});
 
 test("runOne preserves refreshed tokens, retry metadata, quota and lottery without another HTTP retry", async () => {
   const tokens = { accessToken: "mock-access", userId: "42", authSession: "" };
@@ -102,11 +312,23 @@ test("runOne preserves refreshed tokens, retry metadata, quota and lottery witho
   }
 });
 
+test("HTTP executor echoes the original execution snapshot on success and early failures", async () => {
+  const env = makeEnv(), snapshot = await channelSnapshot(env);
+  for (const mode of ["success", "exception", "no-waf"]) {
+    const result = await runOne({ ...snapshot, name: "offline-no-waf-snapshot" }, mode === "no-waf" ? "gha_browser" : "gha_api", async () => {
+      if (mode === "exception") throw new Error("mock network error");
+      return { ok: true, tokens: { accessToken: "rotated" } };
+    });
+    assert.deepEqual(result.executionContext, snapshot.executionContext);
+    assert.equal(result.ok, mode === "success");
+  }
+});
+
 test("API-only persists pending before dispatch and cannot overwrite an immediate browser success", async () => {
   const env = makeEnv([channel(), channel("Regular browser", "sub2api", "gha_browser")]);
   const { calls, messages } = mockWorkerOutbound(env, { onDispatch: async (payload) => {
     assert.deepEqual(payload.runners, ["gha_browser"]);
-    assert.deepEqual(payload.names, ["Future API", "Regular browser"]);
+    assert.deepEqual(payload.names, ["Future API"]);
     const stored = env.CHECKIN_KV.read("channels")[0];
     assert.equal(stored.lastResult.pending, true);
     assert.equal(stored.lastResult.ok, false);
@@ -116,7 +338,7 @@ test("API-only persists pending before dispatch and cannot overwrite an immediat
   } });
   let artifact;
   const input = failure();
-  const result = await reportWithBrowserFallback([input], ["gha_api"], ["Regular browser"], {
+  const result = await reportWithBrowserFallback([input], ["gha_api"], {
     writeFallback: (names) => { artifact = names; },
   });
   assert.deepEqual(artifact, []);
@@ -138,12 +360,155 @@ test("API-only persists pending before dispatch and cannot overwrite an immediat
   assert.equal(env.CHECKIN_KV.read("channels")[0].lastResult.ok, true);
 });
 
+test("API fallback excludes regular browser channels whether pending or already successful", async () => {
+  for (const pending of [true, false]) {
+    const regular = [
+      channel("Jianzhile", "newapi", "gha_browser"),
+      channel("SeekAi", "newapi", "gha_browser"),
+      channel("NodeSeek", "nodeseek", "gha_browser"),
+      channel("linux.sb", "linuxsb", "gha_browser"),
+    ].map((ch) => ({ ...ch, lastResult: {
+      ok: !pending, pending, action: "checkin", at: 123,
+      summary: pending ? "awaiting browser result" : "check-in successful",
+    } }));
+    const env = makeEnv([channel(), ...regular]);
+    const { calls, messages } = mockWorkerOutbound(env);
+    const input = failure();
+    const results = await reportWithBrowserFallback([input], ["gha_api"], {
+      writeFallback: () => {},
+    });
+    const dispatches = calls.filter((call) => call.path.endsWith("/dispatches"));
+    assert.equal(dispatches.length, 1);
+    assert.deepEqual(dispatches[0].body.client_payload.runners, ["gha_browser"]);
+    assert.deepEqual(dispatches[0].body.client_payload.names, ["Future API"]);
+    assert.deepEqual(env.CHECKIN_KV.read("channels").slice(1), regular);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].pending, true);
+    assert.equal(messages.length, 1);
+    assert.match(messages[0], /成功 0\/1 · 待确认1/);
+    for (const ch of regular) assert.ok(!messages[0].includes(ch.name));
+  }
+});
+
+test("a rejected stale API report cannot start another browser check-in", async () => {
+  const current = { ...channel(), lastResult: { ok: true, action: "checkin", at: Date.now() } };
+  const env = makeEnv([current]), { calls } = mockWorkerOutbound(env);
+  let artifact;
+  const results = await reportWithBrowserFallback([failure()], ["gha_api"], { writeFallback: names => { artifact = names; } });
+  assert.equal(calls.some(call => call.path === "/api/gh/dispatch"), false);
+  assert.deepEqual(env.CHECKIN_KV.read("channels"), [current]);
+  assert.deepEqual(artifact, []);
+  assert.equal(results[0].pending, false);
+  assert.equal(results[0].ignored, true);
+});
+
+test("same-run artifacts contain only failures acknowledged by the callback", async () => {
+  let artifact;
+  const inputs = [failure(), failure({ name: "Stale" })];
+  const result = await reportWithBrowserFallback(inputs, ["gha_api", "gha_browser"], {
+    writeFallback: names => { artifact = names; },
+    reportResults: async () => ({ ok: true, merged: 1, count: 2, accepted: [{ name: "Future API" }] }),
+    dispatch: async () => assert.fail("same-run handoff uses only its artifact"),
+  });
+  assert.deepEqual(artifact, ["Future API"]);
+  assert.equal(result[1].ignored, true);
+  assert.equal(result[1].pending, false);
+});
+
+test("combined executors partition named channels and single-executor overrides stay exact", () => {
+  const channels = [channel("API"), channel("Browser", "newapi", "gha_browser"), channel("Worker", "sub2api", "worker"),
+    { ...channel("Disabled"), enabled: false }];
+  const names = channels.map(channel => channel.name), both = ["gha_api", "gha_browser"];
+  assert.deepEqual(selectRunnerChannels(channels, both, names, "gha_api").map(channel => channel.name), ["API", "Worker"]);
+  assert.deepEqual(selectRunnerChannels(channels, both, names, "gha_browser").map(channel => channel.name), ["Browser"]);
+  assert.deepEqual(selectRunnerChannels(channels, ["gha_api"], ["Browser"], "gha_api").map(channel => channel.name), ["Browser"]);
+  assert.deepEqual(selectRunnerChannels(channels, both, [], "gha_api"), []);
+  assert.deepEqual(selectRunnerChannels(channels, both, null, "gha_api").map(channel => channel.name), ["API"]);
+});
+
+test("acknowledged fallback receipts bind refreshed credentials across dispatch and artifact handoffs", async t => {
+  let clock = Date.parse("2026-11-29T08:30:00+08:00");
+  t.mock.method(Date, "now", () => clock);
+  for (const runners of [["gha_api"], ["gha_api", "gha_browser"]]) {
+    const env = makeEnv(), snapshot = await channelSnapshot(env);
+    const { calls } = mockWorkerOutbound(env);
+    clock += 1000;
+    let artifact;
+    await reportWithBrowserFallback([failure({ executionContext: snapshot.executionContext })], runners, { writeFallback: value => { artifact = value; } });
+    const saved = env.CHECKIN_KV.read("channels")[0];
+    const entry = runners.length === 1 ? calls.find(call => call.path.endsWith("/dispatches")).body.client_payload.continuations[0] : artifact[0];
+    assert.equal(entry.name, saved.name);
+    assert.equal(entry.executionContext.id, snapshot.executionContext.id);
+    assert.equal(entry.executionContext.fingerprint, await channelExecutionFingerprint(saved));
+    assert.notEqual(entry.executionContext.fingerprint, snapshot.executionContext.fingerprint);
+  }
+});
+
+test("handoffs recheck success and configuration changes but allow intervening read-only queries", async t => {
+  let clock = Date.parse("2026-11-29T08:30:00+08:00");
+  t.mock.method(Date, "now", () => clock);
+  for (const mode of ["success", "edit", "query"]) {
+    const env = makeEnv(), snapshot = await channelSnapshot(env), { calls } = mockWorkerOutbound(env);
+    clock += 1000;
+    await reportWithBrowserFallback([failure({ executionContext: snapshot.executionContext })], ["gha_api"], {
+      writeFallback() {}, reportResults: async results => {
+        const receipt = await report(results);
+        const channels = env.CHECKIN_KV.read("channels");
+        clock += 1000;
+        if (mode === "success") channels[0] = applyChannelResult(channels[0], { ok: true }, { at: clock });
+        else if (mode === "edit") channels[0].auth.token = "edited-after-callback";
+        else channels[0] = applyChannelResult(channels[0], { ok: true }, { action: "me", at: clock });
+        await env.CHECKIN_KV.put("channels", JSON.stringify(channels));
+        return receipt;
+      },
+    });
+    assert.equal(calls.some(call => call.path.endsWith("/dispatches")), mode === "query");
+    assert.equal(calls.filter(call => call.path === "/api/gh/result").length, 1);
+  }
+});
+
+test("missing or ambiguous acknowledgments never broaden browser fallback", async () => {
+  for (const receipt of [false, undefined, {}, { ok: true, merged: 0, count: 1 }, { accepted: [{ name: "Other" }] }, { accepted: [null] }]) {
+    let artifact;
+    await reportWithBrowserFallback([failure()], ["gha_api", "gha_browser"], {
+      writeFallback: names => { artifact = names; }, reportResults: async () => receipt,
+      dispatch: async () => assert.fail("unacknowledged work must stop"),
+    });
+    assert.deepEqual(artifact, []);
+  }
+});
+
+test("empty executor selections do not send an empty callback", async () => {
+  let artifact;
+  assert.deepEqual(await reportWithBrowserFallback([], ["gha_api"], {
+    writeFallback: names => { artifact = names; },
+    reportResults: async () => assert.fail("no selected channels must not report"),
+  }), []);
+  assert.deepEqual(artifact, []);
+});
+
+test("dispatch rejects malformed bodies, empty selections and unsupported runners without broadening scope", async () => {
+  const env = makeEnv();
+  for (const body of [null, [], "invalid", { runners: [] }, { runners: ["worker"] },
+    { runners: ["gha_api", "invalid"] }, { names: "Future API" }, { names: [42] },
+    { names: ["Future API"], continuations: [] }, { names: ["Future API"], continuations: [null] }]) {
+    const response = await apiCall(env, "/api/gh/dispatch", body);
+    assert.equal(response.status, 400, JSON.stringify(body));
+  }
+  for (const names of [[], ["removed channel"]]) {
+    assert.equal((await apiCall(env, "/api/gh/dispatch", { runners: ["gha_api"], names })).status, 422);
+  }
+  const request = new Request(`${fakeHub}/api/gh/dispatch`, { method: "POST",
+    headers: { "X-Access-Password": env.ACCESS_PASSWORD, "Content-Type": "application/json" }, body: "{" });
+  assert.equal((await worker.fetch(request, env)).status, 400);
+});
+
 test("apiOnly channels keep gha_api failures terminal instead of dispatching browsers", async () => {
   const env = makeEnv();
   const { calls, messages } = mockWorkerOutbound(env);
   const input = { ...failure({ needsBrowser: false, message: "HTTP 403" }), apiOnly: true };
   let fallbackList;
-  const result = await reportWithBrowserFallback([input], ["gha_api"], [], {
+  const result = await reportWithBrowserFallback([input], ["gha_api"], {
     writeFallback: (names) => { fallbackList = names; },
   });
   assert.deepEqual(fallbackList, []);
@@ -157,7 +522,7 @@ test("failed independent dispatch reports only affected channels as terminal fai
   const env = makeEnv([channel(), channel("Healthy")]);
   const { calls, messages } = mockWorkerOutbound(env, { githubStatus: 503 });
   const good = { name: "Healthy", type: "newapi", runner: "gha_api", ok: true, message: "今日已签" };
-  const result = await reportWithBrowserFallback([failure(), good], ["gha_api"], [], { writeFallback: () => {} });
+  const result = await reportWithBrowserFallback([failure(), good], ["gha_api"], { writeFallback: () => {} });
   assert.equal(result[0].pending, false);
   assert.equal(result[0].ok, false);
   assert.match(result[0].message, /浏览器任务启动失败/);
@@ -180,7 +545,7 @@ test("same-run browser uses artifact handoff only for supported, non-permanent A
     failure({ name: "Permanent", needsBrowser: false, message: "密码错误" }),
     failure({ name: "Browser failed", runner: "gha_browser" })];
   let artifact, reports = 0;
-  const result = await reportWithBrowserFallback(input, ["gha_api", "gha_browser"], [], {
+  const result = await reportWithBrowserFallback(input, ["gha_api", "gha_browser"], {
     writeFallback: (names) => { artifact = names; },
     reportResults: async (r) => { reports++; assert.equal(r[0].pending, true); return true; },
     dispatch: async () => assert.fail("same-run must not reverse-dispatch"),
@@ -204,7 +569,7 @@ test("permanent credential/status/code failures and unsupported types never beco
   }
   results.push(failure({ type: "agentrouter" }));
   let reports = 0;
-  const reported = await reportWithBrowserFallback(results, ["gha_api"], [], {
+  const reported = await reportWithBrowserFallback(results, ["gha_api"], {
     writeFallback: (names) => assert.deepEqual(names, []),
     reportResults: async () => { reports++; return true; },
     dispatch: async () => assert.fail("permanent/unsupported failure must not dispatch"),
@@ -236,17 +601,18 @@ test("report failures prevent a newer independent run from starting before persi
     globalThis.fetch = async () => Response.json(body, { status });
     await assert.rejects(report([failure()]), /回传结果失败/);
   }
-  await assert.rejects(reportWithBrowserFallback([failure()], ["gha_api"], [], {
+  await assert.rejects(reportWithBrowserFallback([failure()], ["gha_api"], {
     writeFallback: () => {}, reportResults: async () => { throw new Error("mock persist failure"); },
     dispatch: async () => assert.fail("dispatch cannot precede persistence"),
   }), /mock persist failure/);
   const reports = [];
-  const result = await reportWithBrowserFallback([failure()], ["gha_api"], [], {
+  const result = await reportWithBrowserFallback([failure()], ["gha_api"], {
     writeFallback: () => {}, reportResults: async (r) => { reports.push(r); return false; },
     dispatch: async () => assert.fail("skipped persistence cannot dispatch"),
   });
-  assert.equal(reports.length, 2);
+  assert.equal(reports.length, 1);
   assert.equal(result[0].pending, false);
+  assert.equal(result[0].ignored, true);
 });
 
 test("TG pending/degraded stats do not count unconfirmed placeholders as success and preserve escaping/lottery splitting", () => {
@@ -268,7 +634,7 @@ test("TG pending/degraded stats do not count unconfirmed placeholders as success
 
 test("callback saves only allowed credentials, NewAPI aliases, cleared authSession and IP-independent cookies", async () => {
   const env = makeEnv([channel("Future API", "newapi", "gha_api", { password: "mock-old-password", authSession: "mock-old-session" }),
-    channel("Alias", "newapi"), channel("Sub", "sub2api"), channel("Forum", "nodeseek", "gha_browser", { cookie: "session=mock-old" })]);
+    channel("Alias", "newapi"), channel("Sub", "sub2api"), channel("Forum", "nodeseek", "gha_browser", { cookie: "session=mock-old" }), channel("Degraded")]);
   const { messages } = mockWorkerOutbound(env);
   const results = [failure({ pending: true, newTokens: { accessToken: "mock-new-access", refreshToken: "mock-refresh",
     accessExpiresAt: 1234567890, userId: "42", authSession: "", cookie: "session=mock-session; cf_clearance=mock-clearance; acw_tc=mock-waf",
@@ -312,8 +678,12 @@ test("callback saves only allowed credentials, NewAPI aliases, cleared authSessi
   await callback(env, [{ name: "Future API", ok: false, pending: false, message: "浏览器任务启动失败" }]);
   assert.equal(env.CHECKIN_KV.read("channels")[0].lastResult.pending, false);
   assert.match(messages[1], /❌/);
-  await callback(env, [{ name: "Alias", ok: true, degraded: true, message: "已分发，等待结果" }]);
-  assert.equal(env.CHECKIN_KV.read("channels")[1].lastResult.pending, true);
+  const ignored = await callback(env, [{ name: "Alias", ok: true, degraded: true, message: "已分发，等待结果" }]);
+  assert.equal((await ignored.json()).ignored, 1);
+  assert.equal(env.CHECKIN_KV.read("channels")[1].lastResult.pending, false);
+  assert.equal(messages.length, 2);
+  await callback(env, [{ name: "Degraded", ok: true, degraded: true, message: "已分发，等待结果" }]);
+  assert.equal(env.CHECKIN_KV.read("channels")[4].lastResult.pending, true);
   assert.equal(env.CHECKIN_KV.read("last_run").results[0].pending, true);
   assert.match(messages[2], /成功 0\/1 · 待确认1/);
 });

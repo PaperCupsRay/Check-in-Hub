@@ -33,6 +33,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HUB = (os.environ.get("HUB_BASE_URL") or "").rstrip("/")
@@ -430,6 +431,7 @@ def camoufox_proxy(url):
     server、丢掉凭证——反正带上就是 launch 直接抛错。http(s) 保留凭证走 Basic 认证。
     """
     scheme, cred, host, port = split_proxy(url)
+    host = f"[{host}]" if ":" in host else host
     server = f"{scheme}://{host}:{port}" if port else f"{scheme}://{host}"
     if scheme.startswith("socks") or not cred:
         return {"server": server}
@@ -501,7 +503,7 @@ def hub_session_headers():
 
 def fetch_browser_channels():
     auth = hub_session_headers()
-    data = hub_api("/api/kv/channels", headers=auth)
+    data = hub_api("/api/kv/channels?execution=checkin", headers=auth)
     if not data.get("ok"):
         raise RuntimeError(f"拉取渠道失败: {data}")
     return [
@@ -514,7 +516,7 @@ def fetch_browser_channels():
 def fetch_all_channels():
     """全量启用渠道（不过滤 runner），供 gha_api 降级渠道合并。"""
     auth = hub_session_headers()
-    data = hub_api("/api/kv/channels", headers=auth)
+    data = hub_api("/api/kv/channels?execution=checkin", headers=auth)
     if not data.get("ok"):
         raise RuntimeError(f"拉取渠道失败: {data}")
     return [c for c in data.get("channels", []) if c.get("enabled", True) and c.get("baseUrl")]
@@ -574,16 +576,10 @@ def fetch_proxies():
 
 def split_proxy(url):
     """拆成 (scheme, cred, host, port)。cred 是 "user:pass" 或 ""。"""
-    try:
-        scheme, rest = url.split("://", 1)
-    except ValueError:
-        return "socks5", "", url, ""
-    scheme = scheme.lower()
-    cred = ""
-    if "@" in rest:
-        cred, rest = rest.rsplit("@", 1)
-    host, _, port = rest.partition(":")
-    return scheme, cred, host, port
+    parsed = urllib.parse.urlsplit(url if "://" in url else "socks5://" + url)
+    scheme = {"socks5h": "socks5", "socks4a": "socks4"}.get(parsed.scheme, parsed.scheme)
+    cred = "" if parsed.username is None else urllib.parse.unquote(parsed.username) + ":" + urllib.parse.unquote(parsed.password or "")
+    return scheme, cred, parsed.hostname or "", str(parsed.port) if parsed.port is not None else ""
 
 
 def proxy_url_for_browser(url):
@@ -597,9 +593,13 @@ def proxy_url_for_browser(url):
                      剥掉反而会变成 407 Proxy Authentication Required。
     """
     scheme, cred, host, port = split_proxy(url)
+    host = f"[{host}]" if ":" in host else host
     hostport = f"{host}:{port}" if port else host
     if scheme.startswith("socks"):
         return f"{scheme}://{hostport}"
+    if cred:
+        user, _, pwd = cred.partition(":")
+        cred = urllib.parse.quote(user, safe="") + ":" + urllib.parse.quote(pwd, safe="")
     return f"{scheme}://{cred}@{hostport}" if cred else f"{scheme}://{hostport}"
 
 
@@ -607,6 +607,7 @@ def mask_proxy(url):
     """日志里不泄露代理凭证（协议名要照实回显，不能一律写 socks5）。"""
     try:
         scheme, cred, host, port = split_proxy(url)
+        host = f"[{host}]" if ":" in host else host
         hostport = f"{host}:{port}" if port else host
         if cred:
             return f"{scheme}://{cred.split(':', 1)[0]}:***@{hostport}"
@@ -5114,6 +5115,8 @@ def nodeseek_http_checkin_sync(channel, proxy=None, random_flag="false", timeout
     返回 (verdict, message, gain, current, cookie_header)。cookie_header 是站点在响应里
     下发的 Cookie（若有），供写回渠道。
     """
+    if proxy and str(proxy).startswith("socks"):
+        raise ValueError("SOCKS 代理需要浏览器路径，已阻止快速路径直连")
     import cloudscraper  # 延迟导入：没装这个库时整条链路照常退回浏览器流程
 
     base = channel["baseUrl"].rstrip("/")
@@ -5155,6 +5158,10 @@ async def nodeseek_http_checkin(channel, proxy=None) -> dict:
         return None
     if not forum_cookie_pairs(channel):
         return None  # 没 Cookie 就没什么可发的，交给浏览器流程（它可能用账密登录）
+    # cloudscraper's optional SOCKS dependency is not installed by this runner.
+    # Let the browser use that exit rather than silently sending the POST directly.
+    if proxy and str(proxy).startswith("socks"):
+        return None
     try:
         verdict, message, gain, current, set_cookie = await asyncio.to_thread(
             nodeseek_http_checkin_sync, channel, proxy
@@ -5236,15 +5243,91 @@ async def forum_browser_checkin(channel, proxy=None) -> dict:
 
 
 
-def load_api_fallback_names():
+def load_api_fallback_targets():
     """gha_api job 的失败渠道清单（降级链最后一级的重试对象）。"""
     path = os.environ.get("API_FALLBACK_LIST") or "api-artifact/gha-fallback.json"
     try:
         with open(path, encoding="utf-8") as f:
-            names = json.load(f)
-        return [str(n) for n in names if n]
+            entries = json.load(f)
+        if not isinstance(entries, list):
+            return []
+        return [{"name": entry} if isinstance(entry, str) else entry for entry in entries
+                if isinstance(entry, str) and entry or isinstance(entry, dict) and isinstance(entry.get("name"), str) and isinstance(entry.get("executionContext"), dict)]
     except Exception:  # noqa: BLE001
         return []
+
+
+def load_api_fallback_names():
+    return [entry["name"] for entry in load_api_fallback_targets()]
+
+
+def requested_runners():
+    runners = list(dict.fromkeys(value.strip() for value in (os.environ.get("RUNNERS") or "gha_browser").split(",") if value.strip()))
+    if not runners or any(value not in ("gha_api", "gha_browser") for value in runners):
+        raise ValueError("RUNNERS 必须包含有效的 Actions 通道")
+    return runners
+
+
+def requested_continuations():
+    entries = json.loads(os.environ.get("CHECKIN_CONTINUATIONS") or "null")
+    if entries is None:
+        return []
+    if not isinstance(entries, list) or any(not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or
+                                          not isinstance(entry.get("executionContext"), dict) for entry in entries):
+        raise ValueError("浏览器交接快照格式不合法")
+    return entries
+
+
+def browser_channel_runner(channel):
+    options = channel.get("options") or {}
+    runner = options.get("runner") if options.get("runner") in ("worker", "gha_api", "gha_browser") else "worker"
+    if str(options.get("proxyUrl") or "").strip() and not (runner == "gha_browser" and channel.get("type") in {"sub2api", "newapi", *FORUM_TYPES}):
+        return "gha_api"
+    return runner
+
+
+def browser_continuation_matches(channel, expected):
+    current = channel.get("executionContext") or {}
+    if not isinstance(expected, dict) or not re.fullmatch(r"[a-fA-F0-9-]{36}", str(expected.get("id") or "")):
+        return False
+    at, now = expected.get("at"), current.get("at")
+    if not isinstance(at, int) or isinstance(at, bool) or not isinstance(now, int) or isinstance(now, bool) or at < 0 or at > now:
+        return False
+    if (at + 28800000) // 86400000 != (now + 28800000) // 86400000:
+        return False
+    if not re.fullmatch(r"[a-f0-9]{64}", str(expected.get("fingerprint") or "")) or current.get("fingerprint") != expected["fingerprint"]:
+        return False
+    for record in (channel.get("lastResult"), channel.get("lastCheckinResult"), channel.get("lastCheckinAttempt")):
+        if not isinstance(record, dict):
+            continue
+        checkin = record.get("action") == "checkin" or not record.get("action") and re.match(r"^(checkin|gha):", str(record.get("summary") or ""))
+        terminal = checkin and not (record.get("pending") or record.get("degraded"))
+        if terminal and (isinstance(record.get("at"), (int, float)) and record["at"] > at or (record.get("execution") or {}).get("id") == expected["id"]):
+            return False
+    return True
+
+
+def select_browser_channels(channels, names, runners, fallbacks=(), continuations=()):
+    if "gha_browser" not in runners:
+        return []
+    wanted = None if names is None else set(names)
+    fallback_by_name = {entry["name"]: entry for entry in fallbacks}
+    continuation_by_name = {entry["name"]: entry for entry in continuations}
+    selected = []
+    for channel in channels:
+        name = channel.get("name")
+        if channel.get("enabled") is False or not channel.get("baseUrl") or wanted is not None and name not in wanted:
+            continue
+        override = wanted is not None and runners == ["gha_browser"]
+        if not (override or browser_channel_runner(channel) == "gha_browser" or name in fallback_by_name):
+            continue
+        expected = continuation_by_name.get(name) or fallback_by_name.get(name)
+        if continuation_by_name and name not in continuation_by_name:
+            continue
+        if expected and "executionContext" in expected and not browser_continuation_matches(channel, expected["executionContext"]):
+            continue
+        selected.append(channel)
+    return selected
 
 
 def requested_names():
@@ -5255,14 +5338,14 @@ def requested_names():
     全跑一遍。这正是 commit 0785599 在 api 侧修掉的同一个 bug。
     """
     raw = (os.environ.get("CHECKIN_NAMES") or "").strip()
-    if not raw:
+    if not raw or raw == "null":
         return None
     try:
         names = json.loads(raw) if raw.startswith("[") else raw.split(",")
     except Exception:  # noqa: BLE001
         names = raw.split(",")
     out = [str(n).strip() for n in names if str(n).strip()]
-    return out or None
+    return out
 
 
 DEFAULT_RETRY_COUNT = 2
@@ -5284,10 +5367,47 @@ def retry_count(channel):
         return DEFAULT_RETRY_COUNT
 
 
+def fixed_browser_proxy(channel):
+    raw = str((channel.get("options") or {}).get("proxyUrl") or "").strip()
+    if not raw:
+        return None
+    raw = raw.split("#", 1)[0].strip()
+    if "://" not in raw:
+        raw = "socks5://" + raw
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = {"socks5h": "socks5", "socks4a": "socks4"}.get(parsed.scheme, parsed.scheme)
+    if scheme not in ("http", "https", "socks4", "socks5") or not parsed.hostname or parsed.path not in ("", "/") or parsed.query:
+        raise ValueError("固定代理地址格式不合法，已阻止直连")
+    port = parsed.port if parsed.port is not None else {"http": 8080, "https": 443}.get(scheme, 1080)
+    if not 1 <= port <= 65535:
+        raise ValueError("固定代理端口不合法，已阻止直连")
+    if scheme.startswith("socks") and (parsed.username or parsed.password):
+        raise ValueError("浏览器不支持带认证的 SOCKS 固定代理，请使用 HTTP(S) 或免认证 SOCKS 代理")
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    cred = parsed.netloc.rsplit("@", 1)[0] + "@" if "@" in parsed.netloc else ""
+    return urllib.parse.urlunsplit((scheme, f"{cred}{host}:{port}", "", "", ""))
+
+
 def browser_attempt_plan(channel, safe):
-    plan = [None] + list(safe)
+    fixed = fixed_browser_proxy(channel)
+    plan = [fixed] if fixed else [None] + list(safe)
     limit = retry_count(channel) + 1
     return (plan + [plan[-1]] * max(0, limit - len(plan)))[:limit]
+
+
+def browser_token_patch(channel, tokens):
+    if not isinstance(tokens, dict):
+        return {}
+    fields = ("cookie", "userId", "newApiUser", "token", "accessToken", "refreshToken", "authSession",
+              "accessExpiresAt", "expiresIn", "tokenType", "csrfToken", "csrf")
+    patch = {key: value for key, value in tokens.items() if key in fields and isinstance(value, (str, int, float)) and not isinstance(value, bool)}
+    if "authSession" in tokens and tokens["authSession"] is None:
+        patch["authSession"] = ""
+    if channel.get("type") == "newapi":
+        for preferred, alias in (("accessToken", "token"), ("userId", "newApiUser")):
+            if preferred in patch or alias in patch:
+                patch[preferred] = patch[alias] = patch.get(preferred, patch.get(alias))
+    return patch
 
 
 def browser_retryable(result):
@@ -5301,8 +5421,17 @@ def browser_retryable(result):
 
 async def run_browser_channel(channel, safe, job_deadline, *, run=None, sleep=asyncio.sleep):
     name = channel.get("name", "?")
+    identity = {"type": channel.get("type"), "baseUrl": channel.get("baseUrl")}
+    if channel.get("executionContext"):
+        identity["executionContext"] = channel["executionContext"]
+    if channel.get("id"):
+        identity["channelId"] = channel["id"]
     active = {**channel, "auth": dict(channel.get("auth") or {})}
-    plan = browser_attempt_plan(channel, safe)
+    try:
+        plan = browser_attempt_plan(channel, safe)
+    except (ValueError, TypeError):
+        return {"name": name, **identity, "ok": False, "retryable": False, "attempts": 0, "maxAttempts": 0,
+                "message": "固定代理配置无效或浏览器不支持其认证方式，已阻止直连；请检查代理设置"}
     attempt_log = []
     new_tokens = {}
     r = None
@@ -5338,10 +5467,11 @@ async def run_browser_channel(channel, safe, job_deadline, *, run=None, sleep=as
             r = {"name": name, "ok": False, "retryable": True,
                  "message": f"{via}异常: {str(e)[:120]}"}
         if r.get("newTokens"):
-            new_tokens.update(r["newTokens"])
-            active["auth"].update(r["newTokens"])
-            if active.get("type") == "newapi" and r["newTokens"].get("accessToken"):
-                active["auth"]["token"] = r["newTokens"]["accessToken"]
+            patch = browser_token_patch(active, r["newTokens"])
+            new_tokens.update(patch)
+            active["auth"].update(patch)
+            if "authSession" in patch:
+                active["auth"].pop("auth_session", None)
         attempt_log.append((via, bool(r.get("ok")), attempt_reason(r.get("message"))))
         if r.get("ok"):
             if i:
@@ -5357,45 +5487,28 @@ async def run_browser_channel(channel, safe, job_deadline, *, run=None, sleep=as
         r["message"] = f"{r.get('message', '')} ｜ 各出口：{tried}"[:700]
     if new_tokens:
         r["newTokens"] = new_tokens
+    else:
+        r.pop("newTokens", None)
     r["attempts"] = len(attempt_log)
     r["maxAttempts"] = len(plan)
+    r.update(identity)
     return r
 
 
 async def main():
     if not HUB:
         raise SystemExit("缺少 HUB_BASE_URL")
-    channels = fetch_browser_channels()
-    # 指定了 names 就精确选渠道：既避免「重试一个渠道却全通道重跑」，
-    # 也让降级链把非 gha_browser 的渠道显式交给本 job 处理。
+    all_channels = fetch_all_channels()
+    # Combined runs partition regular channels; only acknowledged API failures join them.
     only = requested_names()
-    if only:
-        wanted = set(only)
-        picked = [c for c in channels if c["name"] in wanted]
-        missing = wanted - {c["name"] for c in picked}
-        if missing:
-            # 降级链场景：渠道本身配的是 worker/gha_api，但被指名要浏览器兜底
-            for ch in fetch_all_channels():
-                if ch["name"] in missing:
-                    picked.append(ch)
-        channels = picked
-        log(f"指定渠道 {len(only)} 个: {only} → 匹配 {len(channels)} 个")
-    log(f"browser 通道渠道 {len(channels)} 个: {[c['name'] for c in channels]}")
-
-    # 降级：gha_api 失败的渠道并入本 job 重试（去重；sub2api 走浏览器登录+签到，
-    # newapi 走 Turnstile/cookie 路径），回传结果统一经 /api/gh/result 写 KV。
-    fallback_names = load_api_fallback_names()
-    if fallback_names:
-        log(f"gha_api 降级渠道 {len(fallback_names)} 个: {fallback_names}")
-    existing = {c["name"] for c in channels}
-    for ch in fetch_all_channels():
-        if ch["name"] in fallback_names and ch["name"] not in existing:
-            channels.append(ch)
-            existing.add(ch["name"])
+    fallbacks = load_api_fallback_targets()
+    channels = select_browser_channels(all_channels, only, requested_runners(), fallbacks, requested_continuations())
+    log(f"browser 通道匹配 {len(channels)} 个: {[c['name'] for c in channels]}")
 
     # 住宅代理池：GHA 机房 IP 拿不到 Turnstile token，必须借住宅出口。
     # 先直连（有的站不需要代理，直连最快也最稳），失败再依次换代理重试。
-    proxies = fetch_proxies()
+    use_pool = any(not str((c.get("options") or {}).get("proxyUrl") or "").strip() for c in channels)
+    proxies = fetch_proxies() if use_pool else []
     if proxies:
         log(f"代理池候选 {len(proxies)} 个（按实测延迟排序）")
 
@@ -5452,8 +5565,10 @@ async def main():
                 f"可用代理 {len(safe)} 个"
                 + ("（含解密 TLS 的，已按开关放行）" if ALLOW_MITM_PROXY else "（均通过 TLS 校验）")
             )
-    else:
+    elif use_pool:
         log("代理池为空，仅直连（Turnstile 站可能拿不到 token）")
+    else:
+        log("本批渠道使用固定代理，跳过公共代理池")
 
 
     results = []
@@ -5465,7 +5580,8 @@ async def main():
         r = await run_browser_channel(ch, safe, job_deadline)
         log(f"  {'✅' if r['ok'] else '❌'} {r['name']}: {r['message']}")
         results.append(r)
-    report_results(results)
+    if results:
+        report_results(results)
     with open("gha-results.json", "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
 

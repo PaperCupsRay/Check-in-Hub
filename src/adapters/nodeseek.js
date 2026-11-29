@@ -188,7 +188,7 @@ export const nodeseekAdapter = {
 
     if (looksLikeCfChallenge(data, res.status)) {
       // needsBrowser：换出口（gha_api）实测同样被挑战，别再浪费一次注定失败的运行；
-      // 交给 batchCheckinCore 直接分发到浏览器通道（BROWSER_CAPABLE 含 nodeseek）。
+      // 交给 batchCheckinCore 按公共渠道能力直接分发到浏览器通道。
       return { ok: false, httpStatus: res.status, needsBrowser: true, message: cfMessage(res), raw: data, tokens };
     }
     if (res.status === 404) {

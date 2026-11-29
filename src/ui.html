@@ -92,6 +92,16 @@
     button.ghost { background: transparent; border: 1px solid var(--border); color: var(--muted); }
     button.icon { width: 36px; height: 36px; padding: 0; display: inline-grid; place-items: center; border-radius: 999px; }
     button:disabled { opacity: .5; cursor: not-allowed; }
+    .secret-field { position: relative; min-width: 0; }
+    .secret-field input { min-height: 46px; padding-right: 72px; }
+    .secret-field input::-ms-reveal { display: none; }
+    button.secret-toggle {
+      position: absolute; top: 1px; bottom: 1px; right: 1px;
+      min-width: 60px; min-height: 44px; padding: 0 10px;
+      background: transparent; color: var(--muted); border-radius: 0 9px 9px 0;
+    }
+    button.secret-toggle:hover { color: var(--text); background: #1e293b; }
+    button.secret-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .hint { color: var(--muted); font-size: .8rem; margin-top: 8px; line-height: 1.45; }
     .hero {
       display: grid;
@@ -462,7 +472,10 @@
       <h2>访问受保护</h2>
       <div class="desc">此 Check-in Hub 已启用访问密码。输入密码后可管理渠道并执行签到。</div>
       <label for="accessPassword">访问密码</label>
-      <input id="accessPassword" type="password" autocomplete="current-password" placeholder="请输入访问密码" />
+      <div class="secret-field">
+        <input id="accessPassword" data-secret-input type="password" autocomplete="current-password" placeholder="请输入访问密码" />
+        <button class="secret-toggle" type="button" data-secret-toggle aria-controls="accessPassword" aria-label="显示/隐藏访问密码" aria-pressed="false">显示</button>
+      </div>
       <div class="btns">
         <button id="btnAuthLogin" class="success" type="button">解锁进入</button>
       </div>
@@ -696,6 +709,7 @@
   </div>
 
   <script>
+    /*__CHECKIN_SHARED_HELPERS__*/
     const STORAGE_KEY = "checkin_hub_channels_v1";
     const SESSION_KEY = "checkin_hub_session_token";
     let adapters = [];
@@ -879,6 +893,7 @@
     }
 
     function closeChannelModal() {
+      concealSecrets($("channelModal"));
       $("modalBackdrop").classList.remove("show");
       $("channelModal").classList.remove("show");
     }
@@ -917,6 +932,7 @@
     function showGate(show, errMsg = "") {
       const gate = $("authGate");
       const root = $("appRoot");
+      concealSecrets(show ? document : gate);
       if (show) {
         gate.classList.add("show");
         root.classList.add("locked");
@@ -1028,6 +1044,11 @@
           delete merged.auth.accessExpiresAt;
         }
       }
+      if (merged.type !== prev.type || merged.baseUrl !== prev.baseUrl || JSON.stringify(merged.auth) !== JSON.stringify(prev.auth || {})) {
+        delete merged.lastCheckinResult;
+        delete merged.lastCheckinAttempt;
+        delete merged.lastResult;
+      }
       return merged;
     }
 
@@ -1060,20 +1081,20 @@
       if (!a) { box.innerHTML = ""; return; }
       // baseUrl already in form; skip if field is baseUrl
       const fields = (a.fields || []).filter((f) => f.key !== "baseUrl");
-      box.innerHTML = fields.map((f) => {
+      box.innerHTML = fields.map((f, index) => {
         const type = f.type || "text";
         const ph = escapeHtml(f.placeholder || "");
         const key = escapeHtml(f.key);
         const label = escapeHtml(f.label || f.key);
+        const id = `channel_field_${index}`;
         if (type === "textarea") {
           return `
-            <label>${label}</label>
-            <textarea data-field="${key}" rows="4" placeholder="${ph}" style="width:100%;min-height:88px;font-family:var(--mono);font-size:.8rem;line-height:1.4;"></textarea>
+            <label for="${id}">${label}</label>
+            <textarea id="${id}" data-field="${key}" rows="4" placeholder="${ph}" style="width:100%;min-height:88px;font-family:var(--mono);font-size:.8rem;line-height:1.4;"></textarea>
           `;
         }
         // 开关型选项（如 sub2api 的 options.autoLottery）：勾上写 "true"，取消则删掉该 key
         if (type === "checkbox") {
-          const id = `fld_${key.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
           return `
             <div class="check-row">
               <input type="checkbox" id="${id}" data-field="${key}" />
@@ -1081,39 +1102,39 @@
             </div>
           `;
         }
+        if (type === "password") {
+          const autocomplete = f.key === "auth.password" ? "current-password" : "off";
+          return `
+            <label for="${id}">${label}</label>
+            <div class="secret-field">
+              <input id="${id}" data-field="${key}" data-secret-input type="password" autocomplete="${autocomplete}" autocapitalize="none" spellcheck="false" placeholder="${ph}" />
+              <button class="secret-toggle" type="button" data-secret-toggle aria-controls="${id}" aria-label="显示/隐藏${label}" aria-pressed="false">显示</button>
+            </div>
+          `;
+        }
         const bounds = type === "number"
           ? ["min", "max", "step"].filter(k => f[k] != null).map(k => ` ${k}="${escapeHtml(f[k])}"`).join("")
           : "";
         return `
-          <label>${label}</label>
-          <input data-field="${key}" type="${type}" placeholder="${ph}"${bounds} />
+          <label for="${id}">${label}</label>
+          <input id="${id}" data-field="${key}" type="${escapeHtml(type)}" placeholder="${ph}"${bounds} />
         `;
       }).join("");
     }
 
+    function setSecretVisibility(input, visible) {
+      input.type = visible ? "text" : "password";
+      const button = input.closest(".secret-field").querySelector("[data-secret-toggle]");
+      button.setAttribute("aria-pressed", String(visible));
+      button.textContent = visible ? "隐藏" : "显示";
+    }
+
+    function concealSecrets(root = document) {
+      root.querySelectorAll("input[data-secret-input]").forEach(input => setSecretVisibility(input, false));
+    }
+
     function normalizeCookieInput(val) {
-      let s = String(val || "").replace(/^\uFEFF/, "").trim();
-      if (!s) return "";
-      s = s.replace(/^cookie\s*:\s*/i, "");
-      if (s.includes("\n")) {
-        const pairs = [];
-        for (const line of s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
-          if (/^(name|cookie)\b/i.test(line) && !line.includes("=")) continue;
-          if (line.includes("\t")) {
-            const [n, ...rest] = line.split("\t");
-            if (n && rest.length) pairs.push(`${n.trim()}=${rest.join("\t").trim()}`);
-            continue;
-          }
-          if (line.includes("=")) pairs.push(line.replace(/;\s*$/, ""));
-        }
-        s = pairs.join("; ");
-      }
-      return s
-        .split(";")
-        .map((p) => p.trim())
-        .filter(Boolean)
-        .filter((p) => !p.split("=")[0].trim().toLowerCase().startsWith("_cfpre_"))
-        .join("; ");
+      return normalizeCookieValue(val);
     }
 
     function isChannelEnabled(ch) {
@@ -1161,6 +1182,9 @@
         let val = el.value;
         if (key === "auth.cookie" || key.endsWith(".cookie") || key.endsWith(".session")) {
           val = normalizeCookieInput(val);
+        } else if (key === "auth.password") {
+          // 密码首尾空格可能是有效字符，显隐切换也不能改变保存值。
+          val = String(val ?? "");
         } else {
           val = String(val || "").trim();
         }
@@ -1204,7 +1228,7 @@
       renderFields();
       $("baseUrl").value = ch.baseUrl || "";
       const rs = $("runnerSel");
-      if (rs) rs.value = ["worker", "gha_api", "gha_browser"].includes(ch.options?.runner) ? ch.options.runner : "worker";
+      if (rs) rs.value = routingHelpers.configuredRunner(ch);
       const tsk = $("tsSiteKey");
       if (tsk) tsk.value = ch.options?.turnstileSiteKey || "";
       if ($("rcCheck")) $("rcCheck").checked = !!ch.options?.recaptchaSiteKey;
@@ -1237,9 +1261,7 @@
     }
 
     function numOrNull(v) {
-      if (v == null || v === "") return null;
-      const n = Number(v);
-      return Number.isFinite(n) ? n : null;
+      return quotaHelpers.numberOrNull(v);
     }
 
     function fmtNum(n, digits = 4) {
@@ -1249,31 +1271,16 @@
       return x.toLocaleString("zh-CN", { maximumFractionDigits: digits });
     }
 
-    function pickQuotaPerUnit(raw, user) {
-      const u = raw || {};
-      return (
-        numOrNull(user?.quotaPerUnit) ||
-        numOrNull(u.quota_per_unit ?? u.QuotaPerUnit ?? u.quotaPerUnit) ||
-        500000
-      );
+    function pickQuotaPerUnit(raw, user, type) {
+      return quotaHelpers.quotaPerUnit(raw, user, quotaHelpers.defaultQuotaPerUnit(type));
     }
 
     function formatUsdAmount(value, digits = 2) {
-      const n = numOrNull(value);
-      if (n == null) return null;
-      const abs = Math.abs(n);
-      const maxDigits = abs > 0 && abs < 0.01 ? 4 : digits;
-      return `$${n.toLocaleString("en-US", {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: maxDigits,
-      })}`;
+      return quotaHelpers.formatUsd(value, { digits, grouped: true });
     }
 
     function formatUsdFromQuota(quota, perUnit) {
-      const q = numOrNull(quota);
-      const p = numOrNull(perUnit);
-      if (q == null || !p || p <= 0) return null;
-      return formatUsdAmount(q / p);
+      return quotaHelpers.formatUsd(quota, { perUnit, grouped: true });
     }
 
     function moneyLabel(quotaOrAmount, perUnit, alreadyMoney = false) {
@@ -1282,63 +1289,11 @@
     }
 
     function extractQuotaInfo(type, data = {}, prev = null) {
-      const user = data.user || {};
-      const status = data.status || {};
-      const result = data.result || {};
-      const raw = user.raw || data.raw?.data || data.raw || {};
-      const info = { ...(prev || {}) };
-
-      const balance = numOrNull(
-        user.balance ?? status.balance ?? result.balance ?? raw.balance ?? raw.balance_after
-      );
-      if (balance != null) info.balance = balance;
-
-      // 哈基米等站 data.quota 可能为 0，真实额度在 gift_quota / total_quota
-      const quota = numOrNull(
-        user.quota ??
-          user.giftQuota ??
-          user.totalQuota ??
-          raw.gift_quota ??
-          raw.total_quota ??
-          raw.quota
-      );
-      const usedQuota = numOrNull(user.usedQuota ?? user.used_quota ?? raw.used_quota);
-      if (quota != null) info.quota = quota;
-      if (usedQuota != null) info.usedQuota = usedQuota;
-      const giftQuota = numOrNull(user.giftQuota ?? raw.gift_quota);
-      const totalQuota = numOrNull(user.totalQuota ?? raw.total_quota);
-      const walletQuota = numOrNull(user.walletQuota ?? raw.quota);
-      if (giftQuota != null) info.giftQuota = giftQuota;
-      if (totalQuota != null) info.totalQuota = totalQuota;
-      if (walletQuota != null) info.walletQuota = walletQuota;
-
-      const perUnit = pickQuotaPerUnit(raw, user);
-      if (
-        type === "newapi" ||
-        type === "agentrouter" ||
-        type === "anyrouter" ||
-        quota != null ||
-        usedQuota != null
-      ) {
-        info.quotaPerUnit = perUnit;
-      }
-
-      const reward = numOrNull(result.reward ?? result.quota_awarded ?? status.todayReward);
-      if (reward != null) info.lastReward = reward;
-
-      if (result.currentStreak != null) info.streak = result.currentStreak;
-      else if (status.currentStreak != null) info.streak = status.currentStreak;
-
-      if (user.username || user.email || user.displayName) {
-        info.account = user.username || user.displayName || user.email;
-      }
-
-      info.updatedAt = Date.now();
-      return info;
+      return quotaHelpers.extractQuotaInfo(type, data, prev);
     }
 
     function formatQuotaLine(type, q) {
-      if (!q) return "";
+      if (!q || !quotaHelpers.isMonetary(type)) return "";
       const parts = [];
       const perUnit = q.quotaPerUnit || 500000;
       if (type === "newapi" || type === "agentrouter" || type === "anyrouter" || q.quota != null || q.usedQuota != null) {
@@ -1351,7 +1306,7 @@
           if (usd) parts.push(`已用 ${usd}`);
         }
       }
-      if (q.balance != null && (type === "sub2api" || parts.length === 0 || q.quota == null)) {
+      if (q.balance != null && (parts.length === 0 || q.quota == null)) {
         // Sub2API balance 本身就是金额
         const usd = type === "sub2api" ? formatUsdAmount(q.balance) : moneyLabel(q.balance, perUnit, true);
         if (usd) parts.push(`余额 ${usd}`);
@@ -1403,13 +1358,14 @@
         .join("");
     }
 
-    function buildSummary(action, data = {}) {
+    function buildSummary(action, data = {}, type) {
       const parts = [];
       const result = data.result || {};
       const status = data.status || {};
       const user = data.user || {};
       const raw = user.raw || data.raw?.data || data.raw || {};
-      const perUnit = pickQuotaPerUnit(raw);
+      const perUnit = pickQuotaPerUnit(raw, user, type);
+      const monetary = quotaHelpers.isMonetary(type);
       const msg = String(data.message || data.error || "").trim();
       // 抽奖的 message 本身就是拼好的结论（「抽奖 3 次：中奖 2 次，获得 免费额度 300×1，
       // 消耗 免费额度 264，今日 12/12」），里面必然出现「额度 + 数字」，会被下面那条
@@ -1428,17 +1384,17 @@
       if (result.lottery?.message && !msg.includes(result.lottery.message)) {
         parts.push(`${result.lottery.ok === false ? "抽奖失败" : "抽奖"}：${result.lottery.message}`);
       }
-      if (result.reward != null) {
+      if (monetary && result.reward != null) {
         const usd = moneyLabel(result.reward, perUnit);
         if (usd) parts.push(`奖励 ${usd}`);
       }
-      if (result.balance != null) {
+      if (monetary && result.balance != null) {
         const usd = formatUsdAmount(result.balance) || moneyLabel(result.balance, perUnit, true);
         if (usd) parts.push(`余额 ${usd}`);
       }
       if (result.currentStreak != null) parts.push(`连续 ${result.currentStreak} 天`);
       if (result.totalCheckInDays != null) parts.push(`累计 ${result.totalCheckInDays} 天`);
-      if (result.totalReward != null) {
+      if (monetary && result.totalReward != null) {
         const usd = moneyLabel(result.totalReward, perUnit);
         if (usd) parts.push(`累计奖励 ${usd}`);
       }
@@ -1447,25 +1403,25 @@
         parts.push(status.checkedInToday ? "今日已签到" : "今日未签到");
       }
       if (status.currentStreak != null) parts.push(`连续 ${status.currentStreak} 天`);
-      if (status.todayReward != null) {
+      if (monetary && status.todayReward != null) {
         const usd = moneyLabel(status.todayReward, perUnit);
         if (usd) parts.push(`今日奖励 ${usd}`);
       }
-      if (status.totalReward != null) {
+      if (monetary && status.totalReward != null) {
         const usd = moneyLabel(status.totalReward, perUnit);
         if (usd) parts.push(`累计奖励 ${usd}`);
       }
-      if (status.balance != null) {
+      if (monetary && status.balance != null) {
         const usd = formatUsdAmount(status.balance) || moneyLabel(status.balance, perUnit, true);
         if (usd) parts.push(`余额 ${usd}`);
       }
       if (status.checkinCount != null) parts.push(`本月签到 ${status.checkinCount} 次`);
-      if (status.totalQuota != null) {
+      if (monetary && status.totalQuota != null) {
         const usd = moneyLabel(status.totalQuota, perUnit);
         if (usd) parts.push(`本月获得 ${usd}`);
       }
 
-      if (user.balance != null) {
+      if (monetary && user.balance != null) {
         const usd = formatUsdAmount(user.balance) || moneyLabel(user.balance, perUnit, true);
         if (usd) parts.push(`余额 ${usd}`);
       }
@@ -1473,12 +1429,12 @@
         const displayQuota = numOrNull(
           user.quota ?? user.giftQuota ?? user.totalQuota ?? raw.gift_quota ?? raw.total_quota
         );
-        if (displayQuota != null) {
+        if (monetary && displayQuota != null) {
           const usd = moneyLabel(displayQuota, perUnit);
           if (usd) parts.push(`余额 ${usd}`);
         }
       }
-      if (user.usedQuota != null) {
+      if (monetary && user.usedQuota != null) {
         const usd = moneyLabel(user.usedQuota, perUnit);
         if (usd) parts.push(`已用 ${usd}`);
       }
@@ -1556,10 +1512,8 @@
           tag += `<span class="tag quota">${escapeHtml(quotaText)}</span>`;
         }
         // 签到通道标签
-        const runnerOf = (c) =>
-          ["worker", "gha_api", "gha_browser"].includes(c.options?.runner) ? c.options.runner : "worker";
         const RUNNER_LABEL = { worker: "Worker", gha_api: "GHA·API", gha_browser: "GHA·浏览器" };
-        const runner = runnerOf(ch);
+        const runner = routingHelpers.channelRunner(ch);
         if (runner !== "worker") {
           tag += `<span class="tag compact" title="签到通过 GitHub Actions 执行">${RUNNER_LABEL[runner]}</span>`;
         }
@@ -1638,20 +1592,7 @@
     }
 
     function mergeTokens(ch, tokens) {
-      if (!tokens) return ch;
-      const next = { ...ch, auth: { ...(ch.auth || {}) } };
-      if (tokens.accessToken) {
-        next.auth.accessToken = tokens.accessToken;
-        if (ch.type === "newapi") next.auth.token = tokens.accessToken;
-      }
-      if (tokens.refreshToken) next.auth.refreshToken = tokens.refreshToken;
-      if (tokens.cookie) next.auth.cookie = tokens.cookie;
-      if (tokens.userId) next.auth.userId = String(tokens.userId);
-      // 新版 New API 的续期结果：令牌 15 分钟过期，必须把过期时间和会话 ID 一起
-      // 存回渠道，否则下次动作只能拿一份过期令牌去撞 401。
-      if (tokens.accessExpiresAt) next.auth.accessExpiresAt = tokens.accessExpiresAt;
-      if (tokens.authSession) next.auth.authSession = tokens.authSession;
-      return next;
+      return credentialHelpers.applyChannelTokens(ch, tokens);
     }
 
     async function maybeRefreshUser(ch, data, action) {
@@ -1685,7 +1626,13 @@
 
     /** gha_api / gha_browser 通道：触发 GitHub Actions 并轮询回传结果 */
     async function runViaGha(ch, runner, action = "checkin") {
-      const verb = action === "me" ? "余额查询" : "签到";
+      if (action !== "checkin") {
+        const message = "Actions 工作流目前仅支持签到，不能用于余额或状态查询";
+        log(`${ch.name}：${message}`, "err");
+        showToast(`${ch.name}：操作未执行`, message, "err", 5200);
+        return { ok: false, message };
+      }
+      const verb = "签到";
       log(`${ch.name} → 触发 GitHub Actions（${runner}）${verb} ...`, "info");
       showToast(`${ch.name}：Actions ${verb}已触发`, "结果约 1-2 分钟后回传", "info", 4000);
       try {
@@ -1702,42 +1649,51 @@
         }
         if (!data.ok) throw new Error(data.error || `HTTP ${res.status}`);
         log(`${ch.name}：Actions 已触发。${data.message || ""}`, "ok");
-        ch.lastResult = {
+        const idx = channels.indexOf(ch);
+        if (idx < 0) {
+          log(`${ch.name}：渠道已变更，忽略旧任务的本地待确认标记`, "info");
+          return { ...data, pending: true, ignored: true };
+        }
+        channels[idx] = checkinStateHelpers.withLastResult(ch, {
           ok: false, pending: true,
           action,
           short: "GHA 已触发",
           summary: `${verb}（${runner}）：已在 GitHub Actions 排队，结果回传后自动更新。${data.message || ""}`,
           at: Date.now(),
-        };
-        saveChannels();
-        renderList();
+        });
+        // 排队提示只存本地；不得用旧快照 PUT 覆盖已经回传到 KV 的结果。
+        saveChannels({ skipKv: true });
+        return { ...data, pending: true };
       } catch (e) {
         log(`${ch.name}：触发 Actions 失败 → ${e.message}`, "err");
         showToast(`${ch.name}：触发失败`, e.message, "err", 5200);
+        return { ok: false, message: e.message };
       }
     }
 
     async function runChannel(id, action) {
-      const idx = channels.findIndex((c) => c.id === id);
-      if (idx < 0) return;
-      let ch = channels[idx];
-      // 签到通道分流：gha_api / gha_browser 渠道「签到」和「余额」都走 GitHub Actions
-      //（这类站通常连只读接口也会被 CF/源站拦截，Worker 直连没有意义）
-      const runner = ["worker", "gha_api", "gha_browser"].includes(ch.options?.runner)
-        ? ch.options.runner
-        : "worker";
+      const original = channels.find((c) => c.id === id);
+      if (!original) return;
+      // 请求期间允许用户编辑/删除/重排；返回结果不能写穿到新配置或别的渠道。
+      let ch = { ...original, auth: { ...(original.auth || {}) }, options: { ...(original.options || {}) } };
+      // Actions 只承接签到；其他动作保持其原有只读/手动语义。
+      const runner = routingHelpers.channelRunner(ch);
       // 额外动作（如 linux.sb 抽称号）没有对应的 GHA 流程，会直接在 Worker 跑；
       // 渠道配了别的通道时说明一句，免得「为什么这个动作出口不一样」变成玄学。
-      if (runner !== "worker" && !["checkin", "me"].includes(action)) {
+      if (runner !== "worker" && action !== "checkin") {
         log(`${ch.name}：${actionLabel(action)} 只在 Worker 直连执行（该渠道通道为 ${runner}）`, "info");
       }
-      if ((action === "checkin" || action === "me") && runner !== "worker") {
-        return runViaGha(ch, runner, action);
+      if (action === "checkin" && runner !== "worker") {
+        return runViaGha(original, runner, action);
       }
       log(`${ch.name} → ${actionLabel(action)} ...`, "info");
       showToast(`${ch.name}：${actionLabel(action)}中`, "完整过程可点 Log 查看", "info", 2200);
       try {
         let data = await api(action, ch);
+        if (!channels.includes(original)) {
+          log(`${ch.name}：渠道已变更，忽略旧请求的写回结果`, "info");
+          return { ...data, ignored: true };
+        }
         if (data.tokens) {
           ch = mergeTokens(ch, data.tokens);
         }
@@ -1746,10 +1702,15 @@
           ch = mergeTokens(ch, data.tokens);
         }
 
-        const summary = buildSummary(action, data);
+        const idx = channels.indexOf(original);
+        if (idx < 0) {
+          log(`${ch.name}：渠道已变更，忽略旧请求的写回结果`, "info");
+          return { ...data, ignored: true };
+        }
+        const summary = buildSummary(action, data, ch.type);
         const short = (() => {
           const r = data.result || {};
-          const perUnit = pickQuotaPerUnit(data.user?.raw || data.raw?.data || data.raw);
+          const perUnit = pickQuotaPerUnit(data.user?.raw || data.raw?.data || data.raw, data.user, ch.type);
           if (r.alreadyCheckedIn) return "今日已签到";
           // 抽奖：卡片上那行短标签只放「几次 · 中奖几次」，明细在详情里
           if (r.count != null && r.byPrize) {
@@ -1774,7 +1735,7 @@
         })();
 
         ch.quotaInfo = extractQuotaInfo(ch.type, data, ch.quotaInfo);
-        ch.lastResult = {
+        ch = checkinStateHelpers.withLastResult(ch, {
           ok: !!data.ok,
           pending: !!data.pending,
           attempts: data.attempts ?? null, maxAttempts: data.maxAttempts ?? null,
@@ -1783,7 +1744,8 @@
           summary: `${actionLabel(action)}：${summary}`,
           at: Date.now(),
           data,
-        };
+          ...(data.diagnostic ? { diagnostic: data.diagnostic } : {}),
+        });
         channels[idx] = ch;
         saveChannels();
         log(`${ch.name} ${actionLabel(action)} → ${summary}`, data.pending ? "info" : data.ok ? "ok" : "err");
@@ -1809,23 +1771,26 @@
         console.log(ch.name, action, data);
         return data;
       } catch (e) {
+        const idx = channels.indexOf(original);
         // A business request can fail after refresh rotated the credentials.
         // Preserve that bundle even when api() throws for a non-2xx response.
-        if (e.data?.tokens) {
+        if (idx >= 0 && e.data?.tokens) {
           ch = mergeTokens(ch, e.data.tokens);
-          channels[idx] = ch;
         }
-        const detail = e.data ? buildSummary(action, e.data) : (e.message || String(e));
+        const detail = e.data ? buildSummary(action, e.data, ch.type) : (e.message || String(e));
         const msg = detail || e.message || String(e);
-        channels[idx].lastResult = {
-          ok: false,
-          action,
-          short: (e.message || "失败").slice(0, 40),
-          summary: `${actionLabel(action)}：${msg}`,
-          at: Date.now(),
-          data: e.data || null,
-        };
-        saveChannels();
+        if (idx >= 0) {
+          channels[idx] = checkinStateHelpers.withLastResult(ch, {
+            ok: false,
+            action,
+            short: (e.message || "失败").slice(0, 40),
+            summary: `${actionLabel(action)}：${msg}`,
+            at: Date.now(),
+            data: e.data || null,
+            ...(e.data?.diagnostic ? { diagnostic: e.data.diagnostic } : {}),
+          });
+          saveChannels();
+        }
         log(`${ch.name} ${actionLabel(action)} 失败: ${msg}`, "err");
         showToast(`${ch.name}：${actionLabel(action)}失败`, msg, "err", 5200);
         throw e;
@@ -1899,6 +1864,10 @@
     }
 
     function openLotteryModal(id) {
+      if (lotteryState.running) {
+        showToast("当前抽奖尚未结束", "请先停止并等待本次请求完成", "warn");
+        return;
+      }
       const ch = channels.find((c) => c.id === id);
       if (!ch) return;
       lotteryState.channelId = id;
@@ -1971,6 +1940,7 @@
       $("lotteryHint").textContent = "正在读取抽奖状态…";
       try {
         const data = await api("lotteryInfo", ch);
+        if (lotteryState.channelId !== ch.id || !channels.includes(ch)) return;
         if (!data.ok) {
           $("lotteryHint").innerHTML = `<span class="err-text">读取抽奖状态失败：${escapeHtml(data.message || "")}</span>`;
           $("lotteryStatus").innerHTML = "";
@@ -1980,6 +1950,7 @@
         }
         renderLotteryStatus(ch, data);
       } catch (e) {
+        if (lotteryState.channelId !== ch.id || !channels.includes(ch)) return;
         $("lotteryHint").innerHTML = `<span class="err-text">读取抽奖状态失败：${escapeHtml(e.message || String(e))}</span>`;
         lotteryLogLine(`状态读取失败：${e.message || e}`, "err");
       }
@@ -1987,8 +1958,9 @@
 
     /** 抽奖主循环：每次请求只抽 1 次，逐条落日志；服务端说没次数了就停 */
     async function runLottery() {
-      const ch = channels.find((c) => c.id === lotteryState.channelId);
-      if (!ch || lotteryState.running) return;
+      const original = channels.find((c) => c.id === lotteryState.channelId);
+      if (!original || lotteryState.running) return;
+      let ch = { ...original, auth: { ...(original.auth || {}) } };
 
       const raw = String($("lotteryCount").value || "").trim();
       const want = raw === "" ? 0 : Math.floor(Number(raw));
@@ -2016,6 +1988,11 @@
       let failure = "";
       const prizes = new Map();
       for (let i = 0; i < total; i += 1) {
+        if (!channels.includes(original)) {
+          failure = "渠道已变更，已停止旧任务";
+          lotteryLogLine(failure, "warn");
+          break;
+        }
         if (lotteryState.stop) {
           lotteryLogLine(`已停止：抽了 ${lotteryState.done} 次`, "warn");
           break;
@@ -2029,7 +2006,7 @@
           break;
         }
         if (data.tokens) {
-          Object.assign(ch, mergeTokens(ch, data.tokens));
+          ch = mergeTokens(ch, data.tokens);
         }
         const r = data.result || {};
         const draw = (r.draws || [])[0];
@@ -2079,18 +2056,15 @@
       updateLotteryProgress();
 
       // 写回渠道卡片（字段与 runChannel 一致），侧边 Log 也留一条
-      const idx = channels.findIndex((c) => c.id === ch.id);
+      const idx = channels.indexOf(original);
       if (idx >= 0) {
-        channels[idx] = {
-          ...ch,
-          lastResult: {
+        channels[idx] = checkinStateHelpers.withLastResult(ch, {
             ok: !failure,
             action: "lottery",
             short: `${lotteryState.done} 次 · 中奖 ${wins} 次`,
             summary: `抽奖：${summary}`,
             at: Date.now(),
-          },
-        };
+        });
         saveChannels();
       }
       log(`${ch.name} 抽奖 → ${summary}`, failure ? "err" : "ok");
@@ -2098,6 +2072,16 @@
       await loadLotteryStatus();
     }
 
+
+    document.addEventListener("click", (ev) => {
+      const button = ev.target.closest("button[data-secret-toggle]");
+      if (!button) return;
+      const input = $(button.getAttribute("aria-controls"));
+      if (input?.matches("input[data-secret-input]")) setSecretVisibility(input, input.type === "password");
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) concealSecrets();
+    });
 
     $("type").addEventListener("change", renderFields);
     $("filterType").addEventListener("change", (ev) => {

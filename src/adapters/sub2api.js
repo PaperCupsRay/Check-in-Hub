@@ -1,4 +1,7 @@
+import { formatUsd as sharedFormatUsd } from "../quota.js";
+import { joinUrl } from "../http-response.js";
 import { channelFetch } from "../channel-transport.js";
+import { readCheckinResponse, classifyCheckinFailure, classifyCheckinException } from "../checkin-errors.js";
 /**
  * Sub2API-style check-in adapter
  * Observed from:
@@ -14,9 +17,6 @@ import { channelFetch } from "../channel-transport.js";
 
 const DEFAULT_TZ = "Asia/Shanghai";
 
-function joinUrl(base, path) {
-  return `${String(base).replace(/\/+$/, "")}${path.startsWith("/") ? path : `/${path}`}`;
-}
 
 function jsonHeaders(extra = {}) {
   return {
@@ -24,17 +24,6 @@ function jsonHeaders(extra = {}) {
     "Content-Type": "application/json",
     ...extra,
   };
-}
-
-async function readJson(res) {
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = { raw: text };
-  }
-  return { status: res.status, ok: res.ok, data, headers: res.headers };
 }
 
 function pickAuth(channel) {
@@ -54,9 +43,7 @@ function timezoneOf(channel) {
 
 /** sub2api 的 balance/reward 本身就是美元金额，不需要按 quota_per_unit 换算 */
 function money(amount) {
-  const n = Number(amount);
-  if (!Number.isFinite(n)) return null;
-  return `$${n.toFixed(Math.abs(n) > 0 && Math.abs(n) < 0.01 ? 4 : 2)}`;
+  return sharedFormatUsd(amount);
 }
 
 function normalizeUser(data) {
@@ -219,7 +206,7 @@ function browserOnlySignal(result, { inspectRaw = false } = {}) {
 /** 失败结果若带「只有浏览器能解」的信号，补 needsBrowser，供 src/index.js 的降级路由 */
 function withBrowserHint(result) {
   if (!result || result.ok || result.needsBrowser) return result;
-  return browserOnlySignal(result) ? { ...result, needsBrowser: true } : result;
+  return browserOnlySignal(result) || result.diagnostic?.code === "WAF_CHALLENGE" ? { ...result, needsBrowser: true } : result;
 }
 
 /**
@@ -231,7 +218,7 @@ function withBrowserHint(result) {
  * 降级路由）。k40（林夕）2026-09-24 实测就是这一形态：accessToken 过期、
  * refreshToken 失效（REFRESH_TOKEN_INVALID）、登录回 TURNSTILE_VERIFICATION_FAILED。
  */
-function annotateAuthFailure(result, { auth, refreshMsg, loginMsg, browserOnly = false }) {
+function annotateAuthFailure(result, { auth, refreshMsg, loginMsg, browserOnly = false, failure = null }) {
   const details = [auth.accessToken ? "accessToken 已过期或失效" : "没有 accessToken"];
   if (auth.refreshToken) details.push(`刷新失败：${refreshMsg || "未知原因"}`);
   else details.push("没有 refreshToken，无法刷新");
@@ -240,6 +227,8 @@ function annotateAuthFailure(result, { auth, refreshMsg, loginMsg, browserOnly =
   const base = String(result?.message || "鉴权失败").trim();
   const annotated = {
     ...result,
+    ...(failure?.diagnostic ? { diagnostic: failure.diagnostic, httpStatus: failure.httpStatus,
+      retryable: failure.retryable, deferRetry: failure.deferRetry } : {}),
     message: `${base}（${details.join("；")}）`.slice(0, 400),
     authFallback: { refreshFailed: refreshMsg || null, reloginFailed: loginMsg || null },
   };
@@ -527,8 +516,9 @@ export const sub2apiAdapter = {
       headers,
       body: body == null ? undefined : JSON.stringify(body),
       redirect: "manual",
+      signal: AbortSignal.timeout(15000),
     });
-    return readJson(res);
+    return readCheckinResponse(res);
   },
 
   async login(channel) {
@@ -555,14 +545,14 @@ export const sub2apiAdapter = {
     };
     if (auth.turnstileToken) body.turnstile_token = auth.turnstileToken;
 
-    const res = await this.request(channel, "/api/v1/auth/login", { method: "POST", body });
+    let res;
+    try { res = await this.request(channel, "/api/v1/auth/login", { method: "POST", body }); }
+    catch (error) {
+      return classifyCheckinException(error, channel, { stage: "login", deferRetry: true });
+    }
     const data = res.data || {};
-    if (res.status >= 400 || data.code !== 0) {
-      return {
-        ok: false,
-        message: failureMessage(data, `登录失败 HTTP ${res.status}`),
-        raw: data,
-      };
+    if (res.status >= 400 || data.code !== 0 || !data.data?.access_token) {
+      return withBrowserHint(classifyCheckinFailure(res, channel, { stage: "login", deferRetry: true, preferDetail: true }));
     }
     const d = data.data || {};
     return {
@@ -584,17 +574,17 @@ export const sub2apiAdapter = {
     if (!auth.refreshToken) {
       return { ok: false, message: "没有 refreshToken" };
     }
-    const res = await this.request(channel, "/api/v1/auth/refresh", {
-      method: "POST",
-      body: { refresh_token: auth.refreshToken },
-    });
+    let res;
+    try {
+      res = await this.request(channel, "/api/v1/auth/refresh", {
+        method: "POST", body: { refresh_token: auth.refreshToken },
+      });
+    } catch (error) {
+      return classifyCheckinException(error, channel, { stage: "refresh", deferRetry: true });
+    }
     const data = res.data || {};
-    if (res.status >= 400 || data.code !== 0) {
-      return {
-        ok: false,
-        message: failureMessage(data, `刷新失败 HTTP ${res.status}`),
-        raw: data,
-      };
+    if (res.status >= 400 || data.code !== 0 || !data.data?.access_token) {
+      return withBrowserHint(classifyCheckinFailure(res, channel, { stage: "refresh", deferRetry: true, preferDetail: true }));
     }
     const d = data.data || {};
     return {
@@ -614,7 +604,7 @@ export const sub2apiAdapter = {
       return { ok: true, accessToken: auth.accessToken, refreshed: false, tokens: null };
     }
     const login = await this.login(channel);
-    if (!login.ok) return { ok: false, message: login.message, raw: login.raw };
+    if (!login.ok) return login;
     return {
       ok: true,
       accessToken: login.tokens.accessToken,
@@ -643,7 +633,7 @@ export const sub2apiAdapter = {
       // 「登录为什么不行」写清并标 needsBrowser —— 否则「登录要 Turnstile」的渠道会被
       // 误降到注定再失败一次的 gha_api，浏览器通道永远轮不到。
       return annotateAuthFailure(
-        { ok: false, message: ensured.message, raw: ensured.raw },
+        ensured,
         { auth: pickAuth(channel), refreshMsg: "", loginMsg: ensured.message || "" }
       );
     }
@@ -668,6 +658,7 @@ export const sub2apiAdapter = {
     let refreshMsg = "";
     let loginMsg = "";
     let authGatedByBrowser = false;
+    let authFailure = null;
     if (auth.refreshToken) {
       const refreshed = await this.refresh({
         ...channel,
@@ -678,6 +669,7 @@ export const sub2apiAdapter = {
         tokens = refreshed.tokens;
         retryVia = "refresh";
       } else {
+        authFailure = refreshed;
         refreshMsg = String(refreshed.message || "");
         if (browserOnlySignal(refreshed, { inspectRaw: true })) authGatedByBrowser = true;
       }
@@ -692,6 +684,7 @@ export const sub2apiAdapter = {
         tokens = login.tokens;
         retryVia = "relogin";
       } else {
+        authFailure = login;
         loginMsg = String(login.message || "");
         if (browserOnlySignal(login, { inspectRaw: true })) authGatedByBrowser = true;
       }
@@ -710,7 +703,7 @@ export const sub2apiAdapter = {
     // 两条回退都拿不到 token；ensureToken 阶段登录得到的 tokens 也要带上，供面板写回持久化
     return annotateAuthFailure(
       ensured.tokens && !result.tokens ? { ...result, tokens: ensured.tokens } : result,
-      { auth, refreshMsg, loginMsg, browserOnly: authGatedByBrowser }
+      { auth, refreshMsg, loginMsg, browserOnly: authGatedByBrowser, failure: authFailure }
     );
   },
 

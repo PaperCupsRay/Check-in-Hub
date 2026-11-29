@@ -116,4 +116,31 @@ await test('all adapters expose number field; non-checkin actions never retry', 
     assert.equal(r.attempts,1);
   } finally { delete adapters.fixture; }
 });
+await test('token aliases from later attempts replace earlier aliases in the returned bundle', async () => {
+  let calls = 0;
+  const r = await runCheckinWithRetry({ checkin: async c => {
+    calls++;
+    if (calls === 1) return { ok: false, httpStatus: 500, tokens: { accessToken: 'first', userId: 1, csrfToken: 'csrf' } };
+    assert.equal(c.auth.token, 'first');
+    return { ok: true, tokens: { token: 'latest', newApiUser: 2, authSession: null, ignored: 'not-a-token' } };
+  } }, channel, {}, instant);
+  assert.equal(r.tokens.token, 'latest');
+  assert.equal(r.tokens.accessToken, 'latest');
+  assert.equal(r.tokens.userId, 2);
+  assert.equal(r.tokens.newApiUser, 2);
+  assert.equal(r.tokens.authSession, '');
+  assert.equal(r.tokens.csrfToken, 'csrf');
+  assert.equal(r.tokens.ignored, undefined);
+});
+await test('confirmed success removes failure diagnostics and deferred retry flags', async () => {
+  for (const already of [false, true]) {
+    const r = await runCheckinWithRetry({
+      checkin: async () => ({ ok: false, diagnostic: { code: 'UPSTREAM_ERROR' }, retryable: true,
+        deferToGha: true, error: 'old failure', message: already ? 'already checked in today' : 'temporary error' }),
+      status: async () => ({ ok: true, status: { checkedInToday: true } }),
+    }, channel, {}, instant);
+    assert.equal(r.ok, true);
+    for (const key of ['diagnostic', 'retryable', 'deferRetry', 'deferToGha', 'error']) assert.equal(r[key], undefined, key);
+  }
+});
 console.log(`${checks} retry checks passed`);

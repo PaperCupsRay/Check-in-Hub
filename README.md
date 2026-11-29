@@ -20,6 +20,7 @@
 - **点击跳转**：点击渠道名称直接打开对应站点
 - **KV 自动持久化**：渠道默认读写 Cloudflare KV（`CHECKIN_KV`）；`localStorage` 仅作离线缓存
 - **访问密码**：可选 `ACCESS_PASSWORD` 保护面板与业务 API
+- **凭据显隐**：访问密码和所有密码型渠道字段均默认隐藏，可独立点击「显示 / 隐藏」；支持键盘操作，关闭弹窗、切换到后台或退出登录时重新隐藏，保存账号密码时保留首尾空格
 - **可选定时任务**：Cron 从 KV 读取渠道做服务端批量签到
 - **导入导出**：一键导出 / 导入渠道 JSON
 
@@ -84,7 +85,7 @@ cp .dev.vars.example .dev.vars
 |------|----------|------|----------|
 | `sub2api` | Sub2API 系站点（林夕 k40 / 百倍 100xlabs 等） | Bearer JWT | `POST /api/v1/check-in`；另有「抽奖」动作与「自动抽奖」开关（`POST /api/v1/lottery`） |
 | `newapi` | NewAPI / OneAPI 系 | Cookie + `New-Api-User`；带图片验证码的定制站**必须**有 `session=` | `POST /api/user/checkin`（有验证码时先 `POST /api/user/checkin/captcha` 取图） |
-| `agentrouter` | AgentRouter 等同系 | Cookie / 账密（登录前先 logout） | 查询用户信息自动签到，兼容 `sign_in` / `checkin` |
+| `agentrouter` | AgentRouter 等同系 | 用户名+密码；Cookie 辅助会话 | 先退出再登录触发签到，用新会话查询余额 |
 | `nodeseek` | NodeSeek（www.nodeseek.com） | Cookie | **`gha_browser` 通道**：真浏览器过 CF 挑战后，页面内 `POST /api/attendance?random=true`（收益=鸡腿） |
 | `linuxsb` | linux.sb（烧饼社区） | Cookie | **`gha_browser` 通道**：真浏览器过 CF 挑战后打开首页触发服务端自动签到；另有「抽称号」动作 |
 | `nodeloc` | NodeLoc（www.nodeloc.com，Discourse） | Cookie + CSRF | `POST /checkin`（form 编码 + `X-Checkin-Nonce`） |
@@ -155,7 +156,34 @@ cp .dev.vars.example .dev.vars
 **AgentRouter**
 
 - 用户名 + 密码（会先清理脏 session）
-- 或完整 Cookie；建议填写 `New-Api-User`
+- Cookie 可辅助会话；建议填写 `New-Api-User`。签到需要账密重新登录，单独查询用户信息不触发奖励。
+- 登录失败区分 WAF/人机验证、非 JSON 响应、限流、上游异常和凭证拒绝；兼容 `message` / `msg` / `error`。
+  诊断字段只保留 HTTP 状态、响应类型和已识别的拦截特征，不保存原始 HTML、Cookie 或令牌。
+- 临时登录失败使用下面的全局错误分类和延后补试机制。
+
+**公共错误分类与延后补试**
+
+- `src/checkin-errors.js` 提供响应解析、错误分类、凭证脱敏和诊断字段白名单。
+  区分网络/超时、WAF/人机验证、限流、上游异常、非 JSON/空响应、凭证拒绝、
+  接口不存在、业务拒绝、Worker 请求预算和执行异常；HTTP 200 本身不代表业务成功。
+- 所有 JS 适配器经公共执行入口返回的失败结果都会补充 `diagnostic`，保留原有业务结论和重试策略。
+  AgentRouter、Sub2API 的登录失败已直接复用分类器；Sub2API 刷新失败也复用，
+  同时保留“刷新 token → 账密登录”的恢复链，最终失败记录最后一次恢复失败的分类。
+- `src/deferred-retry.js` 不依赖渠道类型或账密登录方式。适配器确认可以延后再试时，
+  返回有效的 `diagnostic`，并明确设置 `retryable: true`、`deferRetry: true`。
+  默认走 `worker`、没有固定代理的渠道收到这类最终 GHA 失败后，才会持久化补试任务。
+  新适配器接入时应先完成自身凭证恢复和必要的签到状态确认，并限制请求超时；
+  不确定之前的 POST 是否成功时，不能仅凭状态码要求再次签到。
+- 依次等待 15、30、60 分钟，最多补试 3 次；每 15 分钟的独立 cron 检查到期任务，
+  每轮最多执行 2 个渠道，因此实际执行时间可能稍晚于到期时间。
+  补试通道每渠道最多 8 次网络请求、单次请求最多 15 秒，避免扩展到更多适配器后再次耗尽 Worker 请求预算。
+  重复回传不会重置次数或推迟任务；补试按渠道执行，不会重新签到健康渠道。
+  手动成功、停用、切换执行通道或固定代理后停止旧任务；当天成功不被旧失败覆盖。
+  补试结果仅回写允许的凭证字段，并按各渠道额度单位更新余额。所有补试均在北京时间当天内结束。
+- 密码错误、接口不存在、业务拒绝等永久失败不进入补试；`needsBrowser` 继续走浏览器降级链。
+  未明确声明延后补试的旧适配器只获得诊断信息，不会因此自动开启长期重试。
+  生效需要重新部署 Worker（包含独立 cron），并把执行脚本同步到 GitHub。
+  回归：`npm run test:errors`（全部离线，不访问真实签到接口）。
 
 **Obsidian Arc（Axis AI / ai.onyxaxis.org 等自建站）**
 
@@ -319,7 +347,9 @@ curl -X POST https://<your-worker>/api/cron/run \
 - 若失败形态是「登录接口本身要求人机验证（Turnstile）/ WAF」，换出口无解：适配器会标
   `needsBrowser`，Worker 直接把它降级到**浏览器通道**（不再浪费一次注定失败的 gha_api 运行）；
 - `gha_api` 侧同理：本次 run 没带 browser job 时，`scripts/gha-checkin.mjs` 会反向请求
-  面板补触发一次浏览器通道，否则这类渠道当天就漏签。
+  面板补触发一次浏览器通道，且只包含本批失败、可由浏览器接手的渠道，不会把常规
+  `gha_browser` 渠道一起重跑。workflow 使用 `concurrency.queue: max` 保留排队任务，
+  避免补跑请求替换尚未开始的常规签到任务。
 - **多家人机验证同时生效**（星见雅，2026-10-15 起）是**第四种形态**，也是最容易做错的：
   站点在 `/api/status` 里把 `checkin_turnstile_check` 与 `checkin_hcaptcha_check`
   **同时**置真，服务端要求**两个 token 都非空**：
@@ -539,6 +569,17 @@ checkin-hub/
     ├── index.js          # Worker 入口 + API
     ├── auth.js           # 访问密码 / 会话
     ├── kv.js             # CHECKIN_KV 读写
+    ├── channel-state.js  # 结果合并、当日成功保护、报告与 last_run
+    ├── channel-execution.js # 执行快照、配置指纹与回调有效性校验
+    ├── channel-credentials.js # 凭证白名单、别名同步、并发编辑保护
+    ├── channel-capabilities.js # 浏览器能力、执行通道与默认额度单位
+    ├── request-policy.js # 请求预算、超时、取消信号与原有传输封装
+    ├── cookies.js        # Cookie 解析、归一化、合并与跨出口过滤
+    ├── http-response.js  # HTTP 响应读取（不判定业务成功）
+    ├── redaction.js      # 敏感值收集、文本与结构化结果脱敏
+    ├── quota.js          # 余额/奖励提取与金额格式
+    ├── checkin-errors.js # 统一错误分类与安全诊断
+    ├── deferred-retry.js # 当日有界延后补试队列
     ├── ui.html           # 前端面板（单文件）
     └── adapters/
         ├── index.js
@@ -578,6 +619,7 @@ checkin-hub/
 | `npm run test:browser` | 只跑浏览器通道的纯函数判据（`python scripts/test-forum-browser.py` + `python scripts/test-captcha.py` + `python scripts/test-human-verify.py`，不联网、不开浏览器、不依赖 ddddocr） |
 | `npm run test:proxy` | 代理解析、GitHub 分发/回写、curl 行为、面板轮询和管理接口鉴权（全部 mock，不联网） |
 | `npm run test:tg` | Telegram 指令、按钮、Webhook 鉴权、重复更新和注册流程（mock，不联网） |
+| `npm run test:shared` | 公共模块、配置变更保护、请求预算/超时、凭证合并、前后端金额和路由一致性（mock，不联网） |
 
 ---
 
@@ -596,11 +638,32 @@ MIT
 
 - 每个渠道可设置 `options.retryCount`（面板「失败重试次数」）：整数 0–5。Worker 默认 **0**，避免批量签到时重试耗尽单次调用的 subrequest 额度；GitHub Actions 默认 **2**。显式设置后，该值覆盖执行通道默认值。
 - `0` 关闭同一执行通道的失败重试；已有的 Worker → Actions HTTP → 浏览器降级链仍保留。次数不在各调用层重复套循环。
-- Worker 遇到签到请求结果不确定时仍会查询一次状态，以免重复提交；Worker subrequest 限额错误会停止重试和降级分发。
+- Worker 遇到签到请求结果不确定时仍会查询一次状态，以免重复提交；渠道请求预算用尽时停止 Worker 请求，已配置 GitHub 集成则统一交给 Actions，不继续在原出口循环重试。
 - 网络错误、限流等可重试失败使用短退避（前两次等待 2 秒、5 秒）；明确的凭证失效、密码错误、接口不存在不空跑重试。
 - HTTP 签到真正要求验证码时，先复查今日状态，再交浏览器处理；不把全局 `turnstile_check` 当签到判据。查询已签到立即停止，不重复提交。
 - 浏览器失败重试优先换安全代理，每轮建立新的浏览器会话/验证码；成功立即停止。尝试次数和单次执行均受现有 job 剩余时间预算约束。
 - 刷新得到的凭证会用于后续尝试，并随最终结果写回；业务失败不丢弃已经刷新的有效凭证。
 - Telegram 中间通道结果使用「⏳ 待确认/正在自动兜底」，不计为成功或最终失败；最终结果由浏览器回传确认。
+- 手动启动 Actions 同样按所选通道运行：仅选 `gha_api` 不会额外启动常规浏览器批次，需要浏览器兜底时只分发本批失败渠道；仅选 `gha_browser` 不会运行 API 批次。
 
 这里的「轮次」指执行器的完整尝试，不等于 HTTP 请求数：登录修复、验证码两段式协议和 OCR 仍有各自的有限内部流程。它也不是整条跨通道降级链总计只能发 3 个请求。
+
+### 公共模块的复用边界
+
+- 定时签到、Telegram 手动签到、Actions 回传与延后补试统一通过 `channel-state.js` 生成结果记录、合并凭证与余额；写回前重新读取渠道，仅更新身份和凭证仍匹配的渠道，保留其他渠道和最新配置。独立保存当天签到成功记录，后续余额、状态查询或抽奖不会将其抹掉；旧失败或待确认结果不会覆盖当天已有的签到成功，查询成功也不作为签到成功。手动修改账号、凭证、站点地址或渠道类型时，面板清除旧账号的结果记录。被忽略的整批旧结果不替换 `last_run` 或重复通知。
+- 新执行器通过 `/api/kv/channels?execution=checkin` 获取带随机任务 ID、启动时间及 SHA-256 指纹的只读快照；回调核对渠道身份、凭证和执行选项，拒绝配置变更后的旧任务、跨北京时间日期的任务及已完成任务的重复回调。同一任务先保存刷新后的凭证、再回传浏览器分发失败时，仍可正常结束待确认状态。普通渠道读取和保存接口保持兼容，旧版无执行快照的回调保留身份及当日成功保护；完整指纹校验需同步更新 Worker 与两种执行脚本。已删除渠道的回调会忽略，不再替换报告或通知。
+- `channel-credentials.js` 仅接收允许的凭证字段；同步 NewAPI 的 token / 用户 ID 别名，支持显式清空会话 ID，阻止旧请求覆盖用户修改的账号或凭证。跨出口回传才过滤与 IP 绑定的 Cloudflare Cookie；普通请求保留原 Cookie，WAF-only 回传不清空已有会话。
+- 所有 JavaScript 适配器动作在统一入口使用 15 秒请求超时，并组合调用方取消信号；定时 Worker 的渠道请求共用 32 次预算，延后补试每渠道 8 次。策略封装原有传输，固定代理配置不允许悄悄直连或换代理；不新增业务 POST 的自动重试。
+- Actions HTTP 执行器使用 curl 实际接入固定代理，保留手动重定向、响应 Cookie、请求取消与超时，并校验目标和 HTTPS 代理的 TLS；浏览器重试只使用指定出口。浏览器不支持带认证的 SOCKS 固定代理时明确报错，不回退直连；NodeSeek 的 HTTP 快路径也不会绕过 SOCKS 配置。
+- 延后任务保存账号凭证的 SHA-256 指纹，执行前重新校验；排队期间变更登录配置会取消旧任务，执行中刷新出来的凭证会同步更新后续任务绑定。旧版无指纹任务会安全终止，等待新的签到任务或手动重试。
+  渠道停用或切换通道时，只清理匹配旧补试任务的待确认标记，同时保留较新的手动结果。
+- Cookie 处理与 HTTP 响应读取已从适配器抽出；响应解析成功、HTTP 200 都不代表业务成功。各站登录顺序、签到状态判据、验证码及抽奖规则继续留在适配器和浏览器流程中。
+- `channel-capabilities.js` 是 JavaScript 执行通道及浏览器能力的统一来源；Worker、Actions HTTP runner 和面板使用相同路由规则。Python 浏览器保留各站流程实现。
+- `redaction.js` 供错误诊断及 Telegram 输出复用，覆盖原始/刷新凭证、编码值、Cookie 组件、Bearer/JWT 和代理 URL；各输出面保留自己的字段白名单和长度限制。
+- 面板由 Worker 注入同一份凭证、Cookie、路由、签到状态与金额工具，不维护另一套换算公式。Sub2API 的 balance/reward 使用美元，NewAPI 家族按额度单位换算；零余额保留为零，微额金额保留四位，论坛积分、鸡腿与卡片不折算成美元。Actions 只接收签到动作，面板余额和状态查询继续调用对应的 Worker 动作，不会误分发签到工作流。
+
+KV 的重读合并属于乐观保护，不提供跨请求的原子事务或全局分布式锁。Actions 工作流继续使用共享并发组串行排队，浏览器兜底仅分发本批失败且适用的渠道。
+
+组合选择 `gha_api,gha_browser` 时，两个 job 按渠道的执行通道分工，浏览器只额外接收本次 API 失败且 Worker 已确认写入的渠道；精确指定单个执行通道时仍保留降级覆盖能力。回调返回逐渠道接收凭证，部分或全部被忽略的旧结果不会继续分发，也不会进入浏览器 artifact 清单。新版浏览器交接同时携带配置指纹，在分发时及浏览器开始执行前重新核对；正常刷新 token 使用已保存的新指纹，排队期间变更配置、跨天或出现较新的签到终态则跳过旧任务。artifact 读取仍兼容旧版纯渠道名清单。
+
+显式空名单与未传名单含义不同：空名单不执行任何渠道，非法或已删除/停用的分发目标会明确报错，不退回全量执行。没有匹配渠道时，执行器只保存空结果文件，不发送空签到回调。浏览器名单通过 JSON 传递，保留渠道名中的逗号。这些交接保护需要同步更新 Worker、工作流和两种执行脚本。

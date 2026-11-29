@@ -7,6 +7,7 @@ import { loadWorker } from "./test-helpers.mjs";
 const html = readFileSync(new URL("../src/ui.html", import.meta.url), "utf8");
 const packageInfo = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const markup = html.slice(0, html.indexOf("<script>"));
 const fragment = script.slice(script.indexOf("    /* ---------------- Telegram 交互 ---------------- */"), script.indexOf("    async function loadApp()"));
 const esc = script.slice(script.indexOf("    function escapeHtml("), script.indexOf("    function setSessionToken("));
 const queued = { id: "job-1", status: "queued", createdAt: 1000, message: "排队中", count: 1 };
@@ -14,7 +15,7 @@ const proxy = { rawUrl: "http://alice:private-password@proxy.example.com:80", ur
 
 function harness(api = async () => ({ ok: true })) {
   const nodes = new Map();
-  for (const match of html.matchAll(/\bid="([^"]+)"/g)) nodes.set(match[1], {
+  for (const match of markup.matchAll(/\bid="([^"]+)"/g)) nodes.set(match[1], {
     value: match[1] === "proxyRunner" ? "github" : "", textContent: "", innerHTML: "", disabled: false, listeners: {},
     addEventListener(type, fn) { this.listeners[type] = fn; },
   });
@@ -34,7 +35,7 @@ function harness(api = async () => ({ ok: true })) {
 
 test("完整内联脚本可编译，新增检测控件 ID 唯一", () => {
   assert.doesNotThrow(() => new vm.Script(script));
-  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  const ids = [...markup.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
   assert.equal(ids.length, new Set(ids).size);
   for (const id of ["proxyRunner", "btnTestProxies", "btnRefreshProxies", "proxyTestStatus"]) assert.ok(ids.includes(id));
 });

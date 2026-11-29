@@ -20,11 +20,13 @@ permissions:
 concurrency:
   group: checkin
   cancel-in-progress: false
+  # 保留常规 API、browser 和精确降级任务，避免新分发替换同组的旧 pending run。
+  queue: max
 
 jobs:
   # ---------- 通道一：纯 HTTP（Azure 出口 IP，过「封 CDN-IP」站） ----------
   api:
-    if: ${{ github.event_name != 'repository_dispatch' || contains(github.event.client_payload.runners, 'gha_api') }}
+    if: ${{ (github.event_name == 'repository_dispatch' && contains(github.event.client_payload.runners, 'gha_api')) || (github.event_name == 'workflow_dispatch' && contains(inputs.runners || 'gha_api', 'gha_api')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -55,7 +57,7 @@ jobs:
   # ---------- 通道二：Camoufox 过 WAF（gorouter / SeekAi 等 CF 挑战站） ----------
   # 同时承接降级链的最后一级：gha_api 失败的渠道由本 job 用浏览器模拟登录重试。
   browser:
-    if: ${{ always() && (github.event_name != 'repository_dispatch' || contains(github.event.client_payload.runners, 'gha_browser')) }}
+    if: ${{ always() && ((github.event_name == 'repository_dispatch' && contains(github.event.client_payload.runners, 'gha_browser')) || (github.event_name == 'workflow_dispatch' && contains(inputs.runners || 'gha_api', 'gha_browser'))) }}
     needs: api
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -65,7 +67,7 @@ jobs:
       # api job 产出的失败渠道清单（gha_api → gha_browser 降级源）。
       # api job 被跳过时该 artifact 不存在，continue-on-error 静默放行。
       - name: Download api fallback list
-        if: ${{ github.event_name != 'repository_dispatch' || contains(join(github.event.client_payload.runners || '[]', ','), 'gha_api') }}
+        if: ${{ (github.event_name == 'repository_dispatch' && contains(github.event.client_payload.runners, 'gha_api')) || (github.event_name == 'workflow_dispatch' && contains(inputs.runners || 'gha_api', 'gha_api')) }}
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
@@ -107,6 +109,8 @@ jobs:
           HUB_BASE_URL: ${{ secrets.HUB_BASE_URL }}
           HUB_SECRET: ${{ secrets.HUB_SECRET }}
           HUB_ACCESS_PASSWORD: ${{ secrets.HUB_ACCESS_PASSWORD }}
+          RUNNERS: ${{ github.event_name == 'repository_dispatch' && join(github.event.client_payload.runners, ',') || inputs.runners }}
+          CHECKIN_CONTINUATIONS: ${{ toJSON(github.event.client_payload.continuations) }}
           # 必须有头：无头下 Turnstile 组件 rendered 成功但永不签发 token（实测）。
           # 脚本在 CI 里会把它翻译成 Camoufox 的 headless="virtual"，自己拉 Xvfb。
           CHECKIN_HEADLESS: "false"
@@ -116,7 +120,7 @@ jobs:
           # 面板精确分发的渠道名（client_payload.names）。留空表示「本通道全部渠道」。
           # 不传的话本 job 会把所有 gha_browser 渠道都跑一遍 —— 这正是 commit 0785599
           # 在 api 侧修掉的那个 bug（每次 run 重复签到、指定渠道反而轮不到）。
-          CHECKIN_NAMES: ${{ github.event_name == 'repository_dispatch' && join(github.event.client_payload.names, ',') || '' }}
+          CHECKIN_NAMES: ${{ github.event_name == 'repository_dispatch' && toJSON(github.event.client_payload.names) || '' }}
           # gha_api 失败渠道清单（api job 的 artifact），供 browser job 降级重试
           API_FALLBACK_LIST: "api-artifact/gha-fallback.json"
           # 明知代理在解密 TLS 也照用（client_payload.allow_mitm=true 时开启，默认关）。

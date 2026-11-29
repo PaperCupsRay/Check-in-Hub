@@ -1,7 +1,15 @@
 import { listAdapters, runAction, getAdapter } from "./adapters/index.js";
-import { stripIpBoundCookies } from "./adapters/forum.js";
+import { createCredentialHelpers, applyChannelTokens } from "./channel-credentials.js";
+import { normalizeCookie } from "./cookies.js";
+import { createRequestBudget, withRequestPolicy } from "./request-policy.js";
+import { CHANNEL_CAPABILITIES, createRoutingHelpers, supportsBrowser, channelRunner } from "./channel-capabilities.js";
+import { collectSecrets, redactText, redactValue } from "./redaction.js";
+import { createQuotaHelpers, quotaPerUnit } from "./quota.js";
+import { createCheckinStateHelpers, persistChannelOutcomes, reportResult, saveRunResult, resultPending } from "./channel-state.js";
 import { isPermanentCheckinFailure } from "./checkin-retry.js";
-import { hasFixedProxy, withChannelTransport } from "./channel-transport.js";
+import { hasFixedProxy } from "./channel-transport.js";
+import { safeCheckinDiagnostic } from "./checkin-errors.js";
+import { DEFERRED_RETRY_CRON, checkinSucceededToday, scheduleDeferredRetry, deferredRetryNote, runDeferredRetries } from "./deferred-retry.js";
 import {
   authRequired,
   isAuthenticated,
@@ -15,7 +23,6 @@ import {
   getChannels,
   putChannels,
   getLastRun,
-  putLastRun,
   getProxies,
   putProxies,
 } from "./kv.js";
@@ -28,6 +35,7 @@ import {
 } from "./proxy.js";
 import uiHtml from "./ui.html";
 import { appVersion } from "./version.js";
+import { withExecutionContext, executionContextMatches, executionResultRecord, safeExecutionContext } from "./channel-execution.js";
 import { sendTelegram, formatCheckinReport, redactTelegramText } from "./tg.js";
 import { startProxyTest, getProxyTestStatus, getProxyTestTask, completeProxyTest, proxyRunnerAuthenticated } from "./proxy-test.js";
 import { handleTelegramWebhook, setupTelegramWebhook, getTelegramStatus } from "./tg-bot.js";
@@ -37,7 +45,14 @@ const { box } = _nacl;
 const util = _naclUtil;
 import { blake2b } from "@noble/hashes/blake2.js";
 
-const appUiHtml = uiHtml.replaceAll("__CHECKIN_HUB_VERSION__", appVersion);
+const appUiHtml = uiHtml.replaceAll("__CHECKIN_HUB_VERSION__", appVersion)
+  .replace("/*__CHECKIN_SHARED_HELPERS__*/", () => `
+    const quotaHelpers = (${createQuotaHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)});
+    const credentialHelpers = (${createCredentialHelpers.toString()})();
+    const routingHelpers = (${createRoutingHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)});
+    const checkinStateHelpers = (${createCheckinStateHelpers.toString()})();
+    const normalizeCookieValue = (${normalizeCookie.toString()});
+  `);
 
 export const SCHEDULED_CHANNEL_FETCH_BUDGET = 32;
 
@@ -117,6 +132,8 @@ function normalizeChannel(input = {}) {
     channel.options.turnstileSiteKey = input.turnstileSiteKey;
   }
   if (input.lastResult != null) channel.lastResult = input.lastResult;
+  if (input.lastCheckinResult != null) channel.lastCheckinResult = input.lastCheckinResult;
+  if (input.lastCheckinAttempt != null) channel.lastCheckinAttempt = input.lastCheckinAttempt;
   return channel;
 }
 
@@ -133,7 +150,7 @@ function storeChannel(input = {}) {
 function publicResult(action, result) {
   return {
     ok: !!result?.ok,
-    pending: !!(result?.pending || result?.degraded),
+    pending: resultPending(result),
     attempts: result?.attempts ?? null,
     maxAttempts: result?.maxAttempts ?? null,
     action,
@@ -144,6 +161,7 @@ function publicResult(action, result) {
     tokens: result?.tokens || null,
     raw: result?.raw ?? null,
     httpStatus: result?.httpStatus ?? null,
+    ...(safeCheckinDiagnostic(result?.diagnostic) ? { diagnostic: safeCheckinDiagnostic(result.diagnostic) } : {}),
   };
 }
 
@@ -183,54 +201,17 @@ function ghFallbackAvailable(env) {
   return !!(env.GH_TOKEN && env.GH_REPO);
 }
 
-function createChannelRequestBudget(limit = SCHEDULED_CHANNEL_FETCH_BUDGET) {
-  const max = Math.max(1, Number.isSafeInteger(Number(limit)) ? Number(limit) : SCHEDULED_CHANNEL_FETCH_BUDGET);
-  return {
-    limit: max,
-    used: 0,
-    deferred: false,
-    acquire() {
-      if (this.used >= this.limit) {
-        this.deferred = true;
-        return false;
-      }
-      this.used += 1;
-      return true;
-    },
-  };
-}
-
-function budgetedWorkerChannel(channel, budget) {
-  if (!budget || hasFixedProxy(channel)) return channel;
-  return withChannelTransport(channel, async (url, init) => {
-    if (!budget.acquire()) {
-      const error = new Error("Worker 子请求预算已用尽");
-      error.code = "CHANNEL_SUBREQUEST_BUDGET";
-      throw error;
-    }
-    return fetch(url, init);
-  });
-}
-
 // 换出口也不会成功的失败（凭证缺失/接口不存在/类型配错）不降级，避免浪费 Actions 运行。
 // 例外见下面的 browserOnly：适配器明确标了 needsBrowser 时以它为准，文案里的「需要」
 // 不该把「恰好只有浏览器能解」的失败拦在降级之外。
 const PERMANENT_FAIL_RE = /缺少|需要|未配置|不存在|404|无可用|未知渠道|不支持/;
-
-/**
- * 浏览器通道能兜住的渠道类型（对应 scripts/browser-checkin.py 的流程）。
- * nodeseek / linuxsb 走浏览器是唯一可行的路：它们全站在 Cloudflare 后面，而
- * cf_clearance 与签发它的出口 IP 绑定 —— 2026-10-13 实测 Worker 出口（302/403
- * 拦截页）与 Azure 出口（403 Just a moment）都过不去，只有真浏览器能过挑战。
- */
-const BROWSER_CAPABLE = new Set(["sub2api", "newapi", "nodeseek", "linuxsb"]);
 
 async function tryWorkerCheckin(channel, budget = null) {
   try {
     const result = await runAction(
       channel.type,
       "checkin",
-      budgetedWorkerChannel(channel, budget),
+      budget ? withRequestPolicy(channel, { budget, skipFixedProxy: true }) : channel,
       {},
       { defaultRetryCount: 0 },
     );
@@ -267,8 +248,8 @@ async function tryWorkerCheckin(channel, budget = null) {
  *   失败且非永久性错误 → 降级；适配器标了 needsBrowser 的失败（登录要 Turnstile/WAF，
  *   纯 HTTP 换出口无解）直接进 gha_browser 组，其余进 gha_api 组；
  * - 全部收集完再按通道各发一次 dispatch（一次 workflow run 承载整组渠道，
- *   避免逐渠道分发造成 N 次运行 N 份报告）；gha_api 内失败的渠道由
- *   gha-checkin.mjs 写 fallback 清单转交同次运行的 browser job。
+ *   避免逐渠道分发造成 N 次运行 N 份报告）；gha_api 内失败后只把已确认接收的
+ *   适用渠道转交浏览器，不重新分发常规浏览器组。
  *
  * 返回 [{ item, result, via }]：via = "worker" 为真实结果；via = "gha_api" /
  * "gha_browser" 是待确认占位（ok=false, pending=true），真实结果由 GHA 回传覆盖
@@ -281,7 +262,7 @@ async function batchCheckinCore(items, env, { budget = null } = {}) {
 
   for (const item of items) {
     const channel = normalizeChannel(item);
-    const runner = runnerOf(channel);
+    const runner = channelRunner(channel);
     if (runner !== "worker") {
       if (canFallback) {
         if (!groups.has(runner)) groups.set(runner, []);
@@ -302,7 +283,7 @@ async function batchCheckinCore(items, env, { budget = null } = {}) {
     // 需要浏览器才能过的失败（登录接口要 Turnstile / WAF）直接进浏览器通道：这类失败
     // 换出口没用，而 gha_api 与 Worker 跑的是同一份纯 HTTP 适配器，分发过去只会再失败
     // 一次。2026-09-24「林夕」实测：worker 与 gha_api 双失败，浏览器通道根本没被触发。
-    const browserOnly = !!result.needsBrowser && BROWSER_CAPABLE.has(channel.type);
+    const browserOnly = !!result.needsBrowser && supportsBrowser(channel.type);
     const permanent = !browserOnly && (isPermanentCheckinFailure(result) || PERMANENT_FAIL_RE.test(String(result.message || "")));
     const deferToGha = result.deferToGha === true;
     if (!result.ok && canFallback && (deferToGha || !permanent)) {
@@ -321,6 +302,7 @@ async function batchCheckinCore(items, env, { budget = null } = {}) {
           tokens: result.tokens || null,
           attempts: result.attempts ?? null,
           maxAttempts: result.maxAttempts ?? null,
+          ...(result.diagnostic ? { diagnostic: safeCheckinDiagnostic(result.diagnostic) } : {}),
           ...(browserOnly ? { needsBrowser: true } : {}),
           message: `worker 失败（${reason}），已降级 GitHub Actions · ${
             target === "gha_browser" ? "浏览器通道" : "纯 HTTP 通道"
@@ -344,6 +326,9 @@ async function batchCheckinCore(items, env, { budget = null } = {}) {
         o.via = "worker";
         o.result = {
           ok: false,
+          attempts: o.result.attempts ?? null,
+          maxAttempts: o.result.maxAttempts ?? null,
+          ...(o.result.diagnostic ? { diagnostic: o.result.diagnostic } : {}),
           ...(entry?.tokens ? { tokens: entry.tokens } : {}),
           message: entry?.reason
             ? `worker 失败（${entry.reason}），且 GHA 分发失败：${err.message || err}`
@@ -404,14 +389,14 @@ async function handleCheckin(request, env) {
     }
     // 签到推送 TG（余额/状态查询不打扰）。降级分发（via=gfa_*）的真实结果
     // 由 GHA 回传时推送，此处只在 worker 直连出结果时推送，避免重复。
-    if (action === "checkin" && env && via === "worker" && (channel.options?.runner || "worker") === "worker") {
+    if (action === "checkin" && env && via === "worker" && channelRunner(channel) === "worker") {
       await sendTelegram(
         env,
         formatCheckinReport("📌 单渠道签到", [
           {
             name: channel.name,
             ok: !!result?.ok,
-            pending: !!(result?.pending || result?.degraded),
+            pending: resultPending(result),
             message: result?.message || (result?.ok ? "ok" : "failed"),
             lottery: result?.result?.lottery || null,
           },
@@ -535,15 +520,17 @@ async function handleKvStatus(env) {
   });
 }
 
-async function handleKvGetChannels(env) {
+async function handleKvGetChannels(request, env) {
   try {
     const channels = await getChannels(env);
     const lastRun = await getLastRun(env);
+    const execution = new URL(request.url).searchParams.get("execution") === "checkin";
+    const snapshot = execution ? await Promise.all(channels.map(channel => withExecutionContext(channel))) : channels;
     return json({
       ok: true,
       kvBound: true,
       count: channels.length,
-      channels,
+      channels: snapshot,
       lastRun,
     });
   } catch (err) {
@@ -825,44 +812,15 @@ async function runScheduled(env) {
     enabled.push(item);
   }
 
-  const budget = ghFallbackAvailable(env) ? createChannelRequestBudget() : null;
+  const budget = ghFallbackAvailable(env) ? createRequestBudget(SCHEDULED_CHANNEL_FETCH_BUDGET) : null;
   const outcomes = await batchCheckinCore(enabled, env, { budget });
-  for (const { item, result, via } of outcomes) {
-    if (result.tokens) {
-      item.auth = { ...(item.auth || {}), ...result.tokens };
-    }
-    item.lastResult = {
-      ok: !!result.ok,
-      pending: !!(result.pending || result.degraded),
-      attempts: result.attempts ?? null,
-      maxAttempts: result.maxAttempts ?? null,
-      summary: `checkin: ${result.message || (result.ok ? "ok" : "failed")}`,
-      at: Date.now(),
-    };
-    results.push({
-      name: item.name,
-      type: item.type,
-      baseUrl: item.baseUrl,
-      ok: !!result.ok,
-      pending: !!(result.pending || result.degraded),
-      attempts: result.attempts ?? null,
-      maxAttempts: result.maxAttempts ?? null,
-      message: result.message,
-      // 签到顺带的抽奖结论（适配器放在 result.lottery 里）也要进 TG 报告
-      ...(result.result?.lottery ? { lottery: result.result.lottery } : {}),
-      ...(via !== "worker" ? { via } : {}),
-    });
-  }
-
-  await putChannels(env, channels);
-  const ran = results.filter((r) => !r.skipped);
-  if (!ran.length && skipped) {
-    const lastRun = { at: new Date().toISOString(), results, skipped };
-    await putLastRun(env, lastRun);
+  const { accepted } = await persistChannelOutcomes(env, outcomes);
+  results.push(...accepted.map(({ item, result, via }) => reportResult(item, result, { via })));
+  if (enabled.length && !accepted.length) return { ok: true, results, skipped, ignored: outcomes.length };
+  const lastRun = await saveRunResult(env, results, { skipped });
+  if (!enabled.length && skipped) {
     return { ok: false, message: "全部渠道均未启用", results, skipped, lastRun };
   }
-  const lastRun = { at: new Date().toISOString(), results, skipped };
-  await putLastRun(env, lastRun);
   // TG 通知（未配置 secrets 时静默跳过）
   const tg = await sendScheduledTelegram(
     env,
@@ -909,6 +867,21 @@ export async function runScheduledCron(env) {
   }
 }
 
+export async function runDeferredRetryCron(env) {
+  try {
+    const result = await runDeferredRetries(env);
+    if (result.results.length) {
+      await saveRunResult(env, result.results, { runner: "worker-delayed" });
+      await sendScheduledTelegram(env, formatCheckinReport("🔁 延后补试报告", result.results));
+    }
+    return result;
+  } catch {
+    // Exception text can contain transport URLs or credentials; keep cron logs bounded.
+    console.error("延后补试任务未完成，请检查 KV 与 Worker 状态");
+    return { ok: false, results: [], message: "延后补试任务未完成" };
+  }
+}
+
 /** Run only selected enabled channels, or channels whose latest check-in failed. */
 async function runSelectedCheckin(env, { selection = null, failedOnly = false } = {}) {
   if (!kvBound(env)) return { ok: false, message: "CHECKIN_KV 未绑定" };
@@ -940,25 +913,10 @@ async function runSelectedCheckin(env, { selection = null, failedOnly = false } 
   }
 
   const outcomes = await batchCheckinCore(targets, env);
-  const results = [];
-  for (const { item, result, via } of outcomes) {
-    if (result.tokens) item.auth = { ...(item.auth || {}), ...result.tokens };
-    item.lastResult = {
-      ok: !!result.ok, pending: !!(result.pending || result.degraded),
-      attempts: result.attempts ?? null, maxAttempts: result.maxAttempts ?? null,
-      summary: `checkin: ${result.message || (result.ok ? "ok" : "failed")}`, at: Date.now(),
-    };
-    results.push({
-      name: item.name, type: item.type, baseUrl: item.baseUrl,
-      ok: !!result.ok, message: result.message || (result.ok ? "签到成功" : "签到失败"),
-      pending: !!(result.pending || result.degraded),
-      attempts: result.attempts ?? null, maxAttempts: result.maxAttempts ?? null,
-      ...(result.result?.lottery ? { lottery: result.result.lottery } : {}),
-      ...(via !== "worker" ? { via } : {}),
-    });
-  }
-  await putChannels(env, channels);
-  await putLastRun(env, { at: new Date().toISOString(), runner: "telegram-manual", results });
+  const { accepted } = await persistChannelOutcomes(env, outcomes);
+  const results = accepted.map(({ item, result, via }) => reportResult(item, result, { via }));
+  if (!results.length) return { ok: true, message: "配置或签到状态已更新，已忽略旧结果", results, ignored: outcomes.length };
+  await saveRunResult(env, results, { runner: "telegram-manual" });
   const failed = results.filter((r) => !r.ok && !r.pending).length;
   const pending = results.filter((r) => r.pending).length;
   const title = failedOnly ? "🔁 失败渠道重试报告" : "📌 单渠道签到报告";
@@ -1024,62 +982,22 @@ function telegramChannelActions(adapter) {
   return options;
 }
 
-function telegramChannelSecrets(channel) {
-  const secrets = [];
-  const visit = (value, key = "") => {
-    if (typeof value === "string") {
-      if (value && (value.length >= 4 || /password|pass|token|cookie|secret|session|authorization/i.test(key))) secrets.push(value);
-      if (/cookie/i.test(key)) {
-        for (const part of value.split(";")) {
-          const separator = part.indexOf("=");
-          const token = separator >= 0 ? part.slice(separator + 1).trim() : "";
-          if (token) secrets.push(token);
-        }
-      }
-      return;
-    }
-    if (Array.isArray(value)) return value.forEach((item) => visit(item, key));
-    if (value && typeof value === "object") Object.entries(value).forEach(([name, item]) => visit(item, name));
-  };
-  visit(channel.auth);
-  return [...new Set(secrets)].sort((left, right) => right.length - left.length);
-}
-
 function safeTelegramText(value, channel, env) {
-  let text = String(value ?? "");
-  for (const secret of telegramChannelSecrets(channel)) {
-    text = text.split(secret).join("[已隐藏]").split(encodeURIComponent(secret)).join("[已隐藏]");
-  }
-  text = text.replace(/\b(Bearer|Basic)\s+[^\s,;]+/gi, "$1 [已隐藏]")
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[已隐藏]");
+  const text = redactText(value, { secrets: collectSecrets(channel.auth, { allValues: true }), replacement: "[已隐藏]" });
   return redactTelegramText(text, env).slice(0, 500);
 }
 
-function safeTelegramValue(value, channel, env, depth = 0) {
-  if (depth > 5) return undefined;
-  if (value == null || typeof value === "boolean" || typeof value === "number") return value;
-  if (typeof value === "string") return safeTelegramText(value, channel, env);
-  if (Array.isArray(value)) return value.slice(0, 20).map((item) => safeTelegramValue(item, channel, env, depth + 1));
-  if (typeof value !== "object") return undefined;
-  const output = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (/^raw$|token|cookie|secret|password|authorization|^headers?$|credential|email|base.?url|^url$/i.test(key)) continue;
-    const safe = safeTelegramValue(item, channel, env, depth + 1);
-    if (safe !== undefined) output[key] = safe;
-  }
-  return output;
+function safeTelegramValue(value, channel, env) {
+  return redactValue(value, text => safeTelegramText(text, channel, env));
 }
 
 async function persistTelegramActionTokens(env, original, channel, tokens) {
   if (!tokens || typeof tokens !== "object" || Array.isArray(tokens) || !Object.keys(tokens).length) return;
   const latest = await resolveTelegramChannel(env, original);
   if (!latest.ok || latest.channel.type !== channel.type || latest.channel.baseUrl !== channel.baseUrl) return;
-  const rotated = {};
-  for (const [key, value] of Object.entries(tokens)) {
-    if (latest.channel.auth[key] === channel.auth[key] && latest.channel.auth[key] !== value) rotated[key] = value;
-  }
-  if (!Object.keys(rotated).length) return;
-  latest.channels[latest.index] = { ...latest.original, auth: { ...(latest.original.auth || {}), ...rotated } };
+  const updated = applyChannelTokens(latest.original, tokens, { expectedAuth: channel.auth });
+  if (JSON.stringify(updated.auth) === JSON.stringify(latest.original.auth || {})) return;
+  latest.channels[latest.index] = updated;
   await putChannels(env, latest.channels);
 }
 
@@ -1134,7 +1052,7 @@ async function runTelegramChannelAction(env, target, action, extra = {}) {
       const lotteryInfo = await runAction(channel.type, "lotteryInfo", channel);
       await persistTelegramActionTokens(env, original, channel, lotteryInfo?.tokens);
       redactionChannel.auth.refreshed = lotteryInfo?.tokens;
-      if (lotteryInfo?.tokens) channel.auth = { ...channel.auth, ...lotteryInfo.tokens };
+      if (lotteryInfo?.tokens) channel.auth = applyChannelTokens(channel, lotteryInfo.tokens).auth;
       if (!lotteryInfo?.ok) {
         return { ok: false, action, message: safeTelegramText(lotteryInfo?.message || "读取抽奖状态失败", redactionChannel, env) };
       }
@@ -1158,19 +1076,16 @@ async function runTelegramChannelAction(env, target, action, extra = {}) {
     });
     await persistTelegramActionTokens(env, original, channel, result?.tokens);
     redactionChannel.auth.returned = result?.tokens;
-    if (result?.tokens) channel.auth = { ...channel.auth, ...result.tokens };
+    if (result?.tokens) channel.auth = applyChannelTokens(channel, result.tokens).auth;
     return {
       ok: !!result?.ok,
       action,
-      pending: !!(result?.pending || result?.degraded),
+      pending: resultPending(result),
       skipped: !!result?.skipped,
       message: safeTelegramText(result?.message || (result?.ok ? "操作完成" : "操作失败"), redactionChannel, env),
       ...(result?.user ? { user: {
         ...safeTelegramValue(result.user, redactionChannel, env),
-        quotaPerUnit: (() => {
-          const quotaPerUnit = Number(result.user.quotaPerUnit ?? result.user.raw?.quota_per_unit ?? result.user.raw?.QuotaPerUnit ?? result.user.raw?.quotaPerUnit);
-          return Number.isFinite(quotaPerUnit) && quotaPerUnit > 0 ? quotaPerUnit : 500000;
-        })(),
+        quotaPerUnit: quotaPerUnit(result.user.raw, result.user, CHANNEL_CAPABILITIES[channel.type]?.quotaPerUnit ?? 500000),
       } } : {}),
       ...(result?.status ? { status: safeTelegramValue(result.status, redactionChannel, env) } : {}),
       ...(result?.result ? { result: safeTelegramValue(result.result, redactionChannel, env) } : {}),
@@ -1256,11 +1171,6 @@ function isPublicPath(pathname, method) {
  *   gha_api     — GitHub Actions 纯 HTTP（Azure 出口，过「封 CDN IP」站）
  *   gha_browser — GitHub Actions + CloakBrowser 反检测浏览器（过 WAF/CF 挑战站）
  */
-const RUNNERS = new Set(["worker", "gha_api", "gha_browser"]);
-
-function runnerOf(channel) {
-  return RUNNERS.has(channel?.options?.runner) ? channel.options.runner : "worker";
-}
 
 /**
  * GitHub Actions 执行端：签到不再从 Worker 出口直连目标站（部分站点封禁
@@ -1287,10 +1197,18 @@ async function handleGhDispatch(request, env) {
   try {
     body = await request.json();
   } catch {
-    body = {};
+    return json({ ok: false, error: "Invalid JSON body" }, 400);
   }
-  const requested = Array.isArray(body.runners) ? body.runners.filter((r) => RUNNERS.has(r)) : null;
-  const requestedNames = Array.isArray(body.names) ? body.names.map(String).filter(Boolean) : null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ ok: false, error: "请求体必须是对象" }, 400);
+  if (Object.hasOwn(body, "runners") && (!Array.isArray(body.runners) || !body.runners.length ||
+    body.runners.some(runner => !["gha_api", "gha_browser"].includes(runner)))) {
+    return json({ ok: false, error: "runners 必须是非空的 Actions 通道数组" }, 400);
+  }
+  if (Object.hasOwn(body, "names") && (!Array.isArray(body.names) || body.names.some(name => typeof name !== "string" || !name.trim()))) {
+    return json({ ok: false, error: "names 必须是渠道名称数组" }, 400);
+  }
+  const requested = body.runners ? [...new Set(body.runners)] : null;
+  const requestedNames = body.names ?? null;
 
   let channels = [];
   try {
@@ -1298,14 +1216,32 @@ async function handleGhDispatch(request, env) {
   } catch (err) {
     return json({ ok: false, error: `读取 KV 失败: ${err.message}` }, 500);
   }
-  const names = requestedNames
+  let names = requestedNames
     ? [...new Set(requestedNames)]
     : channels
         .filter((c) => c.enabled !== false)
-        .filter((c) => (requested ? requested.includes(runnerOf(c)) : runnerOf(c) !== "worker"))
+        .filter((c) => (requested ? requested.includes(channelRunner(c)) : channelRunner(c) !== "worker"))
         .map((c) => c.name);
   if (!names.length) {
     return json({ ok: false, error: "没有属于所选通道的启用渠道" }, 422);
+  }
+  const byName = new Map(channels.filter(channel => channel.enabled !== false).map(channel => [channel.name, channel]));
+  if (names.some(name => !byName.has(name))) return json({ ok: false, error: "所选渠道已删除或停用，请刷新后重试" }, 422);
+  const continuations = [];
+  if (Object.hasOwn(body, "continuations")) {
+    if (!Array.isArray(body.continuations) || body.continuations.length !== names.length ||
+      new Set(body.continuations.map(entry => entry?.name)).size !== names.length ||
+      body.continuations.some(entry => !names.includes(entry?.name) || !safeExecutionContext(entry.executionContext))) {
+      return json({ ok: false, error: "continuations 必须逐个对应所选渠道及其执行快照" }, 400);
+    }
+    for (const entry of body.continuations) {
+      const channel = byName.get(entry.name);
+      if (await executionContextMatches(channel, entry.executionContext)) {
+        continuations.push({ name: entry.name, executionContext: safeExecutionContext(entry.executionContext) });
+      }
+    }
+    names = names.filter(name => continuations.some(entry => entry.name === name));
+    if (!names.length) return json({ ok: true, dispatched: false, names: [], message: "旧任务已结束或配置已变更，未继续分发浏览器签到" });
   }
 
   const resp = await fetch(`https://api.github.com/repos/${env.GH_REPO}/dispatches`, {
@@ -1321,6 +1257,7 @@ async function handleGhDispatch(request, env) {
       client_payload: {
         runners: requested || ["gha_api", "gha_browser"],
         names,
+        ...(continuations.length ? { continuations } : {}),
         callbackSecret: crypto.randomUUID(),
         requestedAt: new Date().toISOString(),
       },
@@ -1329,6 +1266,8 @@ async function handleGhDispatch(request, env) {
   if (resp.status === 204) {
     return json({
       ok: true,
+      dispatched: true,
+      names,
       message: `已触发 GitHub Actions（${(requested || ["gha_api", "gha_browser"]).join(" + ")}），渠道 ${names.length} 个：${names.join("、")}`,
     });
   }
@@ -1360,62 +1299,38 @@ async function handleGhResult(request, env) {
   } catch (err) {
     return json({ ok: false, error: `读取 KV 失败: ${err.message}` }, 500);
   }
-  const byName = new Map(channels.map((c) => [c.name, c]));
-  let merged = 0;
-  for (const r of results) {
-    const ch = byName.get(r.name);
-    if (!ch) continue;
-    ch.lastResult = {
-      ok: !!r.ok,
-      pending: !!(r.pending || r.degraded),
-      attempts: r.attempts ?? null,
-      maxAttempts: r.maxAttempts ?? null,
-      action: "checkin",
-      summary: `gha: ${r.message || (r.ok ? "ok" : "failed")}`,
-      at: Date.now(),
-    };
-    if (r.quotaInfo) ch.quotaInfo = { ...(ch.quotaInfo || {}), ...r.quotaInfo };
-    // 浏览器登录流程产生的新凭证写回 KV：sub2api 的 accessToken/refreshToken，
-    // 以及社区站（NodeSeek / linux.sb）用账密登录换到的 Cookie —— 后者是「填账密就不用
-    // 手抄 Cookie」的关键：不回写的话每次都要重新登录一遍。
-    // cf_clearance 这类与出口 IP 绑定的 cookie 会被 stripIpBoundCookies 去掉。
-    if (r.newTokens) {
-      ch.auth = { ...(ch.auth || {}) };
-      const tokens = r.newTokens;
-      const accessToken = tokens.accessToken || (ch.type === "newapi" ? tokens.token : null);
-      if (accessToken) {
-        ch.auth.accessToken = accessToken;
-        if (ch.type === "newapi") ch.auth.token = accessToken;
-      }
-      if (Object.prototype.hasOwnProperty.call(tokens, "authSession")) ch.auth.authSession = tokens.authSession ?? "";
-      if (tokens.accessExpiresAt) ch.auth.accessExpiresAt = tokens.accessExpiresAt;
-      if (tokens.refreshToken) ch.auth.refreshToken = tokens.refreshToken;
-      const userId = tokens.userId ?? (ch.type === "newapi" ? tokens.newApiUser : null);
-      if (userId != null && userId !== "") {
-        ch.auth.userId = userId;
-        if (ch.type === "newapi") ch.auth.newApiUser = userId;
-      }
-      if (r.newTokens.cookie) {
-        const fresh = stripIpBoundCookies(r.newTokens.cookie);
-        if (fresh) ch.auth.cookie = fresh;
-      }
-    }
-    merged++;
+  const byName = new Map(channels.map(channel => [channel.name, channel]));
+  const outcomes = [], ordered = [];
+  let stale = 0;
+  for (const result of results) {
+    const item = result && typeof result === "object" && !Array.isArray(result) ? byName.get(result.name) : null;
+    if (!item) { stale++; continue; }
+    if (item.enabled === false || result.type != null && result.type !== item.type || result.baseUrl != null && result.baseUrl !== item.baseUrl ||
+        result.channelId != null && result.channelId !== item.id) { stale++; continue; }
+    if (result.executionContext != null && !await executionContextMatches(item, result.executionContext)) { stale++; continue; }
+    if ((!result.ok || resultPending(result)) && checkinSucceededToday(item)) { stale++; continue; }
+    const execution = await executionResultRecord(item, result);
+    const retry = await scheduleDeferredRetry(env, item, result);
+    const outcome = { item, result: retry ? { ...result, pending: true,
+      message: `${result.message || "签到失败"} · ${deferredRetryNote(retry)}` } : result,
+      crossExit: true, source: "gha", deferredRetry: retry, execution,
+      ...(result.executionContext != null ? { guard: latest => executionContextMatches(latest, result.executionContext) } : {}) };
+    outcomes.push(outcome);
+    ordered.push(outcome);
   }
-  if (merged) await putChannels(env, channels);
-  const flat = results.map((r) => ({
-    name: r.name, ok: !!r.ok, pending: !!(r.pending || r.degraded),
-    attempts: r.attempts ?? null, maxAttempts: r.maxAttempts ?? null,
-    message: r.message, lottery: r.lottery || null,
-  }));
-  await putLastRun(env, {
-    at: new Date().toISOString(),
-    runner: "github-actions",
-    results: flat,
+  const { accepted, ignored } = await persistChannelOutcomes(env, outcomes);
+  const acceptedResults = new Set(accepted.map(outcome => outcome.result));
+  const flat = ordered.filter(outcome => acceptedResults.has(outcome.result))
+    .map(({ item, result }) => reportResult(item, result, { includeChannel: false }));
+  const merged = accepted.length;
+  const receipts = accepted.map(({ item }) => {
+    const execution = item.lastResult?.execution;
+    return { name: item.name, ...(execution ? { executionContext: { id: execution.id, at: execution.at, fingerprint: execution.savedFingerprint } } : {}) };
   });
-  // TG 通知 GitHub Actions 回传的签到结果
+  if (!flat.length) return json({ ok: true, merged, count: results.length, ignored: results.length, accepted: [] });
+  await saveRunResult(env, flat, { runner: "github-actions" });
   await sendTelegram(env, formatCheckinReport("🤖 GitHub Actions 签到报告", flat));
-  return json({ ok: true, merged, count: results.length });
+  return json({ ok: true, merged, count: results.length, accepted: receipts, ...(ignored.length + stale ? { ignored: ignored.length + stale } : {}) });
 }
 
 /**
@@ -1675,11 +1590,9 @@ export default {
       return handleGhResult(request, env);
     }
 
-
     if (request.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
       return html(appUiHtml);
     }
-
 
     if (request.method === "GET" && pathname === "/api/adapters") {
       return json({ ok: true, adapters: listAdapters() });
@@ -1715,7 +1628,7 @@ export default {
       return handleKvStatus(env);
     }
     if (pathname === "/api/kv/channels" && request.method === "GET") {
-      return handleKvGetChannels(env);
+      return handleKvGetChannels(request, env);
     }
     if (pathname === "/api/kv/channels" && (request.method === "PUT" || request.method === "POST")) {
       return handleKvPutChannels(request, env);
@@ -1746,6 +1659,6 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runScheduledCron(env));
+    ctx.waitUntil(event.cron === DEFERRED_RETRY_CRON ? runDeferredRetryCron(env) : runScheduledCron(env));
   },
 };

@@ -1,3 +1,4 @@
+import { collectSecrets, redactText } from "./redaction.js";
 /**
  * Telegram 通知：签到结果汇总推送到 TG Bot。
  * Token/ChatID 通过 Worker secrets 配置：
@@ -21,14 +22,10 @@ function escapeHtml(s) {
 
 /** 对外诊断文本不回显令牌、Webhook secret 或请求 URL。 */
 export function redactTelegramText(text, env = {}, { stripUrls = true } = {}) {
-  let value = String(text ?? "");
-  if (stripUrls) value = value.replace(/https?:\/\/\S+/gi, "[URL已隐藏]");
-  for (const key of ["TG_BOT_TOKEN", "TG_WEBHOOK_SECRET", "ACCESS_PASSWORD", "SESSION_SECRET", "CRON_SECRET", "GH_TOKEN"]) {
-    const secret = env[key] && String(env[key]);
-    if (!secret) continue;
-    value = value.split(secret).join("***").split(encodeURIComponent(secret)).join("***");
-  }
-  return value.slice(0, 1000);
+  const secrets = Object.fromEntries(["TG_BOT_TOKEN", "TG_WEBHOOK_SECRET", "ACCESS_PASSWORD", "SESSION_SECRET", "CRON_SECRET", "GH_TOKEN"]
+    .map(key => [key, env[key]]));
+  return redactText(text, { secrets: collectSecrets(secrets, { allValues: true }), replacement: "***", stripUrls,
+    urlReplacement: "[URL已隐藏]", maxLength: 1000 });
 }
 
 /**

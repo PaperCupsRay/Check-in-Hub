@@ -1,4 +1,8 @@
+import { formatUsd as sharedFormatUsd } from "../quota.js";
+import { readHttpResponse as readJson, joinUrl } from "../http-response.js";
+import { mergeCookie, normalizeCookie } from "../cookies.js";
 import { channelFetch } from "../channel-transport.js";
+import { applyChannelTokens } from "../channel-credentials.js";
 /**
  * New API (one-api fork) check-in adapter
  * Observed from:
@@ -21,10 +25,6 @@ import { channelFetch } from "../channel-transport.js";
  * Check-in: POST /api/user/checkin  (?turnstile= only when the site enables it;
  *           check /api/status → turnstile_checkin before assuming it is needed)
  */
-
-function joinUrl(base, path) {
-  return `${String(base).replace(/\/+$/, "")}${path.startsWith("/") ? path : `/${path}`}`;
-}
 
 // FreeGG HAR: /api/user/self grants the daily allowance; standard check-in is disabled.
 // Do not generalize checkin_enabled=false to other New API deployments.
@@ -99,9 +99,7 @@ function currentDate(tz = "Asia/Shanghai") {
 }
 
 function quotaUsd(quota, perUnit = 500000) {
-  const n = Number(quota) / (Number(perUnit) || 500000);
-  if (!Number.isFinite(n)) return null;
-  return `$${n.toFixed(Math.abs(n) > 0 && Math.abs(n) < 0.01 ? 4 : 2)}`;
+  return sharedFormatUsd(quota, { perUnit });
 }
 
 /**
@@ -146,94 +144,6 @@ function statusSummary(st, tz) {
   return parts.join(" · ");
 }
 
-function parseSetCookie(res) {
-  // Workers/fetch may expose getSetCookie()
-  const cookies = [];
-  if (typeof res.headers.getSetCookie === "function") {
-    for (const c of res.headers.getSetCookie()) cookies.push(c);
-  } else {
-    const single = res.headers.get("set-cookie");
-    if (single) cookies.push(single);
-  }
-  const pairs = [];
-  for (const c of cookies) {
-    const first = String(c).split(";")[0];
-    if (first && first.includes("=")) pairs.push(first);
-  }
-  return pairs;
-}
-
-function mergeCookie(existing, setPairs) {
-  const map = new Map();
-  for (const part of String(existing || "")
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean)) {
-    const i = part.indexOf("=");
-    if (i > 0) map.set(part.slice(0, i), part.slice(i + 1));
-  }
-  for (const part of setPairs) {
-    const i = part.indexOf("=");
-    if (i > 0) map.set(part.slice(0, i), part.slice(i + 1));
-  }
-  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
-}
-
-async function readJson(res) {
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = { raw: text };
-  }
-  return { status: res.status, ok: res.ok, data, headers: res.headers, setCookies: parseSetCookie(res) };
-}
-
-/**
- * Normalize pasted cookie strings from DevTools / extensions.
- * Accepts:
- *  - document.cookie style: "a=1; b=2"
- *  - header style: "Cookie: a=1; b=2"
- *  - multi-line Application panel dumps
- * Drops browser-only noise that is not sent as Cookie (sessionStorage keys etc.)
- */
-function normalizeCookie(input) {
-  let s = String(input || "")
-    .replace(/^\uFEFF/, "")
-    .replace(/\r\n/g, "\n")
-    .trim();
-  if (!s) return "";
-  s = s.replace(/^cookie\s*:\s*/i, "");
-  // multi-line "name\tvalue" or "name=value" dumps → join
-  if (s.includes("\n")) {
-    const pairs = [];
-    for (const line of s.split("\n").map((l) => l.trim()).filter(Boolean)) {
-      if (/^(name|cookie)\b/i.test(line) && !line.includes("=")) continue;
-      if (line.includes("\t")) {
-        const [n, ...rest] = line.split("\t");
-        if (n && rest.length) pairs.push(`${n.trim()}=${rest.join("\t").trim()}`);
-        continue;
-      }
-      if (line.includes("=")) pairs.push(line.replace(/;\s*$/, ""));
-    }
-    s = pairs.join("; ");
-  }
-  // collapse whitespace around separators
-  s = s
-    .split(";")
-    .map((p) => p.trim())
-    .filter(Boolean)
-    .filter((p) => {
-      const name = p.split("=")[0].trim().toLowerCase();
-      // not cookie material
-      if (!name || name.startsWith("_cfpre_")) return false;
-      return true;
-    })
-    .join("; ");
-  return s;
-}
-
 function pickAuth(channel) {
   const auth = channel.auth || {};
   const token = String(auth.token || auth.accessToken || "").trim().replace(/^Bearer\s+/i, "");
@@ -263,11 +173,9 @@ function pickAuth(channel) {
 
 // Pass refreshed credentials to every request in this action, without a global cache.
 function sessionChannel(channel, ensured) {
-  const tokens = ensured.tokens || {};
-  return { ...channel, auth: { ...channel.auth, ...tokens,
-    ...(tokens.accessToken ? { token: tokens.accessToken } : {}),
+  return applyChannelTokens(channel, { ...ensured.tokens,
     ...(ensured.cookie ? { cookie: ensured.cookie } : {}),
-  } };
+  });
 }
 
 const MODERN_CREDENTIAL_GUIDE =
@@ -430,7 +338,6 @@ const CAPTCHA_GUIDE =
   "若渠道里还填了账密，脚本会在会话失效时自动换新 session 并写回配置。" +
   "该站 2026-10-15 起还要求请求从站点页面发起（认 Origin / Referer），" +
   "浏览器通道的页内 fetch 天然满足。";
-
 
 const RECAPTCHA_GUIDE =
   "该站用 Google reCAPTCHA v2 保护签到，纯 HTTP 通道产不出 token：必须真实浏览器点一次" +

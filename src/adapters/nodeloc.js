@@ -1,3 +1,5 @@
+import { readHttpResponse as readJson, joinUrl } from "../http-response.js";
+import { normalizeCookie, mergeCookie } from "../cookies.js";
 import { channelFetch } from "../channel-transport.js";
 /**
  * NodeLoc（https://www.nodeloc.com）签到适配器
@@ -24,10 +26,6 @@ import { channelFetch } from "../channel-transport.js";
  * 鉴权：Discourse 的会话 Cookie（_t）+ 会话级 CSRF token（GET /session/csrf.json）。
  */
 
-function joinUrl(base, path) {
-  return `${String(base).replace(/\/+$/, "")}${path.startsWith("/") ? path : `/${path}`}`;
-}
-
 const CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
 
@@ -37,37 +35,6 @@ function makeNonce() {
   return `${rand()}${rand()}`;
 }
 
-/* 只复用 forum.js 里这一个零件，其余本文件自带（readJson 还要读 location / setCookies） */
-import { mergeCookie } from "./forum.js";
-
-function normalizeCookie(input) {
-  let s = String(input || "")
-    .replace(/^\uFEFF/, "")
-    .replace(/\r\n/g, "\n")
-    .trim();
-  if (!s) return "";
-  s = s.replace(/^cookie\s*:\s*/i, "");
-  if (s.includes("\n")) {
-    const pairs = [];
-    for (const line of s.split("\n").map((l) => l.trim()).filter(Boolean)) {
-      if (/^(name|cookie)\b/i.test(line) && !line.includes("=")) continue;
-      if (line.includes("\t")) {
-        const [n, ...rest] = line.split("\t");
-        if (n && rest.length) pairs.push(`${n.trim()}=${rest.join("\t").trim()}`);
-        continue;
-      }
-      if (line.includes("=")) pairs.push(line.replace(/;\s*$/, ""));
-    }
-    s = pairs.join("; ");
-  }
-  return s
-    .split(";")
-    .map((p) => p.trim())
-    .filter(Boolean)
-    .filter((p) => !p.split("=")[0].trim().toLowerCase().startsWith("_cfpre_"))
-    .join("; ");
-}
-
 function pickAuth(channel) {
   const auth = channel.auth || {};
   return {
@@ -75,19 +42,6 @@ function pickAuth(channel) {
     cookie: normalizeCookie(auth.cookie || auth.session || ""),
     csrf: String(auth.csrfToken || auth.csrf || "").trim(),
   };
-}
-
-async function readJson(res) {
-  const text = await res.text();
-  let data = null;
-  let parsed = false;
-  try {
-    data = text ? JSON.parse(text) : null;
-    parsed = true;
-  } catch {
-    data = { raw: text };
-  }
-  return { status: res.status, ok: res.ok, parsed, data, headers: res.headers };
 }
 
 function looksLikeCfChallenge(data, status) {

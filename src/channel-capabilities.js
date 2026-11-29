@@ -1,0 +1,33 @@
+/** Execution capabilities, independent of adapters and their business/login implementations. */
+const capability = (browser, quotaPerUnit = null) => Object.freeze({ browser, quotaPerUnit });
+export const CHANNEL_CAPABILITIES = Object.freeze({
+  sub2api: capability(true, 1), newapi: capability(true, 500000),
+  agentrouter: capability(false, 500000), anyrouter: capability(false, 500000),
+  nodeseek: capability(true), linuxsb: capability(true), nodeloc: capability(false), onyxaxis: capability(false),
+});
+export const EXECUTION_RUNNERS = Object.freeze(["worker", "gha_api", "gha_browser"]);
+export function createRoutingHelpers(capabilities) {
+  const helpers = {
+    supportsBrowser(type) { return capabilities[type]?.browser === true; },
+    configuredRunner(channel) {
+      return ["worker", "gha_api", "gha_browser"].includes(channel?.options?.runner) ? channel.options.runner : "worker";
+    },
+    channelRunner(channel) {
+      const runner = helpers.configuredRunner(channel);
+      if (String(channel?.options?.proxyUrl || "").trim()) return runner === "gha_browser" && helpers.supportsBrowser(channel.type) ? runner : "gha_api";
+      return runner;
+    },
+    executionRunner(channel, runners, named = false) {
+      if (named && runners.length === 1) return runners[0];
+      const runner = helpers.channelRunner(channel);
+      return named && runner === "worker" && runners.includes("gha_api") ? "gha_api" : runner;
+    },
+    selectRunnerChannels(channels, runners, names, executor) {
+      const wanted = names == null ? null : new Set(names);
+      return channels.filter(channel => channel.enabled !== false && channel.baseUrl && (!wanted || wanted.has(channel.name)) &&
+        helpers.executionRunner(channel, runners, wanted !== null) === executor);
+    },
+  };
+  return helpers;
+}
+export const { supportsBrowser, configuredRunner, channelRunner, executionRunner, selectRunnerChannels } = createRoutingHelpers(CHANNEL_CAPABILITIES);

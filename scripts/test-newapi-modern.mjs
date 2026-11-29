@@ -1,3 +1,5 @@
+import { applyChannelTokens } from "../src/channel-credentials.js";
+import { channelRunner } from "../src/channel-capabilities.js";
 /** Cookie-authenticated New API refresh regression; all fetches are mocked. */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -172,7 +174,7 @@ try {
     const html = fs.readFileSync(new URL("../src/ui.html", import.meta.url), "utf8");
     const start = html.indexOf("    function mergeTokens(");
     const end = html.indexOf("    async function maybeRefreshUser", start);
-    const merge = vm.runInNewContext(`(${html.slice(start, end).trim()})`);
+    const merge = vm.runInNewContext(`(${html.slice(start, end).trim()})`, { credentialHelpers: { applyChannelTokens } });
     const ch = channel({ token: OLD });
     const result = merge(ch, { accessToken: FRESH, cookie: ROTATED_COOKIE, authSession: SID });
     assert.equal(result.auth.token, FRESH);

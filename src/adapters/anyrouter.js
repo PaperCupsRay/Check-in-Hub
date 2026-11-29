@@ -1,3 +1,6 @@
+import { formatUsd as sharedFormatUsd } from "../quota.js";
+import { readHttpResponse as readJson, joinUrl } from "../http-response.js";
+import { mergeCookie, normalizeCookie } from "../cookies.js";
 import { channelFetch } from "../channel-transport.js";
 /**
  * AnyRouter adapter (NewAPI / OneAPI family)
@@ -21,74 +24,6 @@ import { channelFetch } from "../channel-transport.js";
  *   after  = GET /api/user/self
  *   reward ≈ after.quota - before.quota
  */
-
-function joinUrl(base, path) {
-  return `${String(base).replace(/\/+$/, "")}${path.startsWith("/") ? path : `/${path}`}`;
-}
-
-function parseSetCookie(res) {
-  const cookies = [];
-  if (typeof res.headers.getSetCookie === "function") {
-    for (const c of res.headers.getSetCookie()) cookies.push(c);
-  } else {
-    const single = res.headers.get("set-cookie");
-    if (single) cookies.push(single);
-  }
-  const pairs = [];
-  for (const c of cookies) {
-    const first = String(c).split(";")[0];
-    if (first && first.includes("=")) pairs.push(first);
-  }
-  return pairs;
-}
-
-function mergeCookie(existing, setPairs) {
-  const map = new Map();
-  for (const part of String(existing || "")
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean)) {
-    const i = part.indexOf("=");
-    if (i > 0) map.set(part.slice(0, i), part.slice(i + 1));
-  }
-  for (const part of setPairs || []) {
-    const i = part.indexOf("=");
-    if (i > 0) map.set(part.slice(0, i), part.slice(i + 1));
-  }
-  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
-}
-
-function normalizeCookie(input) {
-  let s = String(input || "")
-    .replace(/^\uFEFF/, "")
-    .replace(/\r\n/g, "\n")
-    .trim();
-  if (!s) return "";
-  s = s.replace(/^cookie\s*:\s*/i, "");
-  if (s.includes("\n")) {
-    const pairs = [];
-    for (const line of s.split("\n").map((l) => l.trim()).filter(Boolean)) {
-      if (/^(name|cookie)\b/i.test(line) && !line.includes("=")) continue;
-      if (line.includes("\t")) {
-        const [n, ...rest] = line.split("\t");
-        if (n && rest.length) pairs.push(`${n.trim()}=${rest.join("\t").trim()}`);
-        continue;
-      }
-      if (line.includes("=")) pairs.push(line.replace(/;\s*$/, ""));
-    }
-    s = pairs.join("; ");
-  }
-  return s
-    .split(";")
-    .map((p) => p.trim())
-    .filter(Boolean)
-    .filter((p) => {
-      const name = p.split("=")[0].trim().toLowerCase();
-      if (!name || name.startsWith("_cfpre_")) return false;
-      return true;
-    })
-    .join("; ");
-}
 
 function responseTextHint(data) {
   if (data == null) return "";
@@ -161,27 +96,6 @@ function truncateRaw(data, max = 400) {
     };
   }
   return data;
-}
-
-async function readJson(res) {
-  const text = await res.text();
-  let data = null;
-  let jsonOk = false;
-  try {
-    data = text ? JSON.parse(text) : null;
-    jsonOk = true;
-  } catch {
-    data = { raw: text };
-    jsonOk = false;
-  }
-  return {
-    status: res.status,
-    ok: res.ok,
-    data,
-    jsonOk,
-    headers: res.headers,
-    setCookies: parseSetCookie(res),
-  };
 }
 
 function pickAuth(channel) {
@@ -276,14 +190,7 @@ function normalizeUser(payload) {
 }
 
 function formatUsd(quota, perUnit = DEFAULT_QUOTA_PER_UNIT) {
-  const q = Number(quota);
-  const p = Number(perUnit) || DEFAULT_QUOTA_PER_UNIT;
-  if (!Number.isFinite(q) || !p) return null;
-  // millylee: round(quota / 500000, 2)
-  const n = q / p;
-  const abs = Math.abs(n);
-  const digits = abs > 0 && abs < 0.01 ? 4 : 2;
-  return `$${n.toFixed(digits)}`;
+  return sharedFormatUsd(quota, { perUnit });
 }
 
 function buildQuotaMessage(user) {

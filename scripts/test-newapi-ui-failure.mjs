@@ -1,3 +1,6 @@
+import { applyChannelTokens } from "../src/channel-credentials.js";
+import { channelRunner } from "../src/channel-capabilities.js";
+import { createCheckinStateHelpers } from "../src/channel-state.js";
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -8,7 +11,7 @@ const run=html.slice(start,html.indexOf('\n    }',start)+6);
 for(const tokens of [{cookie:'rotated',accessToken:'fresh',authSession:'new-session'},null]) {
  const error=Object.assign(new Error('business failed'),{data:{message:'business failed',tokens}});
  let saved;
- const context={channels:[{id:'x',name:'fixture',type:'newapi',auth:{cookie:'old',token:'old'}}],
+ const context={credentialHelpers:{applyChannelTokens},routingHelpers:{channelRunner},checkinStateHelpers:createCheckinStateHelpers(),channels:[{id:'x',name:'fixture',type:'newapi',auth:{cookie:'old',token:'old'}}],
  log(){},showToast(){},actionLabel:x=>x,buildSummary:()=> 'business failed',api:async()=>{throw error},
  saveChannels(){saved=structuredClone(context.channels[0]);},console};
  vm.createContext(context);

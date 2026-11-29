@@ -1,9 +1,11 @@
 """Offline browser executor retry tests, no browsers or network."""
 import importlib.util
+import copy
+import json
 import pathlib
 import time
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, patch, mock_open
 
 spec=importlib.util.spec_from_file_location('browser_checkin', pathlib.Path(__file__).with_name('browser-checkin.py'))
 mod=importlib.util.module_from_spec(spec)
@@ -29,6 +31,160 @@ class BrowserRetry(unittest.IsolatedAsyncioTestCase):
     async def test_success_with_captcha_words_stops_immediately(self):
         r,run,sleep,_=await self.run_case([{'name':'fixture','ok':True,'message':'Turnstile/hCaptcha 签到成功'}])
         self.assertTrue(r['ok']);self.assertEqual(run.await_count,1);sleep.assert_not_awaited();self.assertEqual(r['attempts'],1)
+
+    async def test_execution_snapshot_is_echoed_without_recomputing_after_refresh(self):
+        context={'id':'12345678-1234-1234-1234-123456789abc','at':1795912200000,'fingerprint':'a'*64}
+        for mode in ('success','error','invalid-proxy','budget'):
+            with self.subTest(mode=mode):
+                ch={'id':'fixture-id','name':'fixture','type':'newapi','auth':{},'options':{'retryCount':0},'executionContext':context}
+                if mode=='invalid-proxy':ch['options']['proxyUrl']='ftp://invalid'
+                run=AsyncMock(side_effect=OSError('network error')) if mode=='error' else AsyncMock(return_value={'ok':True,'newTokens':{'accessToken':'rotated'}})
+                with patch.object(mod,'log',lambda *args:None):
+                    result=await mod.run_browser_channel(ch,[],time.monotonic()+(-1 if mode=='budget' else 1000),run=run,sleep=AsyncMock())
+                self.assertEqual(result['executionContext'],context)
+                self.assertEqual(result['channelId'],'fixture-id')
+                if mode in ('invalid-proxy','budget'):run.assert_not_awaited()
+                self.assertEqual(ch['auth'],{})
+
+    def test_both_channel_fetches_request_a_bound_snapshot(self):
+        with patch.object(mod,'hub_session_headers',return_value={}), patch.object(mod,'hub_api',return_value={'ok':True,'channels':[]}) as request:
+            mod.fetch_browser_channels()
+            mod.fetch_all_channels()
+        self.assertEqual([call.args[0] for call in request.call_args_list],['/api/kv/channels?execution=checkin']*2)
+
+    async def test_combined_workflow_keeps_api_successes_out_of_the_browser_job(self):
+        channels=[{'name':name,'type':'newapi','baseUrl':'https://fixture.invalid','options':{'runner':runner}} for name,runner in
+                  [('API success','gha_api'),('API fallback','gha_api'),('Browser','gha_browser')]]
+        run=AsyncMock(side_effect=lambda ch,*args:{'name':ch['name'],'ok':True,'message':'signed'})
+        with patch.object(mod,'HUB','https://hub.invalid'), patch.object(mod,'fetch_all_channels',return_value=channels), \
+             patch.object(mod,'fetch_browser_channels',return_value=[channels[2]]), \
+             patch.object(mod,'requested_names',return_value=[ch['name'] for ch in channels]), \
+             patch.dict(mod.os.environ,{'RUNNERS':'gha_api,gha_browser'}), \
+             patch.object(mod,'load_api_fallback_targets',return_value=[{'name':'API fallback'}]), \
+             patch.object(mod,'requested_continuations',return_value=[]), \
+             patch.object(mod,'fetch_proxies',return_value=[]), patch.object(mod,'run_browser_channel',run), \
+             patch.object(mod,'report_results'), patch.object(mod,'log'), patch('builtins.open',mock_open()):
+            await mod.main()
+        self.assertEqual({call.args[0]['name'] for call in run.await_args_list},{'API fallback','Browser'})
+
+    async def test_empty_browser_selection_does_not_send_an_empty_report(self):
+        with patch.object(mod,'HUB','https://hub.invalid'), patch.object(mod,'fetch_all_channels',return_value=[]), \
+             patch.object(mod,'fetch_browser_channels',return_value=[]), patch.object(mod,'requested_names',return_value=None), \
+             patch.object(mod,'load_api_fallback_targets',return_value=[]), patch.object(mod,'fetch_proxies',return_value=[]), \
+             patch.object(mod,'requested_continuations',return_value=[]), \
+             patch.object(mod,'report_results') as report, patch.object(mod,'log'), patch('builtins.open',mock_open()):
+            await mod.main()
+        report.assert_not_called()
+
+    def test_browser_selection_keeps_overrides_empty_lists_and_fallbacks_within_scope(self):
+        channels=[{'name':name,'type':'newapi','baseUrl':'https://fixture.invalid','options':{'runner':runner}} for name,runner in
+                  [('API','gha_api'),('Browser','gha_browser'),('Other','gha_api')]]
+        choose=lambda names,runners,fallbacks=():[ch['name'] for ch in mod.select_browser_channels(channels,names,runners,fallbacks)]
+        both=['gha_api','gha_browser']
+        self.assertEqual(choose(['API'],['gha_browser']),['API'])
+        self.assertEqual(choose(['API'],both,[{'name':'Other'}]),[])
+        self.assertEqual(choose([],both,[{'name':'API'}]),[])
+        self.assertEqual(choose(None,both,[{'name':'API'}]),['API','Browser'])
+        self.assertEqual(choose(None,['gha_api']),[])
+        with patch.dict(mod.os.environ,{'CHECKIN_NAMES':'[]'}):self.assertEqual(mod.requested_names(),[])
+        with patch.dict(mod.os.environ,{'CHECKIN_NAMES':'["channel, with comma"]'}):self.assertEqual(mod.requested_names(),['channel, with comma'])
+
+    def test_queued_continuations_recheck_configuration_dates_and_new_results(self):
+        at=1795912200000
+        context={'id':'12345678-1234-1234-1234-123456789abc','at':at,'fingerprint':'a'*64}
+        channel={'name':'API','type':'newapi','baseUrl':'https://fixture.invalid','options':{'runner':'gha_api'},
+                 'executionContext':{**context,'at':at+2000},'lastResult':{'ok':False,'pending':True,'action':'checkin','at':at+1000}}
+        entry={'name':'API','executionContext':context}
+        for mode in ('valid','edited','next-day','new-success','finished','query-only','failure-then-query','same-ms-finished'):
+            with self.subTest(mode=mode):
+                active=copy.deepcopy(channel)
+                if mode=='edited':active['executionContext']['fingerprint']='b'*64
+                elif mode=='next-day':active['executionContext']['at']+=86400000
+                elif mode=='new-success':active['lastCheckinResult']={'ok':True,'action':'checkin','at':at+1500}
+                elif mode=='finished':active['lastResult']={'ok':False,'action':'checkin','at':at+1500,'execution':{'id':context['id']}}
+                elif mode=='query-only':active['lastResult']={'ok':True,'action':'me','at':at+1500}
+                elif mode in ('failure-then-query','same-ms-finished'):
+                    active['lastResult']={'ok':True,'action':'me','at':at+1500}
+                    active['lastCheckinAttempt']={'ok':False,'action':'checkin','at':at if mode=='same-ms-finished' else at+1000,
+                                                  'execution':{'id':context['id']}}
+                expected=mode in ('valid','query-only')
+                self.assertEqual(mod.browser_continuation_matches(active,context),expected)
+                self.assertEqual(bool(mod.select_browser_channels([active],['API'],['gha_browser'],continuations=[entry])),expected)
+                self.assertEqual(bool(mod.select_browser_channels([active],['API'],['gha_api','gha_browser'],fallbacks=[entry])),expected)
+
+    def test_fallback_artifacts_accept_bound_targets_and_legacy_names(self):
+        context={'id':'12345678-1234-1234-1234-123456789abc','at':1795912200000,'fingerprint':'a'*64}
+        entry={'name':'bound','executionContext':context}
+        with patch('builtins.open',mock_open(read_data=json.dumps(['legacy',entry,42,{},None]))):
+            self.assertEqual(mod.load_api_fallback_targets(),[{'name':'legacy'},entry])
+        with patch.dict(mod.os.environ,{'CHECKIN_CONTINUATIONS':'null'}):self.assertEqual(mod.requested_continuations(),[])
+        with patch.dict(mod.os.environ,{'CHECKIN_CONTINUATIONS':'{}'}):
+            with self.assertRaises(ValueError):mod.requested_continuations()
+
+    async def test_browser_main_checks_the_handoff_then_reports_its_own_execution_snapshot(self):
+        at=1795912200000
+        expected={'id':'12345678-1234-1234-1234-123456789abc','at':at,'fingerprint':'a'*64}
+        snapshot={**expected,'id':'87654321-4321-4321-4321-cba987654321','at':at+2000}
+        target={'name':'API','type':'newapi','baseUrl':'https://fixture.invalid','auth':{},'options':{'runner':'gha_api'},'executionContext':snapshot}
+        for changed in (False,True):
+            active=copy.deepcopy(target)
+            if changed:active['executionContext']['fingerprint']='b'*64
+            checkin=AsyncMock(return_value={'name':'API','ok':True,'message':'signed'})
+            with patch.object(mod,'HUB','https://hub.invalid'), patch.object(mod,'fetch_all_channels',return_value=[active]), \
+                 patch.object(mod,'requested_names',return_value=['API']), patch.object(mod,'requested_runners',return_value=['gha_browser']), \
+                 patch.object(mod,'requested_continuations',return_value=[{'name':'API','executionContext':expected}]), \
+                 patch.object(mod,'load_api_fallback_targets',return_value=[]), patch.object(mod,'fetch_proxies',return_value=[]), \
+                 patch.object(mod,'checkin_one',checkin), patch.object(mod,'report_results') as report, \
+                 patch.object(mod,'log'), patch('builtins.open',mock_open()):
+                await mod.main()
+            if changed:
+                checkin.assert_not_awaited();report.assert_not_called()
+            else:
+                checkin.assert_awaited_once()
+                self.assertEqual(report.call_args.args[0][0]['executionContext'],snapshot)
+
+    async def test_fixed_proxy_never_uses_direct_or_pool_exits(self):
+        ch={'name':'fixture','type':'newapi','auth':{},'options':{'proxyUrl':'http://fixed.invalid:8080'}}
+        failed={'name':'fixture','ok':False,'retryable':True,'message':'network error'}
+        run=AsyncMock(side_effect=[dict(failed),dict(failed),{'name':'fixture','ok':True}])
+        with patch.object(mod,'log',lambda *args:None):
+            result=await mod.run_browser_channel(ch,['http://pool.invalid:80'],time.monotonic()+1000,run=run,sleep=AsyncMock())
+        self.assertTrue(result['ok'])
+        self.assertEqual([call.args[1] for call in run.await_args_list],['http://fixed.invalid:8080']*3)
+        self.assertEqual(mod.browser_attempt_plan({'options':{'proxyUrl':'http://fixed.invalid'}},[]),['http://fixed.invalid:8080']*3)
+        self.assertEqual(mod.fixed_browser_proxy({'options':{'proxyUrl':'socks5h://[2001:db8::1]:1080'}}),'socks5://[2001:db8::1]:1080')
+
+    async def test_invalid_fixed_proxy_and_unsupported_auth_fail_without_running(self):
+        for proxy in ['ftp://bad.invalid:80','http://fixed.invalid:0','http://fixed.invalid/path','socks5://user:fixture-pass@fixed.invalid:1080']:
+            run=AsyncMock()
+            result=await mod.run_browser_channel({'name':'fixture','options':{'proxyUrl':proxy}},[],time.monotonic()+100,run=run,sleep=AsyncMock())
+            run.assert_not_awaited()
+            self.assertFalse(result['ok']);self.assertFalse(result['retryable']);self.assertEqual(result['attempts'],0)
+
+    async def test_socks_fast_path_does_not_send_a_direct_post(self):
+        ch={'name':'fixture','type':'nodeseek','auth':{'cookie':'session=fixture'},'options':{}}
+        with patch.object(mod,'nodeseek_http_checkin_sync',side_effect=AssertionError('must use browser proxy')):
+            self.assertIsNone(await mod.nodeseek_http_checkin(ch,proxy='socks5://fixed.invalid:1080'))
+        with self.assertRaisesRegex(ValueError,'已阻止'):
+            mod.nodeseek_http_checkin_sync(ch,proxy='socks5://fixed.invalid:1080')
+
+    async def test_browser_credential_aliases_always_use_the_latest_patch(self):
+        ch={'name':'fixture','type':'newapi','auth':{'token':'old','auth_session':'stale'},'options':{}}
+        run=AsyncMock(side_effect=[
+            {'ok':False,'retryable':True,'newTokens':{'accessToken':'first','userId':1}},
+            {'ok':True,'newTokens':{'token':'latest','newApiUser':2,'authSession':None,'ignored':'discard'}},
+        ])
+        with patch.object(mod,'log',lambda *args:None):
+            result=await mod.run_browser_channel(ch,[],time.monotonic()+1000,run=run,sleep=AsyncMock())
+        self.assertEqual(result['newTokens'],{'token':'latest','accessToken':'latest','userId':2,'newApiUser':2,'authSession':''})
+
+    def test_encoded_http_proxy_auth_and_ipv6_survive_browser_conversion(self):
+        proxy='http://alice:p%40ss%3Aword@[2001:db8::1]:8080'
+        options=mod.camoufox_proxy(proxy)
+        self.assertEqual(options['server'],'http://[2001:db8::1]:8080')
+        self.assertEqual(options['username'],'alice')
+        self.assertEqual(options['password'],'p@ss:word')
+        self.assertEqual(mod.proxy_url_for_browser(proxy),proxy)
 
     async def test_no_proxy_still_retries_transient_failure_three_rounds(self):
         failed={'name':'fixture','ok':False,'message':'Too many requests','retryable':True}

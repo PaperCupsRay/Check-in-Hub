@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "./auth.js";
 import { telegramApi, escapeHtml, sendTelegram, redactTelegramText } from "./tg.js";
+import { numberOrNull, formatUsd, quotaPerUnit } from "./quota.js";
 import { getChannels, getLastRun, getProxies } from "./kv.js";
 import { maskProxyUrl } from "./proxy.js";
 
@@ -291,13 +292,13 @@ function actionResultText(result, action, env) {
   const message = String(result?.message || "").trim();
   if (message && !/^(ok|success|成功)$/i.test(message)) parts.push(message);
   if (result?.ok && ["me", "status"].includes(action)) {
-    const numeric = (value) => value == null || value === "" || !Number.isFinite(Number(value)) ? null : Number(value);
-    const money = (amount) => `$${amount.toFixed(Math.abs(amount) > 0 && Math.abs(amount) < 0.01 ? 4 : 2)}`;
+    const numeric = numberOrNull;
+    const money = formatUsd;
     const user = result.user || {};
     const status = result.status || {};
     const balance = numeric(user.balance ?? status.balance);
     const quota = numeric(user.quota ?? user.giftQuota ?? user.totalQuota);
-    const perUnit = numeric(user.quotaPerUnit) || 500000;
+    const perUnit = quotaPerUnit(user.raw, user);
     if (!message.includes("余额")) {
       if (balance != null) parts.push(`余额 ${money(balance)}`);
       else if (quota != null && perUnit > 0) parts.push(`余额 ${money(quota / perUnit)}`);

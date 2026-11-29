@@ -1,5 +1,8 @@
+import { CHANNEL_CAPABILITIES } from "../channel-capabilities.js";
+import { withRequestPolicy } from "../request-policy.js";
 import { requireChannelTransport } from "../channel-transport.js";
 import { runCheckinWithRetry } from "../checkin-retry.js";
+import { withCheckinDiagnostic } from "../checkin-errors.js";
 import { sub2apiAdapter } from "./sub2api.js";
 import { newapiAdapter } from "./newapi.js";
 import { agentrouterAdapter } from "./agentrouter.js";
@@ -26,6 +29,7 @@ export function listAdapters() {
     id: a.id,
     name: a.name,
     description: a.description,
+    capabilities: CHANNEL_CAPABILITIES[a.id] || {},
     fields: [...a.fields, {
       key: "options.proxyUrl", type: "password",
       label: "固定代理（所有渠道通用；填写后强制 Actions 执行，失败不直连、不轮换）",
@@ -63,6 +67,7 @@ export function getAdapter(type) {
 export async function runAction(type, action, channel, extra = {}, retryOptions = {}) {
   const adapter = getAdapter(type);
   requireChannelTransport(channel);
+  channel = withRequestPolicy(channel);
   if (typeof adapter[action] !== "function") {
     const err = new Error(`渠道 ${type} 不支持动作 ${action}`);
     err.status = 400;
@@ -70,5 +75,5 @@ export async function runAction(type, action, channel, extra = {}, retryOptions 
   }
   return action === "checkin"
     ? runCheckinWithRetry(adapter, channel, extra, retryOptions)
-    : adapter[action](channel, extra);
+    : withCheckinDiagnostic(await adapter[action](channel, extra), action);
 }

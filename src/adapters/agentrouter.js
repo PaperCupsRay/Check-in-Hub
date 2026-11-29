@@ -1,4 +1,8 @@
+import { formatUsd as sharedFormatUsd } from "../quota.js";
+import { readHttpResponse as readJson, joinUrl } from "../http-response.js";
+import { mergeCookie } from "../cookies.js";
 import { channelFetch } from "../channel-transport.js";
+import { classifyCheckinFailure, classifyCheckinException } from "../checkin-errors.js";
 /**
  * AgentRouter adapter (NewAPI family, special-cased)
  *
@@ -8,7 +12,7 @@ import { channelFetch } from "../channel-transport.js";
  * Domain: https://agentrouter.org
  *
  * Differences vs generic NewAPI:
- * 1. No dedicated sign-in API — querying GET /api/user/self auto-triggers daily check-in
+ * 1. No dedicated sign-in API — login triggers check-in; GET /api/user/self verifies the session
  * 2. Residual session cookies are flaky; login should logout/clear first, then re-login
  * 3. Needs New-Api-User header (user id)
  * 4. Often behind WAF (acw_tc); pure fetch may still need a browser-copied cookie
@@ -16,44 +20,8 @@ import { channelFetch } from "../channel-transport.js";
  *
  * Auth: session Cookie + New-Api-User
  * Login: POST /api/user/login (after logout)
- * User / Check-in: GET /api/user/self
+ * User: GET /api/user/self; Check-in: POST /api/user/login
  */
-
-function joinUrl(base, path) {
-  return `${String(base).replace(/\/+$/, "")}${path.startsWith("/") ? path : `/${path}`}`;
-}
-
-function parseSetCookie(res) {
-  const cookies = [];
-  if (typeof res.headers.getSetCookie === "function") {
-    for (const c of res.headers.getSetCookie()) cookies.push(c);
-  } else {
-    const single = res.headers.get("set-cookie");
-    if (single) cookies.push(single);
-  }
-  const pairs = [];
-  for (const c of cookies) {
-    const first = String(c).split(";")[0];
-    if (first && first.includes("=")) pairs.push(first);
-  }
-  return pairs;
-}
-
-function mergeCookie(existing, setPairs) {
-  const map = new Map();
-  for (const part of String(existing || "")
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean)) {
-    const i = part.indexOf("=");
-    if (i > 0) map.set(part.slice(0, i), part.slice(i + 1));
-  }
-  for (const part of setPairs || []) {
-    const i = part.indexOf("=");
-    if (i > 0) map.set(part.slice(0, i), part.slice(i + 1));
-  }
-  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
-}
 
 function dropSessionCookies(cookie) {
   // Keep WAF cookies (acw_tc etc.), drop auth session so re-login is clean
@@ -81,21 +49,8 @@ function dropSessionCookies(cookie) {
   return keep.join("; ");
 }
 
-async function readJson(res) {
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = { raw: text };
-  }
-  return {
-    status: res.status,
-    ok: res.ok,
-    data,
-    headers: res.headers,
-    setCookies: parseSetCookie(res),
-  };
+function loginFailure(res, channel, stage = "login") {
+  return classifyCheckinFailure(res, channel, { stage, deferRetry: true });
 }
 
 function pickAuth(channel) {
@@ -172,13 +127,7 @@ function normalizeUser(payload) {
 }
 
 function formatUsd(quota, perUnit = 500000) {
-  const q = Number(quota);
-  const p = Number(perUnit) || 500000;
-  if (!Number.isFinite(q) || !p) return null;
-  const n = q / p;
-  const abs = Math.abs(n);
-  const digits = abs > 0 && abs < 0.01 ? 4 : 2;
-  return `$${n.toFixed(digits)}`;
+  return sharedFormatUsd(quota, { perUnit });
 }
 
 function buildQuotaMessage(user) {
@@ -198,7 +147,7 @@ function buildQuotaMessage(user) {
 export const agentrouterAdapter = {
   id: "agentrouter",
   name: "AgentRouter",
-  description: "NewAPI 变体：先退出再登录；签到=查询用户信息自动完成",
+  description: "NewAPI 变体：先退出再登录触发签到；查询用户信息确认会话与余额",
   fields: [
     {
       key: "baseUrl",
@@ -236,6 +185,7 @@ export const agentrouterAdapter = {
       headers: authHeaders(channel, cookie),
       body: body == null ? undefined : JSON.stringify(body),
       redirect: "manual",
+      signal: AbortSignal.timeout(15000),
     });
     return readJson(res);
   },
@@ -338,20 +288,26 @@ export const agentrouterAdapter = {
 
     let last = null;
     for (const attempt of attempts) {
-      const res = await this.request(channel, attempt.path, {
-        method: "POST",
-        body: attempt.body,
-        cookie,
-      });
+      let res;
+      try {
+        res = await this.request(channel, attempt.path, { method: "POST", body: attempt.body, cookie });
+      } catch (error) {
+        return classifyCheckinException(error, channel, { stage: "login", deferRetry: true });
+      }
       last = res;
       if (res.setCookies?.length) cookie = mergeCookie(cookie, res.setCookies);
       const data = res.data || {};
-      if (res.status < 400 && (data.success === true || data.data)) {
-        // Confirm session via /api/user/self (also triggers auto check-in on AgentRouter)
-        const meRes = await this.request(channel, "/api/user/self", { cookie });
+      if (res.status < 400 && data.success !== false && res.responseKind === "json" && (data.success === true || data.data)) {
+        // Verify the new session with the newly returned user id, without another login.
+        const active = { ...channel, auth: { ...channel.auth, userId: data.data?.id || auth.userId } };
+        let meRes;
+        try { meRes = await this.request(active, "/api/user/self", { cookie }); }
+        catch (error) { return classifyCheckinException(error, channel, { stage: "session", deferRetry: true }); }
         if (meRes.setCookies?.length) cookie = mergeCookie(cookie, meRes.setCookies);
-        const user =
-          meRes.data?.success !== false ? normalizeUser(meRes.data) : normalizeUser(data);
+        const user = normalizeUser(meRes.data);
+        if (meRes.status >= 400 || meRes.responseKind !== "json" || meRes.data?.success === false || !user.id) {
+          return loginFailure(meRes, channel, "session");
+        }
         return {
           ok: true,
           message: `登录成功（已先退出再登录）${user ? ` · ${buildQuotaMessage(user)}` : ""}`,
@@ -363,16 +319,14 @@ export const agentrouterAdapter = {
           raw: data,
         };
       }
+      const failure = loginFailure(res, channel);
+      // Alternate payloads only help explicit field-format errors, never WAF/auth/rate limits.
+      const fieldError = /(?:username|email).*required|missing.*(?:username|email)|字段|参数格式/i.test(data.message || data.msg || "");
+      if (!["LOGIN_REJECTED", "AUTH_REJECTED"].includes(failure.diagnostic.code) ||
+          ![200, 400, 422].includes(res.status) || !fieldError) return failure;
     }
 
-    const data = last?.data || {};
-    return {
-      ok: false,
-      message:
-        data.message ||
-        `登录失败 HTTP ${last?.status}。若站点有 WAF，请先在浏览器登录后复制完整 Cookie`,
-      raw: data,
-    };
+    return loginFailure(last, channel);
   },
 
   async ensureSession(channel) {
@@ -507,10 +461,7 @@ export const agentrouterAdapter = {
     };
   },
 
-  /**
-   * Check-in for AgentRouter = fetch user self (auto check-in side effect).
-   * Optionally also try POST /api/user/sign_in and /api/user/checkin for forks.
-   */
+  /** Login triggers AgentRouter check-in; reuse that verified session and its user data. */
   async checkin(channel) {
     const auth = pickAuth(channel);
     // 本站签到机制：奖励在【登录时】发放（login/OAuth 回调里的 checked_in 字段），
@@ -520,18 +471,15 @@ export const agentrouterAdapter = {
       const loginRes = await this.login(channel);
       if (!loginRes.ok) {
         return {
-          ok: false,
-          httpStatus: loginRes.httpStatus,
+          ...loginRes,
           message: `登录签到失败：${loginRes.message}`,
-          raw: loginRes.raw,
         };
       }
-      const after = await this.me(channel);
       const checkedIn = loginRes.raw?.data?.checked_in === true;
       return {
         ok: true,
         httpStatus: 200,
-        user: after.user || loginRes.user,
+        user: loginRes.user,
         result: {
           success: true,
           message: checkedIn
@@ -543,11 +491,11 @@ export const agentrouterAdapter = {
         },
         message: [
           checkedIn ? "✅ 签到成功（登录触发）" : "今日已签到（登录时已触发）",
-          buildQuotaMessage(after.user || loginRes.user),
+          buildQuotaMessage(loginRes.user),
         ]
           .filter(Boolean)
           .join(" · "),
-        raw: { login: loginRes.raw, after: after.raw },
+        raw: { login: loginRes.raw },
         tokens: loginRes.tokens,
       };
     }

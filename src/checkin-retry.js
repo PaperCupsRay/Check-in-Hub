@@ -1,4 +1,8 @@
+import { applyChannelTokens as applyCheckinTokens, channelTokenPatch } from "./channel-credentials.js";
+export { applyChannelTokens as applyCheckinTokens } from "./channel-credentials.js";
 /** Per-executor check-in retries. Protocol/auth repair stays inside adapters. */
+import { withCheckinDiagnostic, isDeferredCheckinFailure } from "./checkin-errors.js";
+
 export const DEFAULT_RETRY_COUNT = 2;
 export const MAX_RETRY_COUNT = 5;
 
@@ -14,6 +18,7 @@ export function retryCount(channel, defaultValue = DEFAULT_RETRY_COUNT) {
 export function isPermanentCheckinFailure(result) {
   if (result?.ok || result?.needsBrowser) return false;
   if (result?.retryable === false) return true;
+  if (isDeferredCheckinFailure(result)) return false;
   const status = result?.httpStatus;
   const message = String(result?.message || result?.error || "");
   const code = String(result?.raw?.code || "");
@@ -25,7 +30,7 @@ export function isPermanentCheckinFailure(result) {
 }
 
 export function shouldRetryCheckin(result) {
-  if (result?.ok || result?.needsBrowser || isPermanentCheckinFailure(result)) return false;
+  if (result?.ok || result?.needsBrowser || result?.deferRetry || isPermanentCheckinFailure(result)) return false;
   // Repeating the same HTTP request cannot solve an IP/WAF challenge.
   if (result?.httpStatus === 403) return false;
   return true;
@@ -35,12 +40,6 @@ export function retryDelayMs(retryIndex) {
   return retryIndex === 1 ? 2000 : retryIndex === 2 ? 5000 : 10000;
 }
 
-function applyTokens(channel, tokens) {
-  const auth = { ...(channel.auth || {}), ...tokens };
-  if (channel.type === "newapi" && tokens.accessToken) auth.token = tokens.accessToken;
-  if (Object.hasOwn(tokens, "authSession")) delete auth.auth_session;
-  return { ...channel, auth };
-}
 
 function isAlreadyCheckedIn(result) {
   if (result?.alreadyCheckedIn || result?.result?.alreadyCheckedIn || result?.status?.checkedInToday) return true;
@@ -63,6 +62,12 @@ function isAlreadyCheckedIn(result) {
   return /already[_\s-]+(?:have[_\s-]+)?checked[_\s-]+in(?:[_\s-]+today)?|already[_\s-]+signed[_\s-]+in(?:[_\s-]+today)?|今天(?:已经|已)签到|今日(?:已经|已)签到|已经签到|已签到/i.test(text);
 }
 
+function confirmedSuccess(result) {
+  const success = { ...result };
+  for (const key of ["diagnostic", "retryable", "deferRetry", "deferToGha", "error"]) delete success[key];
+  return success;
+}
+
 export async function runCheckinWithRetry(adapter, channel, extra = {}, {
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
   defaultRetryCount = DEFAULT_RETRY_COUNT,
@@ -72,13 +77,16 @@ export async function runCheckinWithRetry(adapter, channel, extra = {}, {
   let tokens = {};
   const accept = result => {
     if (result?.tokens) {
-      tokens = { ...tokens, ...result.tokens };
-      active = applyTokens(active, result.tokens);
+      const patch = channelTokenPatch(active, result.tokens);
+      tokens = { ...tokens, ...patch };
+      active = applyCheckinTokens(active, patch);
     }
   };
-  const finish = (result, attempts) => ({ ...result, attempts, maxAttempts,
-    ...(Object.keys(tokens).length ? { tokens } : {}),
-  });
+  const finish = (result, attempts) => {
+    const completed = { ...withCheckinDiagnostic(result), attempts, maxAttempts };
+    delete completed.tokens;
+    return { ...completed, ...(Object.keys(tokens).length ? { tokens } : {}) };
+  };
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let result;
@@ -90,7 +98,7 @@ export async function runCheckinWithRetry(adapter, channel, extra = {}, {
     if (!result.ok && isAlreadyCheckedIn(result)) {
       const details = result.result && typeof result.result === "object" ? result.result : {};
       result = {
-        ...result,
+        ...confirmedSuccess(result),
         ok: true,
         needsBrowser: false,
         result: { ...details, success: true, alreadyCheckedIn: true },
@@ -104,12 +112,12 @@ export async function runCheckinWithRetry(adapter, channel, extra = {}, {
     }
 
     // A failed POST is not proof that it had no effect. Confirm before retry/fallback.
-    if (result.httpStatus !== 401 && !isPermanentCheckinFailure(result) && typeof adapter.status === "function") {
+    if (!result.deferRetry && result.httpStatus !== 401 && !isPermanentCheckinFailure(result) && typeof adapter.status === "function") {
       try {
         const state = await adapter.status(active);
         accept(state);
         if (state?.ok && (state.status?.checkedInToday === true || state.result?.alreadyCheckedIn === true)) {
-          return finish({ ...result, ok: true, needsBrowser: false, httpStatus: state.httpStatus,
+          return finish({ ...confirmedSuccess(result), ok: true, needsBrowser: false, httpStatus: state.httpStatus,
             status: state.status, user: state.user || result.user,
             result: { ...result.result, success: true, alreadyCheckedIn: true,
               reward: state.status?.todayReward ?? result.result?.reward ?? null },

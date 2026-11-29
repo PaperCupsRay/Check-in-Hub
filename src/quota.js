@@ -1,0 +1,62 @@
+import { CHANNEL_CAPABILITIES } from "./channel-capabilities.js";
+
+/** Self-contained factory also embedded in the existing browser UI. */
+export function createQuotaHelpers(capabilities = {}) {
+  const helpers = {
+    isMonetary(type) { return !Object.hasOwn(capabilities, type) || capabilities[type].quotaPerUnit != null; },
+    defaultQuotaPerUnit(type) { return Object.hasOwn(capabilities, type) ? capabilities[type].quotaPerUnit : 500000; },
+    numberOrNull(value) {
+      if (!["number", "string"].includes(typeof value) || typeof value === "string" && !value.trim()) return null;
+      return Number.isFinite(Number(value)) ? Number(value) : null;
+    },
+    quotaPerUnit(raw = {}, user = {}, fallback = 500000) {
+      for (const value of [user?.quotaPerUnit, raw?.quota_per_unit, raw?.QuotaPerUnit, raw?.quotaPerUnit, fallback]) {
+        const number = helpers.numberOrNull(value);
+        if (number != null && number > 0) return number;
+      }
+      return 500000;
+    },
+    formatUsd(value, { perUnit = 1, digits = 2, grouped = false } = {}) {
+      const amount = helpers.numberOrNull(value), unit = helpers.numberOrNull(perUnit);
+      if (amount == null || unit == null || unit <= 0) return null;
+      const number = amount / unit;
+      const precision = Math.abs(number) > 0 && Math.abs(number) < 0.01 ? 4 : Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 2;
+      if (!Number.isFinite(number)) return null;
+      return `$${grouped ? number.toLocaleString("en-US", { minimumFractionDigits: Math.min(2, precision), maximumFractionDigits: precision }) : number.toFixed(precision)}`;
+    },
+    extractQuotaInfo(type, data = {}, previous = null, at = Date.now()) {
+      const user = data.user || {}, status = data.status || {}, result = data.result || {};
+      const raw = user.raw || data.raw?.data || data.raw || {}, supplied = data.quotaInfo || {};
+      // Forum rewards are points, chicken legs or cards, never dollar quotas.
+      if (!helpers.isMonetary(type)) return previous ? { ...previous } : null;
+      const info = { ...(previous || {}) };
+      const numeric = {
+        quota: supplied.quota ?? user.quota ?? user.giftQuota ?? user.totalQuota ?? raw.gift_quota ?? raw.total_quota ?? raw.quota,
+        balance: supplied.balance ?? user.balance ?? status.balance ?? result.balance ?? raw.balance ?? raw.balance_after,
+        usedQuota: supplied.usedQuota ?? user.usedQuota ?? user.used_quota ?? raw.used_quota,
+        giftQuota: supplied.giftQuota ?? user.giftQuota ?? raw.gift_quota,
+        totalQuota: supplied.totalQuota ?? user.totalQuota ?? raw.total_quota,
+        walletQuota: supplied.walletQuota ?? user.walletQuota ?? raw.quota,
+        lastReward: supplied.lastReward ?? result.reward ?? result.quota_awarded ?? status.todayReward,
+        rewardPoints: supplied.rewardPoints ?? result.rewardPoints,
+        streak: supplied.streak ?? result.currentStreak ?? status.currentStreak,
+      };
+      let found = false;
+      for (const [key, value] of Object.entries(numeric)) {
+        const number = helpers.numberOrNull(value);
+        if (number != null) { info[key] = number; found = true; }
+      }
+      if (!found) return previous ? { ...previous } : null;
+      if (type === "sub2api" && numeric.quota == null && info.balance != null) info.quota = info.balance;
+      info.quotaPerUnit = helpers.quotaPerUnit(raw, { ...user, quotaPerUnit: supplied.quotaPerUnit ?? user.quotaPerUnit },
+        type === "sub2api" && numeric.quota == null ? 1 : previous?.quotaPerUnit ?? capabilities[type]?.quotaPerUnit ?? 500000);
+      const account = supplied.account || user.displayName || user.username || user.email;
+      if (typeof account === "string" && account) info.account = account;
+      info.updatedAt = at;
+      return info;
+    },
+  };
+  return helpers;
+}
+
+export const { numberOrNull, quotaPerUnit, formatUsd, extractQuotaInfo } = createQuotaHelpers(CHANNEL_CAPABILITIES);
