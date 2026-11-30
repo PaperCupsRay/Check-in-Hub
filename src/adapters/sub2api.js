@@ -893,11 +893,22 @@ export const sub2apiAdapter = {
           }
           cost = next;
         }
-        const res = await this.request(channel, LOTTERY_PATH, {
-          method: "POST",
-          token,
-          body: { cost_type: cost.type, idempotency_key: await lotteryRequestKey(operationId, i), boost: false },
-        });
+        let res;
+        try {
+          res = await this.request(channel, LOTTERY_PATH, {
+            method: "POST",
+            token,
+            body: { cost_type: cost.type, idempotency_key: await lotteryRequestKey(operationId, i), boost: false },
+          });
+        } catch (err) {
+          if (err?.code !== "CHANNEL_SUBREQUEST_BUDGET") throw err;
+          failure = {
+            httpStatus: null,
+            message: err.message || "Worker 子请求预算已用尽",
+            raw: null,
+          };
+          break;
+        }
         const data = res.data || {};
         if (res.status >= 400 || data.code !== 0) {
           failure = {

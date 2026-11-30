@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test, afterEach } from "node:test";
 import { adapters } from "../src/adapters/index.js";
 import { channelFetch } from "../src/channel-transport.js";
+import { WORKER_CHECKIN_BATCH_KEY, WORKER_CHECKIN_BATCH_SIZE } from "../src/worker-checkin-batches.js";
 import { loadWorker, memoryKV } from "./test-helpers.mjs";
 
 const {
@@ -400,7 +401,7 @@ test("Scheduled worker budget defers remaining channels into one GHA dispatch", 
   }
 });
 
-test("Cron wires the channel budget and persists deferred results as pending", async () => {
+test("Cron runs the first Worker batch and queues later channels for separate reports", async () => {
   const previous = adapters.fixture;
   const dispatched = [];
   adapters.fixture = {
@@ -437,14 +438,18 @@ test("Cron wires the channel budget and persists deferred results as pending", a
   try {
     const result = await runScheduled(env);
     assert.equal(result.ok, true);
-    assert.equal(dispatched.length, 1);
-    assert.deepEqual(dispatched[0].names, ["channel-33"]);
+    assert.equal(dispatched.length, 0);
     const stored = env.CHECKIN_KV.read("channels");
     assert.equal(stored[0].lastResult.ok, true);
-    assert.equal(stored[31].lastResult.ok, true);
+    assert.equal(stored[WORKER_CHECKIN_BATCH_SIZE - 1].lastResult.ok, true);
+    assert.equal(stored[WORKER_CHECKIN_BATCH_SIZE].lastResult.pending, true);
+    assert.match(stored[WORKER_CHECKIN_BATCH_SIZE].lastResult.summary, /Worker 分批 2\/9/);
     assert.equal(stored[32].lastResult.pending, true);
-    assert.match(stored[32].lastResult.summary, /子请求预算已用尽/);
-    assert.equal(calls, 33);
+    const queue = env.CHECKIN_KV.read(WORKER_CHECKIN_BATCH_KEY);
+    assert.equal(queue.batches.length, 8);
+    assert.equal(queue.batches[0].entries.length, WORKER_CHECKIN_BATCH_SIZE);
+    assert.equal(queue.active, null);
+    assert.equal(calls, WORKER_CHECKIN_BATCH_SIZE);
   } finally {
     if (previous) adapters.fixture = previous;
     else delete adapters.fixture;

@@ -5,11 +5,18 @@ import { createRequestBudget, withRequestPolicy } from "./request-policy.js";
 import { CHANNEL_CAPABILITIES, createRoutingHelpers, supportsBrowser, channelRunner } from "./channel-capabilities.js";
 import { collectSecrets, redactText, redactValue } from "./redaction.js";
 import { createQuotaHelpers, quotaPerUnit } from "./quota.js";
-import { createCheckinStateHelpers, persistChannelOutcomes, reportResult, saveRunResult, resultPending } from "./channel-state.js";
+import { createCheckinStateHelpers, persistChannelOutcomes, reportResult, saveRunResult, resultPending, sameChannel } from "./channel-state.js";
 import { isPermanentCheckinFailure } from "./checkin-retry.js";
 import { hasFixedProxy } from "./channel-transport.js";
 import { safeCheckinDiagnostic } from "./checkin-errors.js";
 import { DEFERRED_RETRY_CRON, checkinSucceededToday, scheduleDeferredRetry, deferredRetryNote, runDeferredRetries } from "./deferred-retry.js";
+import {
+  WORKER_BATCH_CRON,
+  createWorkerCheckinBatches,
+  finishInitialWorkerBatch,
+  initialWorkerBatchCurrent,
+  runNextWorkerCheckinBatch,
+} from "./worker-checkin-batches.js";
 import {
   authRequired,
   isAuthenticated,
@@ -262,6 +269,7 @@ async function batchCheckinCore(items, env, { budget = null } = {}) {
 
   for (const item of items) {
     const channel = normalizeChannel(item);
+    if (item?.executionContext) channel.executionContext = item.executionContext;
     const runner = channelRunner(channel);
     if (runner !== "worker") {
       if (canFallback) {
@@ -812,24 +820,58 @@ async function runScheduled(env) {
     enabled.push(item);
   }
 
+  const normalized = enabled.map(normalizeChannel);
+  const workerChannels = normalized.filter(channel => channelRunner(channel) === "worker");
+  const workerPlan = await createWorkerCheckinBatches(env, workerChannels);
+  const firstBatchChannels = workerPlan.firstBatch;
+  const targets = enabled.flatMap(item => {
+    const channel = normalizeChannel(item);
+    if (channelRunner(channel) !== "worker") return [item];
+    const firstBatchChannel = firstBatchChannels.find(candidate => sameChannel(channel, candidate));
+    return firstBatchChannel ? [firstBatchChannel] : [];
+  });
+
+  const queued = await persistChannelOutcomes(env, workerPlan.pendingOutcomes);
   const budget = ghFallbackAvailable(env) ? createRequestBudget(SCHEDULED_CHANNEL_FETCH_BUDGET) : null;
-  const outcomes = await batchCheckinCore(enabled, env, { budget });
-  const { accepted } = await persistChannelOutcomes(env, outcomes);
-  results.push(...accepted.map(({ item, result, via }) => reportResult(item, result, { via })));
-  if (enabled.length && !accepted.length) return { ok: true, results, skipped, ignored: outcomes.length };
-  const lastRun = await saveRunResult(env, results, { skipped });
+  const outcomes = await batchCheckinCore(targets, env, { budget });
+  const guarded = outcomes.map(outcome => {
+    const executionContext = outcome.item?.executionContext;
+    if (!executionContext) return outcome;
+    return {
+      ...outcome,
+      execution: executionContext,
+      guard: async latest => await initialWorkerBatchCurrent(env, workerPlan) && latest.enabled !== false &&
+        channelRunner(latest) === "worker" && await executionContextMatches(latest, executionContext),
+    };
+  });
+  const { accepted, ignored } = await persistChannelOutcomes(env, guarded);
+  const queuedResults = queued.accepted.map(({ item, result }) => reportResult(item, result));
+  const completedResults = accepted.map(({ item, result, via }) => reportResult(item, result, { via }));
+  results.push(...queuedResults, ...completedResults);
+  if (enabled.length && !accepted.length && !queued.accepted.length) {
+    await finishInitialWorkerBatch(env, workerPlan);
+    return { ok: true, results, skipped, ignored: outcomes.length };
+  }
+  const lastRun = await saveRunResult(env, results, { skipped, workerBatches: workerPlan.totalBatches });
   if (!enabled.length && skipped) {
+    await finishInitialWorkerBatch(env, workerPlan);
     return { ok: false, message: "全部渠道均未启用", results, skipped, lastRun };
   }
-  // TG 通知（未配置 secrets 时静默跳过）
-  const tg = await sendScheduledTelegram(
-    env,
-    formatCheckinReport(
-      "📋 定时签到报告",
-      results.map(({ name, ok, pending, message, lottery }) => ({ name, ok, pending, message, lottery }))
-    )
-  );
-  return { ok: true, results, skipped, lastRun, tg };
+
+  const reportResults = [...results.filter(result => result.skipped), ...completedResults];
+  const extra = workerPlan.delayedChannels
+    ? `后续 ${workerPlan.delayedChannels} 个 Worker 渠道分 ${workerPlan.delayedBatches} 批，每分钟最多执行一批并单独回报`
+    : "";
+  const title = workerPlan.totalBatches > 1
+    ? `📋 定时签到报告 · Worker 第 1/${workerPlan.totalBatches} 批`
+    : "📋 定时签到报告";
+  const tg = await sendScheduledTelegram(env, formatCheckinReport(
+    title,
+    reportResults.map(({ name, ok, pending, message, lottery }) => ({ name, ok, pending, message, lottery })),
+    extra,
+  ));
+  await finishInitialWorkerBatch(env, workerPlan);
+  return { ok: true, results, skipped, lastRun, tg, ignored: ignored.length };
 }
 
 function scheduledFailureReport(message) {
@@ -880,6 +922,37 @@ export async function runDeferredRetryCron(env) {
     console.error("延后补试任务未完成，请检查 KV 与 Worker 状态");
     return { ok: false, results: [], message: "延后补试任务未完成" };
   }
+}
+
+export async function runWorkerBatchCron(env) {
+  try {
+    const result = await runNextWorkerCheckinBatch(env, {
+      execute: async items => {
+        const budget = ghFallbackAvailable(env) ? createRequestBudget(SCHEDULED_CHANNEL_FETCH_BUDGET) : null;
+        return batchCheckinCore(items, env, { budget });
+      },
+    });
+    if (result.results.length) {
+      await saveRunResult(env, result.results, {
+        runner: "worker-batch",
+        batch: result.sequence,
+        totalBatches: result.total,
+      });
+      await sendScheduledTelegram(env, formatCheckinReport(
+        `🔁 Worker 分批签到报告 · 第 ${result.sequence}/${result.total} 批`, result.results,
+      ));
+    }
+    return result;
+  } catch {
+    console.error("Worker 分批签到任务未完成，请检查 KV 与 Worker 状态");
+    return { ok: false, results: [], message: "Worker 分批签到任务未完成" };
+  }
+}
+
+function isDailyCheckinCronMinute(scheduledTime) {
+  if (!Number.isFinite(scheduledTime)) return false;
+  const scheduledAt = new Date(scheduledTime);
+  return scheduledAt.getUTCHours() === 0 && scheduledAt.getUTCMinutes() === 30;
 }
 
 /** Run only selected enabled channels, or channels whose latest check-in failed. */
@@ -1659,6 +1732,9 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(event.cron === DEFERRED_RETRY_CRON ? runDeferredRetryCron(env) : runScheduledCron(env));
+    if (event.cron === WORKER_BATCH_CRON && isDailyCheckinCronMinute(event.scheduledTime)) return;
+    const task = event.cron === DEFERRED_RETRY_CRON ? runDeferredRetryCron(env)
+      : event.cron === WORKER_BATCH_CRON ? runWorkerBatchCron(env) : runScheduledCron(env);
+    ctx.waitUntil(task);
   },
 };

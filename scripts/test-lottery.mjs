@@ -24,6 +24,7 @@ import fs from "node:fs";
 
 import { sub2apiAdapter } from "../src/adapters/sub2api.js";
 import { listAdapters, runAction } from "../src/adapters/index.js";
+import { createRequestBudget, withRequestPolicy } from "../src/request-policy.js";
 import { formatCheckinReport } from "../src/tg.js";
 
 let failures = 0;
@@ -369,6 +370,36 @@ try {
     ok(/中途失败：免费额度不足/.test(r.message), "失败原因写进文案", r.message);
     ok(r.result.lottery.result.failure.message === "免费额度不足", "failure 结构化保留");
     ok(calls.filter((c) => c.method === "POST" && c.u.pathname === "/api/v1/lottery").length === 3, "失败即停，不再重试");
+  }
+
+  console.log("\n[6a] Worker 预算耗尽：保留已成功抽奖并报告部分结果");
+  {
+    const budget = createRequestBudget(3);
+    const calls = mockFetch({
+      "POST /api/v1/check-in": () => json(200, CHECKIN_BODY),
+      "GET /api/v1/lottery/status": () => json(200, STATUS_BODY({ today_remaining: 3, today_draws: 9 })),
+      "POST /api/v1/lottery": drawSequence(
+        [
+          { type: "free", amount: 300 },
+          { type: "free", amount: 100 },
+          { type: "none", amount: 0 },
+        ],
+        { startRemaining: 3 }
+      ),
+    });
+    const r = await sub2apiAdapter.checkin(withRequestPolicy(ch({}, { autoLottery: "true" }), { budget }));
+    const lotteryPosts = calls.filter((call) => call.method === "POST" && call.u.pathname === "/api/v1/lottery");
+    ok(r.ok === true, "签到保持成功", r.message);
+    ok(budget.deferred === true, "后续抽奖请求触发预算限制");
+    ok(lotteryPosts.length === 1, "第二次抽奖在发出请求前被预算拦截", `抽奖 POST ${lotteryPosts.length} 次`);
+    ok(r.result.lottery?.ok === true, "已有中奖记录时抽奖报告成功", JSON.stringify(r.result.lottery));
+    ok(r.result.lottery?.result?.count === 1, "保留服务端已确认的一次抽奖", String(r.result.lottery?.result?.count));
+    ok(/抽奖 1 次：中奖 1 次/.test(r.message), "报告已完成部分结果", r.message);
+    ok(/中途失败：Worker 子请求预算已用尽/.test(r.message), "说明抽奖因预算停止", r.message);
+    ok(r.result.lottery?.result?.failure?.message === "Worker 子请求预算已用尽", "结构化记录预算停止原因");
+    const report = formatCheckinReport("📋 定时签到报告", [{ name: "林夕", ok: r.ok, message: r.message, lottery: r.result.lottery }]);
+    ok(/🎰 <b>林夕<\/b> 抽奖：抽奖 1 次/.test(report), "Telegram 按部分成功展示已到账抽奖");
+    ok(!/⚠️ <b>林夕<\/b> 抽奖/.test(report), "不再把已到账抽奖显示成整体失败");
   }
 
   console.log("\n[7] 第一次就失败：整体报失败（但签到仍成功）");

@@ -16,9 +16,11 @@ preview_id = "ca025ec4d00b4e8c9ebac57730f97dbf"
 
 # Daily cron (UTC 00:30 = 北京时间 08:30)。scheduled() 不需要 CRON_SECRET
 # （那只保护手动 HTTP 端点 /api/cron/run）。失败渠道自动降级 worker→gha_api→gha_browser。
-# 每 15 分钟只检查各适配器明确标记的临时错误补试队列，不重复执行每日全渠道签到。
+# 每分钟最多用独立 Worker 调用处理一个排队批次，每批最多 4 个 Worker 渠道。
+# 分批处理跳过 UTC 00:30 的每日任务分钟，避免同时读写队列。
+# 每 15 分钟检查各适配器明确标记的临时错误补试队列，不重复执行每日全渠道签到。
 [triggers]
-crons = ["30 0 * * *", "*/15 * * * *"]
+crons = ["30 0 * * *", "* * * * *", "*/15 * * * *"]
 
 [vars]
 # APP_TITLE = "Check-in Hub"
