@@ -858,18 +858,23 @@ async function runScheduled(env) {
     return { ok: false, message: "全部渠道均未启用", results, skipped, lastRun };
   }
 
-  const reportResults = [...results.filter(result => result.skipped), ...completedResults];
+  const reportResults = [
+    ...results.filter(result => result.skipped),
+    ...completedResults.filter(result => !result.pending || !["gha_api", "gha_browser"].includes(result.via)),
+  ];
   const extra = workerPlan.delayedChannels
     ? `后续 ${workerPlan.delayedChannels} 个 Worker 渠道分 ${workerPlan.delayedBatches} 批，每分钟最多执行一批并单独回报`
     : "";
   const title = workerPlan.totalBatches > 1
     ? `📋 定时签到报告 · Worker 第 1/${workerPlan.totalBatches} 批`
     : "📋 定时签到报告";
-  const tg = await sendScheduledTelegram(env, formatCheckinReport(
-    title,
-    reportResults.map(({ name, ok, pending, message, lottery }) => ({ name, ok, pending, message, lottery })),
-    extra,
-  ));
+  const tg = reportResults.length || extra
+    ? await sendScheduledTelegram(env, formatCheckinReport(
+      title,
+      reportResults.map(({ name, ok, pending, message, lottery }) => ({ name, ok, pending, message, lottery })),
+      extra,
+    ))
+    : null;
   await finishInitialWorkerBatch(env, workerPlan);
   return { ok: true, results, skipped, lastRun, tg, ignored: ignored.length };
 }

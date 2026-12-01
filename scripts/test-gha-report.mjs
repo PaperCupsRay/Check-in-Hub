@@ -705,11 +705,28 @@ test("publicResult carries attempts and pending while configured/dispatched Work
   const scheduled = await runScheduled(env);
   assert.equal(scheduled.results[0].pending, true);
   assert.equal(env.CHECKIN_KV.read("channels")[0].lastResult.pending, true);
-  assert.match(messages.at(-1), /⏳ <b>Future API<\/b>/);
+  assert.equal(scheduled.tg, null);
+  assert.match(env.CHECKIN_KV.read("last_run").results[0].message, /已按配置通道 gha_api 分发/);
   const selected = await runSelectedCheckin(env, { selection: channel() });
   assert.equal(selected.results[0].pending, true);
   assert.match(selected.message, /待确认1/);
   assert.ok(!selected.message.includes("成功完成"));
+});
+
+test("scheduled report hides GHA placeholders and keeps completed failures visible", async () => {
+  const env = makeEnv([channel(), channel("Permanent Failure", "newapi", "worker")]);
+  const { messages } = mockWorkerOutbound(env);
+  adapters.newapi = { checkin: async () => ({ ok: false, message: "密码错误" }) };
+
+  const scheduled = await runScheduled(env);
+
+  assert.equal(scheduled.results.length, 2);
+  assert.equal(scheduled.results[0].pending, true);
+  assert.equal(env.CHECKIN_KV.read("channels")[0].lastResult.pending, true);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /成功 0\/1/);
+  assert.ok(!messages[0].includes("Future API"));
+  assert.match(messages[0], /❌ <b>Permanent Failure<\/b>：密码错误/);
 });
 
 test("Worker degraded placeholders preserve pending/retry metadata; dispatch errors return a terminal failure", async () => {
