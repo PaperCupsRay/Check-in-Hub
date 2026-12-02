@@ -713,6 +713,20 @@ test("publicResult carries attempts and pending while configured/dispatched Work
   assert.ok(!selected.message.includes("成功完成"));
 });
 
+test("GitHub dispatch timeout becomes a terminal failure instead of a stuck pending retry", async t => {
+  t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort(new DOMException("timed out", "TimeoutError")));
+  globalThis.fetch = async (_url, init) => {
+    assert.equal(init.signal.aborted, true);
+    throw init.signal.reason;
+  };
+
+  const [outcome] = await batchCheckinCore([channel()], makeEnv());
+
+  assert.equal(outcome.via, "worker");
+  assert.equal(outcome.result.pending, undefined);
+  assert.match(outcome.result.message, /GitHub Actions 分发请求超时/);
+});
+
 test("scheduled report hides GHA placeholders and keeps completed failures visible", async () => {
   const env = makeEnv([channel(), channel("Permanent Failure", "newapi", "worker")]);
   const { messages } = mockWorkerOutbound(env);

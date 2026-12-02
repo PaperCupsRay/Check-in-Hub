@@ -483,8 +483,18 @@ async function dispatchCommand(env, command, actions, payload = {}) {
       if (typeof retry !== "function") { await sendTelegram(env, "⚠️ 失败渠道重试暂不可用。"); return; }
       await sendTelegram(env, "⏳ 正在重试最近一次失败的已启用渠道…");
       const result = await retry();
-      if (result?.ok === false && result.message) await sendTelegram(env, `⚠️ ${escapeHtml(redactTelegramText(result.message, env).slice(0, 180))}`);
-      else if (!result?.results?.length) await sendTelegram(env, "✅ 没有最近失败的已启用渠道，无需重试。");
+      if (!result?.results?.length) {
+        if (result?.ok === false && result.message) {
+          await sendTelegram(env, `⚠️ ${escapeHtml(redactTelegramText(result.message, env).slice(0, 180))}`);
+        } else {
+          await sendTelegram(env, "✅ 没有最近失败的已启用渠道，无需重试。");
+        }
+        return;
+      }
+      if (result.tg && !result.tg.ok) {
+        const summary = redactTelegramText(result.message || "失败渠道重试已完成", env).slice(0, 180);
+        await sendTelegram(env, `⚠️ 重试已完成，但详细报告未能送达。${escapeHtml(summary)}`);
+      }
       return;
     }
     case "checkinall": {

@@ -145,11 +145,23 @@ test("Telegram 失败重试与单渠道按钮只向 GitHub 分发目标启用渠
   const env = { ...makeEnv(), TG_BOT_TOKEN: "123:fake-token", TG_CHAT_ID: "123", TG_WEBHOOK_SECRET: "secret_0123456789abcdef" };
   env.CHECKIN_KV = memoryKV({ proxies: [], channels });
   const dispatched = [];
+  const reportMessages = [];
+  let failedFirstReport = true;
   globalThis.fetch = async (url, init = {}) => {
     if (String(url).includes("api.github.com")) {
       const payload = JSON.parse(init.body).client_payload;
       dispatched.push(payload);
       return new Response(null, { status: 204 });
+    }
+    if (String(url).includes("api.telegram.org")) {
+      const body = JSON.parse(init.body);
+      if (body.text?.includes("失败渠道重试报告")) {
+        reportMessages.push(body.text);
+        if (failedFirstReport) {
+          failedFirstReport = false;
+          return Response.json({ ok: false, description: "temporary unavailable" }, { status: 503 });
+        }
+      }
     }
     return Response.json({ ok: true, result: {} });
   };
@@ -165,6 +177,7 @@ test("Telegram 失败重试与单渠道按钮只向 GitHub 分发目标启用渠
 
   await ctxRequest({ update_id: 21, message: { chat: { id: 123 }, from: { id: 123 }, text: "/retryfailed" } });
   assert.deepEqual(dispatched[0].names, ["失败渠道"]);
+  assert.equal(reportMessages.length, 2, "retry report is resent after a transient Telegram failure");
   assert.equal(env.CHECKIN_KV.read("channels").find((c) => c.id === "disabled-id")?.lastResult.ok, false);
 
   await ctxRequest({ update_id: 22, message: { chat: { id: 123 }, from: { id: 123 }, text: "/channels" } });

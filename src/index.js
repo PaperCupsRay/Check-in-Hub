@@ -62,6 +62,7 @@ const appUiHtml = uiHtml.replaceAll("__CHECKIN_HUB_VERSION__", appVersion)
   `);
 
 export const SCHEDULED_CHANNEL_FETCH_BUDGET = 32;
+const GH_DISPATCH_TIMEOUT_MS = 10000;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -179,24 +180,33 @@ function publicResult(action, result) {
  * /api/gh/result 回传写 KV + TG 通知，本次调用先返回「已降级分发」状态。
  */
 async function ghDispatchChannels(env, runners, names) {
-  const resp = await fetch(`https://api.github.com/repos/${env.GH_REPO}/dispatches`, {
-    method: "POST",
-    headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${env.GH_TOKEN}`,
-      "User-Agent": "checkin-hub",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      event_type: "checkin-run",
-      client_payload: {
-        runners,
-        names,
-        callbackSecret: crypto.randomUUID(),
-        requestedAt: new Date().toISOString(),
+  let resp;
+  try {
+    resp = await fetch(`https://api.github.com/repos/${env.GH_REPO}/dispatches`, {
+      method: "POST",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${env.GH_TOKEN}`,
+        "User-Agent": "checkin-hub",
+        "Content-Type": "application/json",
       },
-    }),
-  });
+      body: JSON.stringify({
+        event_type: "checkin-run",
+        client_payload: {
+          runners,
+          names,
+          callbackSecret: crypto.randomUUID(),
+          requestedAt: new Date().toISOString(),
+        },
+      }),
+      signal: AbortSignal.timeout(GH_DISPATCH_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      throw new Error("GitHub Actions 分发请求超时（10 秒）");
+    }
+    throw new Error("GitHub Actions 分发请求失败");
+  }
   if (resp.status !== 204) {
     const gBody = await resp.text().catch(() => "");
     throw new Error(`GitHub API 返回 ${resp.status}: ${gBody.slice(0, 200)}`);
@@ -998,7 +1008,7 @@ async function runSelectedCheckin(env, { selection = null, failedOnly = false } 
   const failed = results.filter((r) => !r.ok && !r.pending).length;
   const pending = results.filter((r) => r.pending).length;
   const title = failedOnly ? "🔁 失败渠道重试报告" : "📌 单渠道签到报告";
-  const tg = await sendTelegram(env, formatCheckinReport(title, results, "", { showLottery: false }));
+  const tg = await sendScheduledTelegram(env, formatCheckinReport(title, results, "", { showLottery: false }));
   return { ok: failed === 0,
     message: failed ? `完成 ${results.length} 个渠道，${failed} 个仍失败${pending ? `，待确认${pending}` : ""}`
       : pending ? `完成 ${results.length} 个渠道，待确认${pending}` : `成功完成 ${results.length} 个渠道`,

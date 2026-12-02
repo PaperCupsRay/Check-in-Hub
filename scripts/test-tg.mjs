@@ -357,6 +357,17 @@ async function testCommandsAndButtons() {
     show(fm2.calls.filter((c) => c.u.pathname.endsWith("sendMessage")).length === 0, "未支持命令 → ignored");
   }
   {
+    const fm2 = mockFetch(defaultRoutes());
+    globalThis.fetch = fm2;
+    const env2 = { ...BASE_ENV, CHECKIN_KV: mockKV() };
+    await handleTelegramWebhook(webhookRequest(messageUpdate({ text: "/retryfailed", update_id: 4210 }), secretHeader), env2, null, {
+      retryFailed: async () => ({ ok: true, message: "完成 2 个渠道", results: [{ name: "Beta", ok: true }], tg: { ok: false, error: "temporary unavailable" } }),
+    });
+    const texts = fm2.calls.filter(c => c.u.pathname.endsWith("sendMessage")).map(c => c.body.text);
+    show(texts.some(text => text.includes("重试已完成，但详细报告未能送达") && text.includes("完成 2 个渠道")),
+      "/retryfailed 详细报告投递失败时发送完成摘要");
+  }
+  {
     globalThis.fetch = mockFetch(defaultRoutes());
     const env2 = { ...BASE_ENV, CHECKIN_KV: mockKV() };
     let calls = 0;
