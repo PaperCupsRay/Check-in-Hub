@@ -828,127 +828,38 @@ export const sub2apiAdapter = {
    *   · 单次上限 LOTTERY_HARD_CAP（可用 options.lotteryMaxDraws 调小）；
    *   · 中途失败保留已抽到的结果，把失败原因一并报出来（抽到的奖品是真实到账的，
    *     不能因为后面一次失败就当成整体失败）。
-   * 每次抽奖都带新的 idempotency_key：重复用同一个 key 会被服务端去重，等于白抽。
+   * 每个抽次使用独立 idempotency_key；鉴权过期重试同一个抽次时沿用原 key，避免重复扣次数。
    */
   async lottery(channel, { count, requestId } = {}) {
     const operationId = typeof requestId === "string" && /^[a-f0-9]{32}$/.test(requestId) ? requestId : "";
-    return this.withAuthRetry(channel, async (token, authVia) => {
-      const statusRes = await this.lotteryStatus(channel, { token });
-      if (!statusRes.ok) {
-        return { ok: false, httpStatus: statusRes.httpStatus, message: statusRes.message, raw: statusRes.raw };
-      }
-      let status = statusRes.status;
-      const mode = lotteryCostMode(channel);
-      const base = {
-        enabled: status.enabled,
-        canDraw: status.canDraw,
-        todayDraws: status.todayDraws,
-        dailyDrawLimit: status.dailyDrawLimit,
-        todayRemaining: status.todayRemaining,
-        costs: status.costs,
-        balance: status.balance,
-        freeBalance: status.freeBalance,
-        activityScore: status.activityScore,
-      };
+    const requestKeys = new Map();
+    let operation = null;
 
-      const skip = lotterySkipReason(status);
-      if (skip) {
-        return {
-          ok: true,
-          skipped: true,
-          httpStatus: statusRes.httpStatus,
-          message: `未抽奖：${skip}`,
-          result: { skipped: true, reason: skip, summary: null, draws: [], status: base },
-          raw: statusRes.raw,
-        };
+    const requestKeyFor = async (drawIndex) => {
+      if (!requestKeys.has(drawIndex)) {
+        requestKeys.set(drawIndex, await lotteryRequestKey(operationId, drawIndex));
       }
+      return requestKeys.get(drawIndex);
+    };
 
-      let cost = pickLotteryCost(status, mode);
-      if (!cost.type) {
-        return {
-          ok: true,
-          skipped: true,
-          httpStatus: statusRes.httpStatus,
-          message: `未抽奖：${cost.reason}（消耗方式 ${mode}）`,
-          result: { skipped: true, reason: cost.reason, costMode: mode, summary: null, draws: [], status: base },
-          raw: statusRes.raw,
-        };
-      }
-
-      // 面板手填的次数（留空 = 按渠道选项 / 硬上限，即抽完今日剩余）
-      const want = lotteryRequestedCount(count);
-      const remainingAtStart = status.todayRemaining;
-      const budget = lotteryBudget(channel, remainingAtStart, want);
-      const draws = [];
-      let stopReason = "";
-      let failure = null;
-      let lastRaw = statusRes.raw;
-      for (let i = 0; i < budget; i += 1) {
-        if (i > 0) {
-          // 上一抽之后余额可能已经不够了：重新挑一次，挑不到就停
-          const next = pickLotteryCost(status, mode);
-          if (!next.type) {
-            stopReason = next.reason;
-            break;
-          }
-          cost = next;
-        }
-        let res;
-        try {
-          res = await this.request(channel, LOTTERY_PATH, {
-            method: "POST",
-            token,
-            body: { cost_type: cost.type, idempotency_key: await lotteryRequestKey(operationId, i), boost: false },
-          });
-        } catch (err) {
-          if (err?.code !== "CHANNEL_SUBREQUEST_BUDGET") throw err;
-          failure = {
-            httpStatus: null,
-            message: err.message || "Worker 子请求预算已用尽",
-            raw: null,
-          };
-          break;
-        }
-        const data = res.data || {};
-        if (res.status >= 400 || data.code !== 0) {
-          failure = {
-            httpStatus: res.status,
-            message: failureMessage(data, `抽奖失败 HTTP ${res.status}`),
-            raw: data,
-          };
-          break;
-        }
-        lastRaw = data;
-        const draw = data.data?.draw || null;
-        if (draw) draws.push(draw);
-        status = statusAfterDraw(status, data);
-        if (status.todayRemaining <= 0) break;
-      }
-
-      // 填的次数比实际能抽的多：说明白是被今日剩余次数还是被硬上限卡住了
-      if (!stopReason && !failure && want && draws.length < want) {
-        stopReason =
-          draws.length >= LOTTERY_HARD_CAP
-            ? `单次上限 ${LOTTERY_HARD_CAP} 次`
-            : `今日只剩 ${remainingAtStart} 次`;
-      }
-      const summary = summarizeDraws(draws);
+    const resultFor = (failure = null) => {
+      const summary = summarizeDraws(operation.draws);
       const finalStatus = {
-        ...base,
-        todayDraws: status.todayDraws,
-        todayRemaining: status.todayRemaining,
-        balance: status.balance,
-        freeBalance: status.freeBalance,
-        activityScore: status.activityScore,
+        ...operation.base,
+        todayDraws: operation.status.todayDraws,
+        todayRemaining: operation.status.todayRemaining,
+        balance: operation.status.balance,
+        freeBalance: operation.status.freeBalance,
+        activityScore: operation.status.activityScore,
       };
-      const result = {
+      return {
         count: summary.count,
         wins: summary.wins,
         misses: summary.misses,
         cost: summary.cost,
         prize: summary.prize,
         byPrize: summary.byPrize,
-        draws: draws.map((d) => ({
+        draws: operation.draws.map((d) => ({
           id: d.id,
           prize_type: d.prize_type,
           prize_amount: d.prize_amount,
@@ -960,33 +871,167 @@ export const sub2apiAdapter = {
           status: d.status,
           created_at: d.created_at,
         })),
-        costMode: mode,
-        costType: cost.type,
-        stopReason: stopReason || null,
-        requested: want,
+        costMode: operation.mode,
+        costType: operation.cost.type,
+        stopReason: operation.stopReason || null,
+        requested: operation.want,
         failure: failure ? { httpStatus: failure.httpStatus, message: failure.message } : null,
         status: finalStatus,
       };
+    };
 
-      // 一次都没抽成（第一抽就失败）才算失败；抽到过奖品就是成功，失败原因写进文案
-      if (!draws.length && failure) {
-        return {
-          ok: false,
-          httpStatus: failure.httpStatus,
-          message: `抽奖失败：${failure.message}`,
-          result,
-          raw: failure.raw,
-          authVia,
-        };
-      }
-      let message = lotterySummaryText(summary, finalStatus, stopReason);
-      if (failure) message += `；中途失败：${failure.message}`;
+    const failedResponse = (failure, authVia) => {
+      const result = resultFor(failure);
+      const message = operation.draws.length
+        ? `${lotterySummaryText(summarizeDraws(operation.draws), result.status)}；中途失败：${failure.message}`
+        : `抽奖失败：${failure.message}`;
       return {
-        ok: true,
-        httpStatus: lastRaw === statusRes.raw ? statusRes.httpStatus : 200,
+        ok: false,
+        httpStatus: failure.httpStatus,
         message,
         result,
-        raw: lastRaw,
+        raw: failure.raw,
+        authVia,
+      };
+    };
+
+    return this.withAuthRetry(channel, async (token, authVia) => {
+      if (!operation) {
+        const statusRes = await this.lotteryStatus(channel, { token });
+        if (!statusRes.ok) {
+          return { ok: false, httpStatus: statusRes.httpStatus, message: statusRes.message, raw: statusRes.raw };
+        }
+        const status = statusRes.status;
+        const mode = lotteryCostMode(channel);
+        const base = {
+          enabled: status.enabled,
+          canDraw: status.canDraw,
+          todayDraws: status.todayDraws,
+          dailyDrawLimit: status.dailyDrawLimit,
+          todayRemaining: status.todayRemaining,
+          costs: status.costs,
+          balance: status.balance,
+          freeBalance: status.freeBalance,
+          activityScore: status.activityScore,
+        };
+
+        const skip = lotterySkipReason(status);
+        if (skip) {
+          return {
+            ok: true,
+            skipped: true,
+            httpStatus: statusRes.httpStatus,
+            message: `未抽奖：${skip}`,
+            result: { skipped: true, reason: skip, summary: null, draws: [], status: base },
+            raw: statusRes.raw,
+          };
+        }
+
+        const cost = pickLotteryCost(status, mode);
+        if (!cost.type) {
+          return {
+            ok: true,
+            skipped: true,
+            httpStatus: statusRes.httpStatus,
+            message: `未抽奖：${cost.reason}（消耗方式 ${mode}）`,
+            result: { skipped: true, reason: cost.reason, costMode: mode, summary: null, draws: [], status: base },
+            raw: statusRes.raw,
+          };
+        }
+
+        // 面板手填的次数（留空 = 按渠道选项 / 硬上限，即抽完今日剩余）
+        const want = lotteryRequestedCount(count);
+        operation = {
+          status,
+          mode,
+          base,
+          want,
+          remainingAtStart: status.todayRemaining,
+          budget: lotteryBudget(channel, status.todayRemaining, want),
+          draws: [],
+          nextDrawIndex: 0,
+          stopReason: "",
+          failure: null,
+          cost,
+          lastRaw: statusRes.raw,
+          lastHttpStatus: statusRes.httpStatus,
+        };
+      }
+
+      // 状态保存在 runner 外层，鉴权重试时从失败的抽次继续，不重放已确认的抽次。
+      operation.failure = null;
+      while (operation.nextDrawIndex < operation.budget) {
+        const drawIndex = operation.nextDrawIndex;
+        if (drawIndex > 0) {
+          // 上一抽之后余额可能已经不够了：重新挑一次，挑不到就停
+          const next = pickLotteryCost(operation.status, operation.mode);
+          if (!next.type) {
+            operation.stopReason = next.reason;
+            break;
+          }
+          operation.cost = next;
+        }
+        let res;
+        try {
+          res = await this.request(channel, LOTTERY_PATH, {
+            method: "POST",
+            token,
+            body: {
+              cost_type: operation.cost.type,
+              idempotency_key: await requestKeyFor(drawIndex),
+              boost: false,
+            },
+          });
+        } catch (err) {
+          if (err?.code !== "CHANNEL_SUBREQUEST_BUDGET") throw err;
+          operation.failure = {
+            httpStatus: null,
+            message: err.message || "Worker 子请求预算已用尽",
+            raw: null,
+          };
+          break;
+        }
+        const data = res.data || {};
+        if (res.status >= 400 || data.code !== 0) {
+          const failure = {
+            httpStatus: res.status,
+            message: failureMessage(data, `抽奖失败 HTTP ${res.status}`),
+            raw: data,
+          };
+          // 过期 token 要进入 withAuthRetry。失败响应可能已到达站点，因此再次发送
+          // 当前抽次时复用同一个幂等键，既能安全重放，也不会把已确认抽次再抽一次。
+          if (authExpired({ ok: false, ...failure })) return failedResponse(failure, authVia);
+          operation.failure = failure;
+          break;
+        }
+        operation.lastRaw = data;
+        operation.lastHttpStatus = res.status;
+        const draw = data.data?.draw || null;
+        if (draw) operation.draws.push(draw);
+        operation.status = statusAfterDraw(operation.status, data);
+        operation.nextDrawIndex += 1;
+        if (operation.status.todayRemaining <= 0) break;
+      }
+
+      // 填的次数比实际能抽的多：说明白是被今日剩余次数还是被硬上限卡住了
+      if (!operation.stopReason && !operation.failure && operation.want && operation.draws.length < operation.want) {
+        operation.stopReason =
+          operation.draws.length >= LOTTERY_HARD_CAP
+            ? `单次上限 ${LOTTERY_HARD_CAP} 次`
+            : `今日只剩 ${operation.remainingAtStart} 次`;
+      }
+
+      // 一次都没抽成（第一抽就失败）才算失败；抽到过奖品就是成功，失败原因写进文案
+      if (!operation.draws.length && operation.failure) return failedResponse(operation.failure, authVia);
+      const result = resultFor(operation.failure);
+      let message = lotterySummaryText(summarizeDraws(operation.draws), result.status, operation.stopReason);
+      if (operation.failure) message += `；中途失败：${operation.failure.message}`;
+      return {
+        ok: true,
+        httpStatus: operation.lastHttpStatus,
+        message,
+        result,
+        raw: operation.lastRaw,
         authVia,
       };
     });

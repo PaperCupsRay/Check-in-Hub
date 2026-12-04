@@ -472,6 +472,73 @@ try {
     ok(r2.tokens?.accessToken === "fresh-token", "新 token 回传给调用方持久化");
   }
 
+  console.log("\n[9a] 中途抽奖遇到过期 token：刷新后只续抽当前抽次");
+  {
+    let postCount = 0;
+    let confirmedDraws = 0;
+    const calls = mockFetch({
+      "GET /api/v1/lottery/status": () =>
+        json(200, STATUS_BODY({ today_remaining: 5, today_draws: 7 })),
+      "POST /api/v1/auth/refresh": () =>
+        json(200, { code: 0, data: { access_token: "fresh-token", refresh_token: "r2" } }),
+      "POST /api/v1/lottery": () => {
+        postCount += 1;
+        if (postCount === 2) {
+          return json(401, { code: "TOKEN_EXPIRED", message: "Token has expired" });
+        }
+        confirmedDraws += 1;
+        return json(
+          200,
+          DRAW_BODY(
+            { today_remaining: 5 - confirmedDraws, today_draws: 7 + confirmedDraws },
+            { id: 448000 + confirmedDraws, prize_type: "free", prize_amount: 30, prize_amount_actual: 30 }
+          )
+        );
+      },
+    });
+    const r = await sub2apiAdapter.lottery(ch({ refreshToken: "r1" }), {
+      count: 3,
+      requestId: "3".repeat(32),
+    });
+    const posts = calls.filter((call) => call.method === "POST" && call.u.pathname === "/api/v1/lottery");
+    const keys = posts.map((call) => JSON.parse(call.body).idempotency_key);
+    ok(r.ok === true, "中途 token 过期后刷新并完成抽奖", r.message);
+    ok(r.result.count === 3 && r.result.draws.length === 3, "返回三次确认结果且不重复计数", JSON.stringify(r.result.draws.map((draw) => draw.id)));
+    ok(posts.length === 4, "成功一次、过期一次、重试当前抽次并继续下一抽", `POST=${posts.length}`);
+    ok(keys[1] === keys[2] && keys[0] !== keys[1] && keys[2] !== keys[3], "重试沿用当前幂等键，不同抽次使用不同 key", keys.join(","));
+    ok(posts[0].headers.Authorization === `Bearer ${TOKEN}` && posts[1].headers.Authorization === `Bearer ${TOKEN}`, "过期前使用原 token");
+    ok(posts[2].headers.Authorization === "Bearer fresh-token" && posts[3].headers.Authorization === "Bearer fresh-token", "恢复后剩余请求使用新 token");
+    ok(calls.filter((call) => call.method === "GET" && call.u.pathname === "/api/v1/lottery/status").length === 1, "恢复时不重查状态或重放已完成抽次");
+    ok(r.result.status.todayRemaining === 2 && r.result.failure === null, "余额进度延续且不保留临时鉴权错误", JSON.stringify(r.result.status));
+    ok(r.tokens?.accessToken === "fresh-token", "刷新后的 token 回传持久化");
+
+    {
+      let postCount = 0;
+      mockFetch({
+        "GET /api/v1/lottery/status": () =>
+          json(200, STATUS_BODY({ today_remaining: 3, today_draws: 9 })),
+        "POST /api/v1/lottery": () => {
+          postCount += 1;
+          if (postCount === 2) {
+            return json(401, { code: "TOKEN_EXPIRED", message: "Token has expired" });
+          }
+          return json(
+            200,
+            DRAW_BODY(
+              { today_remaining: 2, today_draws: 10 },
+              { id: 448100, prize_type: "free", prize_amount: 30, prize_amount_actual: 30 }
+            )
+          );
+        },
+      });
+      const partial = await sub2apiAdapter.lottery(ch(), { count: 2 });
+      ok(partial.ok === false, "没有可用凭证时鉴权重试如实失败", partial.message);
+      ok(partial.result.count === 1 && partial.result.draws[0].id === 448100, "鉴权恢复失败仍保留已确认奖项", JSON.stringify(partial.result.draws));
+      ok(partial.result.failure?.message === "Token has expired", "部分结果同时保留失败原因", JSON.stringify(partial.result.failure));
+      ok(/抽奖 1 次：中奖 1 次/.test(partial.message), "最终报告文案展示鉴权失败前已完成的抽奖", partial.message);
+    }
+  }
+
   console.log("\n[10] 面板/TG 契约：适配器自报动作与开关字段");
   {
     const a = listAdapters().find((x) => x.id === "sub2api");
