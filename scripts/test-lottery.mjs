@@ -867,6 +867,47 @@ try {
     ok(alreadyCheckedIn.attempts === 1, "已签到不重试、不降级", String(alreadyCheckedIn.attempts));
     ok(calls.length === 3, "只探测三种明确的签到路径", String(calls.length));
 
+    // chatflowsai 自建签到页（HAR）：POST /api/checkin 无请求体，成功回 amount/balance
+    const legacy404 = {
+      "POST /api/v1/check-in": () => new Response("Not Found", { status: 404 }),
+      "POST /api/v1/redeem/checkin": () => new Response("Not Found", { status: 404 }),
+      "POST /api/v1/user/checkin": () => new Response("Not Found", { status: 404 }),
+    };
+    calls = mockFetch({
+      ...legacy404,
+      "POST /api/checkin": () => json(200, {
+        code: 0,
+        message: "success",
+        data: { user_id: 1, period_key: "2026-11-20", amount: 50, checked_in_at: "2026-11-20T06:30:00Z", balance: 1234.5, next_reset_at: "2026-11-21T04:00:00Z" },
+      }),
+    });
+    const chatflow = await runAction("sub2api", "checkin", ch());
+    ok(chatflow.ok === true, "chatflow：三条旧路径 404 后回退 /api/checkin", chatflow.message);
+    ok(chatflow.result.reward === 50 && chatflow.result.balance === 1234.5, "chatflow amount/balance 正常解析", JSON.stringify(chatflow.result));
+    ok(calls.map((call) => call.u.pathname).join(",") === "/api/v1/check-in,/api/v1/redeem/checkin,/api/v1/user/checkin,/api/checkin", "chatflow 按预期顺序请求");
+    ok(calls[3].body === undefined, "chatflow POST 不带请求体（与 HAR 一致）");
+    ok(calls[3].headers.Authorization === `Bearer ${TOKEN}`, "chatflow 用 Bearer 鉴权", calls[3].headers.Authorization);
+
+    calls = mockFetch({
+      ...legacy404,
+      "POST /api/checkin": () => json(409, { code: 409, message: "本轮已签到" }),
+    });
+    const chatflowAgain = await runAction("sub2api", "checkin", ch());
+    ok(chatflowAgain.ok === true && chatflowAgain.result.alreadyCheckedIn === true, "chatflow 409 按今日已签到处理", chatflowAgain.message);
+    ok(chatflowAgain.attempts === 1 && calls.length === 4, "chatflow 已签到不重试", `${chatflowAgain.attempts}/${calls.length}`);
+
+    calls = mockFetch({
+      "GET /api/v1/check-in/status": () => new Response("Not Found", { status: 404 }),
+      "GET /api/checkin/status": () => json(200, {
+        code: 0,
+        message: "success",
+        data: { amount: 50, can_checkin: false, checked_in: true, balance: 1234.5 },
+      }),
+    });
+    const chatflowStatus = await sub2apiAdapter.status(ch());
+    ok(chatflowStatus.ok === true && chatflowStatus.status.checkedInToday === true, "chatflow 状态回退 /api/checkin/status", JSON.stringify(chatflowStatus.status));
+    ok(chatflowStatus.status.todayReward === 50, "chatflow 状态带出今日奖励", String(chatflowStatus.status.todayReward));
+
     calls = mockFetch({
       "POST /api/v1/check-in": () => json(500, { code: 500, message: "server error" }),
     });

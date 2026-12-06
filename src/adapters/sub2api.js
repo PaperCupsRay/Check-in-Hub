@@ -63,10 +63,10 @@ function normalizeStatus(payload) {
   const d = payload?.data || payload || {};
   return {
     enabled: d.enabled !== false,
-    checkedInToday: !!d.checked_in_today,
+    checkedInToday: !!(d.checked_in_today ?? d.checked_in),
     currentStreak: d.current_streak ?? null,
     streakBroken: !!d.streak_broken,
-    todayReward: d.today_reward ?? null,
+    todayReward: d.today_reward ?? (d.checked_in ? d.amount ?? null : null),
     rewards: d.rewards || [],
     totalCheckInDays: d.total_check_in_days ?? null,
     totalReward: d.total_reward ?? null,
@@ -113,11 +113,11 @@ function checkinSummary({ alreadyCheckedIn, reward, balance, serverMsg, d }) {
   return out;
 }
 
-function normalizeCheckin(payload) {
+function normalizeCheckin(payload, { alreadyCheckedIn: forcedAlready = false } = {}) {
   const d = payload?.data || payload || {};
   const reward = d.reward_amount ?? d.reward ?? d.today_reward ?? d.quota_awarded ?? d.amount ?? null;
   const alreadyCheckedIn =
-    !!d.already_checked_in || /already|已签到/i.test(String(payload?.message || ""));
+    forcedAlready || !!d.already_checked_in || /already|已签到/i.test(String(payload?.message || ""));
   const balance = d.balance_after ?? d.new_balance ?? d.balance ?? null;
   const message = checkinSummary({
     alreadyCheckedIn,
@@ -733,7 +733,8 @@ export const sub2apiAdapter = {
   async status(channel) {
     return this.withAuthRetry(channel, async (token) => {
       const tz = encodeURIComponent(timezoneOf(channel));
-      const res = await this.request(channel, `/api/v1/check-in/status?timezone=${tz}`, { token });
+      let res = await this.request(channel, `/api/v1/check-in/status?timezone=${tz}`, { token });
+      if (res.status === 404) res = await this.request(channel, "/api/checkin/status", { token });
       const data = res.data || {};
       if (res.status >= 400 || data.code !== 0) {
         return {
@@ -1093,8 +1094,16 @@ export const sub2apiAdapter = {
           token,
         });
       }
+      // chatflowsai 的自建签到页：POST /api/checkin（无请求体），本轮已签到回 409。
+      let customRoute = false;
+      if (res.status === 404) {
+        customRoute = true;
+        res = await this.request(channel, "/api/checkin", { method: "POST", token });
+      }
       const data = res.data || {};
-      const normalized = normalizeCheckin(data);
+      const normalized = normalizeCheckin(data, {
+        alreadyCheckedIn: customRoute && (res.status === 409 || data.code === 409),
+      });
       // success when code===0, or already checked in messages
       const ok =
         normalized.alreadyCheckedIn ||
