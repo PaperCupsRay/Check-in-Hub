@@ -90,8 +90,17 @@ cp .dev.vars.example .dev.vars
 | `linuxsb` | linux.sb（烧饼社区） | Cookie | **`gha_browser` 通道**：真浏览器过 CF 挑战后打开首页触发服务端自动签到；另有「抽称号」动作 |
 | `nodeloc` | NodeLoc（www.nodeloc.com，Discourse） | Cookie + CSRF | `POST /checkin`（form 编码 + `X-Checkin-Nonce`） |
 | `onyxaxis` | Obsidian Arc 系自建 AI 站（ai.onyxaxis.org 等） | 会话 Cookie（`obsidian_session`）或账密登录 | `POST /api/checkin`（body `{}`，需带同源 `Origin`）；另有「领里程碑」动作 |
+| `oneimg` | OneImg / 玩图（oneimg.cc） | 邮箱密码登录，或门户会话 Bearer Token | `POST /api/backend/api/checkins {}`；`alreadyClaimed` 表示今日已领取，余额与奖励为人民币 |
 
 ### 填写建议
+
+**OneImg（玩图）**
+
+- 类型选择 `OneImg（玩图）`，站点地址填 `https://oneimg.cc`（不带 `/api/backend`）。
+- 推荐填写邮箱和密码，自动登录并保存会话；401 时最多重新登录一次。
+- 也可从站点浏览器 Application → Local Storage 的 `aipai_portal_session` 取 `token` 填入“会话 Token”。这不是 `/api-keys` 页面生成的模型调用 Key。
+- Token 模式查询余额还需填写同一对象的 `id`；签到、状态查询不依赖手填用户 ID。邮箱密码登录会自动保存 ID。
+- 支持 Worker / `gha_api`，尚无专用浏览器流程。签到与余额结果按人民币 `¥` 展示在消息中，不套用美元额度换算；已领取不会重复重试或降级。
 
 **Sub2API**
 
@@ -252,7 +261,13 @@ cp .dev.vars.example .dev.vars
 4. 或点击 **全部签到**（并发）
 5. 需要完整结果时点 **Log**
 
-> 凭证默认只在你的浏览器本地。只有你主动点击操作时，Worker 才会代发请求到目标站点。
+### 油猴一键添加
+
+安装 [CheckinHub 油猴脚本](userscripts/checkin-hub.user.js)，在油猴菜单 **配置签到站点（持久保存）** 中填写面板地址和访问密码。配置保存在油猴扩展中，刷新页面、切换站点或重启浏览器后仍可使用。
+
+脚本每次打开或刷新网页都默认关闭。直接点击油猴菜单 **一键添加当前站点** 或 **检查 / 编辑后添加**，即可临时开启本页并执行，无需先启用；可通过 **关闭本页功能** 立即关闭。开启状态不持久保存，但 CheckinHub 地址和密码继续保留。支持同站多账号：同账号更新凭据，不同账号新增，无法判断时弹窗选择。无需更新后端，服务端需已绑定 `CHECKIN_KV`。详见 [安装与使用说明](userscripts/README.md)。
+
+> 绑定 KV 后，渠道及其凭据会同步保存到你的 CheckinHub；油猴脚本的面板地址和访问密码保存在油猴扩展中。添加渠道本身不会立即触发签到，后续可由面板操作或已配置的定时任务执行。
 
 ---
 

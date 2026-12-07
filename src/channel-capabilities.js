@@ -4,6 +4,7 @@ export const CHANNEL_CAPABILITIES = Object.freeze({
   sub2api: capability(true, 1), newapi: capability(true, 500000),
   agentrouter: capability(false, 500000), anyrouter: capability(false, 500000),
   nodeseek: capability(true), linuxsb: capability(true), nodeloc: capability(false), onyxaxis: capability(false),
+  oneimg: capability(false), // CNY is shown in adapter messages; never apply the USD quota formatter.
 });
 export const EXECUTION_RUNNERS = Object.freeze(["worker", "gha_api", "gha_browser"]);
 export function createRoutingHelpers(capabilities) {
