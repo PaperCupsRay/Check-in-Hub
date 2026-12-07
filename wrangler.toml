@@ -14,11 +14,12 @@ binding = "CHECKIN_KV"
 id = "896e2bab41be4b0aa48b33306f2b6312"
 preview_id = "ca025ec4d00b4e8c9ebac57730f97dbf"
 
-# Daily cron (UTC 00:30 = 北京时间 08:30)。scheduled() 不需要 CRON_SECRET
-# （那只保护手动 HTTP 端点 /api/cron/run）。失败渠道自动降级 worker→gha_api→gha_browser。
-# 每分钟最多用独立 Worker 调用处理一个排队批次，每批最多 4 个 Worker 渠道。
-# 分批处理跳过 UTC 00:30 的每日任务分钟，避免同时读写队列。
-# 每 15 分钟检查各适配器明确标记的临时错误补试队列，不重复执行每日全渠道签到。
+# 默认每日签到：UTC 00:30 = 北京时间 08:30，仅调度未自定义时间或同样设为 08:30 的渠道。
+# 每分钟检查 options.checkinTime（北京时间 HH:mm），只调度当前时间点的已启用渠道。
+# scheduled() 不需要 CRON_SECRET；那只保护手动 HTTP 端点 /api/cron/run。
+# 每次调用最多执行一批（4 个）Worker 渠道；新时间点追加到现有队列，不覆盖未完成批次。
+# 每分钟任务跳过 UTC 00:30，由每日触发器负责该分钟，避免同时读写队列。
+# 每 15 分钟另行处理适配器明确标记的临时错误补试队列。
 [triggers]
 crons = ["30 0 * * *", "* * * * *", "*/15 * * * *"]
 

@@ -10,6 +10,7 @@ import { isPermanentCheckinFailure } from "./checkin-retry.js";
 import { hasFixedProxy } from "./channel-transport.js";
 import { safeCheckinDiagnostic } from "./checkin-errors.js";
 import { DEFERRED_RETRY_CRON, checkinSucceededToday, scheduleDeferredRetry, deferredRetryNote, runDeferredRetries } from "./deferred-retry.js";
+import { channelCheckinTime, planChannelSchedule } from "./channel-schedule.js";
 import {
   WORKER_BATCH_CRON,
   createWorkerCheckinBatches,
@@ -581,6 +582,9 @@ async function handleKvPutChannels(request, env) {
   }
 
   const channels = list.map((item) => storeChannel(item));
+  if (channels.some(channel => channelCheckinTime(channel) === null)) {
+    return json({ ok: false, error: "每日签到时间必须为北京时间 HH:mm（00:00–23:59），留空使用默认 08:30" }, 400);
+  }
 
   try {
     await putChannels(env, channels);
@@ -798,7 +802,7 @@ async function handleProxiesTest(request, env) {
   });
 }
 
-async function runScheduled(env) {
+async function runScheduled(env, { scheduledTime = null } = {}) {
   if (!kvBound(env)) {
     return { ok: false, message: "CHECKIN_KV not bound" };
   }
@@ -807,6 +811,11 @@ async function runScheduled(env) {
     channels = await getChannels(env);
   } catch (err) {
     return { ok: false, message: err.message || String(err) };
+  }
+  const schedule = scheduledTime == null ? null : await planChannelSchedule(env, channels, scheduledTime);
+  if (schedule) {
+    channels = schedule.channels;
+    if (!channels.length) return { ok: true, results: [], skipped: 0 };
   }
   if (!channels.length) return { ok: false, message: "KV key `channels` is empty" };
 
@@ -832,7 +841,7 @@ async function runScheduled(env) {
 
   const normalized = enabled.map(normalizeChannel);
   const workerChannels = normalized.filter(channel => channelRunner(channel) === "worker");
-  const workerPlan = await createWorkerCheckinBatches(env, workerChannels);
+  const workerPlan = await createWorkerCheckinBatches(env, workerChannels, { append: !!schedule });
   const firstBatchChannels = workerPlan.firstBatch;
   const targets = enabled.flatMap(item => {
     const channel = normalizeChannel(item);
@@ -842,6 +851,7 @@ async function runScheduled(env) {
   });
 
   const queued = await persistChannelOutcomes(env, workerPlan.pendingOutcomes);
+  if (schedule) await schedule.markStarted();
   const budget = ghFallbackAvailable(env) ? createRequestBudget(SCHEDULED_CHANNEL_FETCH_BUDGET) : null;
   const outcomes = await batchCheckinCore(targets, env, { budget });
   const guarded = outcomes.map(outcome => {
@@ -860,7 +870,8 @@ async function runScheduled(env) {
   results.push(...queuedResults, ...completedResults);
   if (enabled.length && !accepted.length && !queued.accepted.length) {
     await finishInitialWorkerBatch(env, workerPlan);
-    return { ok: true, results, skipped, ignored: outcomes.length };
+    return { ok: true, results, skipped, ignored: outcomes.length,
+      workerBatchStarted: workerPlan.firstBatch.length > 0 };
   }
   const lastRun = await saveRunResult(env, results, { skipped, workerBatches: workerPlan.totalBatches });
   if (!enabled.length && skipped) {
@@ -875,9 +886,11 @@ async function runScheduled(env) {
   const extra = workerPlan.delayedChannels
     ? `后续 ${workerPlan.delayedChannels} 个 Worker 渠道分 ${workerPlan.delayedBatches} 批，每分钟最多执行一批并单独回报`
     : "";
-  const title = workerPlan.totalBatches > 1
-    ? `📋 定时签到报告 · Worker 第 1/${workerPlan.totalBatches} 批`
-    : "📋 定时签到报告";
+  const title = workerPlan.appended
+    ? "📋 定时签到报告 · 已加入 Worker 队列"
+    : workerPlan.totalBatches > 1
+      ? `📋 定时签到报告 · Worker 第 1/${workerPlan.totalBatches} 批`
+      : "📋 定时签到报告";
   const tg = reportResults.length || extra
     ? await sendScheduledTelegram(env, formatCheckinReport(
       title,
@@ -886,7 +899,8 @@ async function runScheduled(env) {
     ))
     : null;
   await finishInitialWorkerBatch(env, workerPlan);
-  return { ok: true, results, skipped, lastRun, tg, ignored: ignored.length };
+  return { ok: true, results, skipped, lastRun, tg, ignored: ignored.length,
+    workerBatchStarted: workerPlan.firstBatch.length > 0 };
 }
 
 function scheduledFailureReport(message) {
@@ -908,9 +922,9 @@ async function sendScheduledTelegram(env, text) {
   return result;
 }
 
-export async function runScheduledCron(env) {
+export async function runScheduledCron(env, scheduledTime = null) {
   try {
-    const result = await runScheduled(env);
+    const result = await runScheduled(env, { scheduledTime });
     if (!result?.ok) {
       const tg = await sendScheduledTelegram(env, scheduledFailureReport(result?.message));
       return { ...result, tg };
@@ -939,11 +953,11 @@ export async function runDeferredRetryCron(env) {
   }
 }
 
-export async function runWorkerBatchCron(env) {
+export async function runWorkerBatchCron(env, { fetchBudget = SCHEDULED_CHANNEL_FETCH_BUDGET } = {}) {
   try {
     const result = await runNextWorkerCheckinBatch(env, {
       execute: async items => {
-        const budget = ghFallbackAvailable(env) ? createRequestBudget(SCHEDULED_CHANNEL_FETCH_BUDGET) : null;
+        const budget = ghFallbackAvailable(env) ? createRequestBudget(fetchBudget) : null;
         return batchCheckinCore(items, env, { budget });
       },
     });
@@ -962,6 +976,16 @@ export async function runWorkerBatchCron(env) {
     console.error("Worker 分批签到任务未完成，请检查 KV 与 Worker 状态");
     return { ok: false, results: [], message: "Worker 分批签到任务未完成" };
   }
+}
+
+async function runMinuteCheckinCron(env, scheduledTime) {
+  const scheduled = Number.isFinite(scheduledTime) ? await runScheduledCron(env, scheduledTime) : null;
+  // Reserve KV/reporting requests when this invocation also enqueues a new time slot.
+  if (scheduled && (!scheduled.ok || scheduled.workerBatchStarted)) return scheduled;
+  const fetchBudget = scheduled?.results.length ? 16 : SCHEDULED_CHANNEL_FETCH_BUDGET;
+  const batch = await runWorkerBatchCron(env, { fetchBudget });
+  return { ...batch, ok: batch.ok && scheduled?.ok !== false,
+    results: [...(scheduled?.results || []), ...batch.results] };
 }
 
 function isDailyCheckinCronMinute(scheduledTime) {
@@ -1749,7 +1773,8 @@ export default {
   async scheduled(event, env, ctx) {
     if (event.cron === WORKER_BATCH_CRON && isDailyCheckinCronMinute(event.scheduledTime)) return;
     const task = event.cron === DEFERRED_RETRY_CRON ? runDeferredRetryCron(env)
-      : event.cron === WORKER_BATCH_CRON ? runWorkerBatchCron(env) : runScheduledCron(env);
+      : event.cron === WORKER_BATCH_CRON ? runMinuteCheckinCron(env, event.scheduledTime)
+        : runScheduledCron(env, event.scheduledTime ?? Date.now());
     ctx.waitUntil(task);
   },
 };

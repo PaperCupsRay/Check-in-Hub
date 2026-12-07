@@ -531,6 +531,10 @@
         </div>
       </div>
 
+      <label for="checkinTime">每日签到时间（北京时间）</label>
+      <input id="checkinTime" type="time" step="60" data-field="options.checkinTime" aria-describedby="checkinTimeHint" />
+      <div class="hint" id="checkinTimeHint">留空默认每天 08:30；Chatflow 可设为 12:00。到点后开始调度，排队执行可能稍有延迟。仅影响自动签到，手动签到可随时执行。</div>
+
       <div class="check-row">
         <input type="checkbox" id="channelEnabled" checked />
         <label for="channelEnabled">启用（参与全部签到 / 定时任务）</label>
@@ -1517,6 +1521,7 @@
         if (runner !== "worker") {
           tag += `<span class="tag compact" title="签到通过 GitHub Actions 执行">${RUNNER_LABEL[runner]}</span>`;
         }
+        tag += `<span class="tag compact" title="北京时间；到点后开始调度">每日 ${escapeHtml(ch.options?.checkinTime || "08:30")}（北京）</span>`;
         const detail = resultText
           ? `<div class="result-detail">${escapeHtml(resultText)}</div>`
           : "";
@@ -2136,6 +2141,7 @@
       showToast("日志已清空", "", "info");
     });
     $("btnTestForm").addEventListener("click", async () => {
+      if (!$("checkinTime").reportValidity()) return;
       const ch = readForm();
       if (!ch.baseUrl) return showToast("请填写站点 Base URL", "", "warn");
       if (!/^https?:\/\//i.test(ch.baseUrl)) return showToast("Base URL 格式不正确", "需要以 http(s):// 开头", "warn");
@@ -2194,6 +2200,7 @@
     });
 
     $("btnSave").addEventListener("click", () => {
+      if (!$("checkinTime").reportValidity()) return;
       const ch = readForm();
       if (!ch.baseUrl) return showToast("请填写站点 Base URL", "", "warn");
       if (!/^https?:\/\//i.test(ch.baseUrl)) return showToast("Base URL 格式不正确", "需要以 http(s):// 开头", "warn");
@@ -2357,6 +2364,10 @@
           const text = await file.text();
           const arr = JSON.parse(text);
           if (!Array.isArray(arr)) throw new Error("JSON 需为数组");
+          if (arr.some(ch => ch?.options?.checkinTime != null && ch.options.checkinTime !== "" &&
+              (typeof ch.options.checkinTime !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(ch.options.checkinTime)))) {
+            throw new Error("每日签到时间必须为北京时间 HH:mm（00:00–23:59），留空使用默认 08:30");
+          }
           channels = arr;
           saveChannels({ immediateKv: true });
           log(`已导入 ${arr.length} 个渠道`, "ok");

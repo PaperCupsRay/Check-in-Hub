@@ -95,18 +95,60 @@ async function currentQueueLease(env, queueId, batchId, leaseId) {
   return queue?.id === queueId && queue.active?.batchId === batchId && queue.active?.leaseId === leaseId;
 }
 
-export async function createWorkerCheckinBatches(env, channels, { now = Date.now() } = {}) {
+function emptyPlan() {
+  return { firstBatch: [], pendingOutcomes: [], delayedBatches: 0, delayedChannels: 0, totalBatches: 0 };
+}
+
+/** Append a later time slot without replacing the remaining batches of an earlier slot. */
+async function appendWorkerBatches(env, queue, workers, now) {
+  const snapshots = await Promise.all(workers.map(channel => withExecutionContext(channel, now)));
+  const previousTotal = Math.max(queue.active?.total || 0, ...queue.batches.map(batch => batch.sequence), 0);
+  const addedCount = Math.ceil(snapshots.length / WORKER_CHECKIN_BATCH_SIZE);
+  const total = previousTotal + addedCount;
+  const pendingOutcomes = [];
+  const dueAt = Math.max(now, ...queue.batches.filter(batch => batch.status === "queued").map(batch => batch.dueAt + WORKER_CHECKIN_BATCH_INTERVAL_MS));
+  for (let index = 0; index < snapshots.length; index += WORKER_CHECKIN_BATCH_SIZE) {
+    const sequence = previousTotal + Math.floor(index / WORKER_CHECKIN_BATCH_SIZE) + 1;
+    const group = snapshots.slice(index, index + WORKER_CHECKIN_BATCH_SIZE);
+    queue.batches.push({
+      id: crypto.randomUUID(), sequence, total, status: "queued",
+      dueAt: dueAt + Math.floor(index / WORKER_CHECKIN_BATCH_SIZE) * WORKER_CHECKIN_BATCH_INTERVAL_MS,
+      entries: group.map(channel => batchEntry(channel, sequence, total)),
+    });
+    for (const channel of group) pendingOutcomes.push({
+      item: channel,
+      result: { ok: false, pending: true, message: `Worker 分批 ${sequence}/${total}，排队等待执行` },
+      execution: channel.executionContext,
+      at: now,
+    });
+  }
+  for (const batch of queue.batches) batch.total = total;
+  if (queue.active) queue.active.total = total;
+  queue.updatedAt = now;
+  await writeQueue(env, queue);
+  return { ...emptyPlan(), queueId: queue.id, appended: true, pendingOutcomes,
+    delayedBatches: addedCount, delayedChannels: workers.length, totalBatches: total };
+}
+
+export async function createWorkerCheckinBatches(env, channels, { now = Date.now(), append = false } = {}) {
   if (!kvBound(env)) throw new Error("CHECKIN_KV not bound");
 
+  const workers = channels.filter(channel => channel.enabled !== false && channelRunner(channel) === "worker");
+  if (append && !workers.length) return emptyPlan();
   const previous = await readQueue(env);
-  if (previous?.active?.leaseUntil > now) throw new Error("已有 Worker 分批正在执行，本次定时签到未启动");
+  if (append && previous?.day === businessDay(now) &&
+      (previous.active || previous.batches.some(batch => batch.status === "queued"))) {
+    return appendWorkerBatches(env, previous, workers, now);
+  }
+  if (previous?.active?.leaseUntil > now && (!append || previous.day === businessDay(now))) {
+    throw new Error("已有 Worker 分批正在执行，本次定时签到未启动");
+  }
   if (previous) {
     await clearPendingEntries(env, queueEntries(previous),
       "旧 Worker 分批已由新的签到计划替代，未执行的旧任务已停止", now,
       () => currentQueueLease(env, previous.id, previous.active?.batchId, previous.active?.leaseId));
   }
 
-  const workers = channels.filter(channel => channel.enabled !== false && channelRunner(channel) === "worker");
   const total = Math.ceil(workers.length / WORKER_CHECKIN_BATCH_SIZE);
   const snapshots = await Promise.all(workers.map(channel => withExecutionContext(channel, now)));
   const firstDueAt = (Math.floor(now / WORKER_CHECKIN_BATCH_INTERVAL_MS) + 1) * WORKER_CHECKIN_BATCH_INTERVAL_MS;
