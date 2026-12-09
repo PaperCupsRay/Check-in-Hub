@@ -5,6 +5,7 @@ import { createRequestBudget, withRequestPolicy } from "./request-policy.js";
 import { CHANNEL_CAPABILITIES, createRoutingHelpers, supportsBrowser, channelRunner } from "./channel-capabilities.js";
 import { collectSecrets, redactText, redactValue } from "./redaction.js";
 import { createQuotaHelpers, quotaPerUnit } from "./quota.js";
+import { createUsageHelpers, usageHelpers } from "./usage.js";
 import { createCheckinStateHelpers, persistChannelOutcomes, reportResult, saveRunResult, resultPending, sameChannel } from "./channel-state.js";
 import { isPermanentCheckinFailure } from "./checkin-retry.js";
 import { hasFixedProxy } from "./channel-transport.js";
@@ -56,6 +57,7 @@ import { blake2b } from "@noble/hashes/blake2.js";
 const appUiHtml = uiHtml.replaceAll("__CHECKIN_HUB_VERSION__", appVersion)
   .replace("/*__CHECKIN_SHARED_HELPERS__*/", () => `
     const quotaHelpers = (${createQuotaHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)});
+    const usageHelpers = (${createUsageHelpers.toString()})();
     const credentialHelpers = (${createCredentialHelpers.toString()})();
     const routingHelpers = (${createRoutingHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)});
     const checkinStateHelpers = (${createCheckinStateHelpers.toString()})();
@@ -141,6 +143,10 @@ function normalizeChannel(input = {}) {
     channel.options.turnstileSiteKey = input.turnstileSiteKey;
   }
   if (input.lastResult != null) channel.lastResult = input.lastResult;
+  if (usageHelpers.supports(channel.type)) {
+    const usage = usageHelpers.merge(null, input.usageInfo);
+    if (usage) channel.usageInfo = usage;
+  }
   if (input.lastCheckinResult != null) channel.lastCheckinResult = input.lastCheckinResult;
   if (input.lastCheckinAttempt != null) channel.lastCheckinAttempt = input.lastCheckinAttempt;
   return channel;
@@ -170,6 +176,7 @@ function publicResult(action, result) {
     tokens: result?.tokens || null,
     raw: result?.raw ?? null,
     httpStatus: result?.httpStatus ?? null,
+    ...(result?.usageInfo ? { usageInfo: usageHelpers.merge(null, result.usageInfo) } : {}),
     ...(safeCheckinDiagnostic(result?.diagnostic) ? { diagnostic: safeCheckinDiagnostic(result.diagnostic) } : {}),
   };
 }
@@ -385,6 +392,7 @@ async function handleCheckin(request, env) {
   const allowed = new Set([
     "login",
     "me",
+    "usage",
     "status",
     "checkin",
     "refresh",
@@ -412,13 +420,7 @@ async function handleCheckin(request, env) {
       await sendTelegram(
         env,
         formatCheckinReport("📌 单渠道签到", [
-          {
-            name: channel.name,
-            ok: !!result?.ok,
-            pending: resultPending(result),
-            message: result?.message || (result?.ok ? "ok" : "failed"),
-            lottery: result?.result?.lottery || null,
-          },
+          reportResult(channel, result, { includeChannel: false }),
         ])
       );
     }
@@ -461,6 +463,7 @@ async function handleBatch(request, env) {
         baseUrl: item.baseUrl,
         ...publicResult(action, result),
         via,
+        ...usageHelpers.report(item, result),
       };
       results.push(pushed);
     }
@@ -500,12 +503,13 @@ async function handleBatch(request, env) {
       env,
       formatCheckinReport(
         "📋 全部签到报告",
-        results.map(({ name, ok, pending, message, result: res }) => ({
+        results.map(({ name, ok, pending, message, result: res, usageInfo, usageStale }) => ({
           name,
           ok,
           pending,
           message,
           lottery: res?.lottery || null,
+          ...(usageInfo !== undefined ? { usageInfo, usageStale } : {}),
         }))
       )
     );
@@ -894,7 +898,7 @@ async function runScheduled(env, { scheduledTime = null } = {}) {
   const tg = reportResults.length || extra
     ? await sendScheduledTelegram(env, formatCheckinReport(
       title,
-      reportResults.map(({ name, ok, pending, message, lottery }) => ({ name, ok, pending, message, lottery })),
+      reportResults,
       extra,
     ))
     : null;

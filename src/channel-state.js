@@ -2,6 +2,7 @@ import { getChannels, putChannels, putLastRun } from "./kv.js";
 import { applyChannelTokens, authSnapshot } from "./channel-credentials.js";
 import { safeCheckinDiagnostic } from "./checkin-errors.js";
 import { extractQuotaInfo } from "./quota.js";
+import { usageHelpers } from "./usage.js";
 
 /** Self-contained so read-only panel actions cannot erase a confirmed check-in. */
 export function createCheckinStateHelpers() {
@@ -48,6 +49,7 @@ export function reportResult(channel, result, { via, includeChannel = true } = {
     ok: !!result?.ok, pending: resultPending(result), attempts: result?.attempts ?? null, maxAttempts: result?.maxAttempts ?? null,
     message: result?.message || (result?.ok ? "签到成功" : "签到失败"),
     ...(result?.result?.lottery || result?.lottery ? { lottery: result.result?.lottery || result.lottery } : {}),
+    ...usageHelpers.report(channel, result),
     ...(via && via !== "worker" ? { via } : {}), ...(diagnostic ? { diagnostic } : {}) };
 }
 
@@ -57,6 +59,10 @@ export function applyChannelResult(channel, result, options = {}) {
   Object.assign(next, withLastResult(next, lastResultRecord(result, { ...recordOptions, at })));
   const quota = extractQuotaInfo(channel.type, result, channel.quotaInfo, at);
   if (quota) next.quotaInfo = quota;
+  if (usageHelpers.enabled(channel) || recordOptions.action === "usage" && usageHelpers.supports(channel.type)) {
+    const usage = usageHelpers.merge(channel.usageInfo, result?.usageInfo, at);
+    if (usage) next.usageInfo = usage;
+  }
   return next;
 }
 

@@ -1052,6 +1052,7 @@
         delete merged.lastCheckinResult;
         delete merged.lastCheckinAttempt;
         delete merged.lastResult;
+        delete merged.usageInfo;
       }
       return merged;
     }
@@ -1296,6 +1297,35 @@
       return quotaHelpers.extractQuotaInfo(type, data, prev);
     }
 
+    function usageMarkup(ch) {
+      if (!usageHelpers.supports(ch.type) || !usageHelpers.enabled(ch) && ch.lastResult?.action !== "usage") return "";
+      const description = usageHelpers.describe(ch.usageInfo);
+      return `<div class="hint usage-info" data-usage-id="${escapeHtml(ch.id)}" title="${escapeHtml(description.title)}">${escapeHtml(description.text)}</div>`;
+    }
+
+    function refreshUsageTimes() {
+      document.querySelectorAll("[data-usage-id]").forEach(el => {
+        const ch = channels.find(item => String(item.id) === el.dataset.usageId);
+        if (!ch) return;
+        const description = usageHelpers.describe(ch.usageInfo);
+        el.textContent = description.text;
+        el.title = description.title;
+      });
+    }
+
+    function setUsageTracking(id, enabled) {
+      const idx = channels.findIndex(ch => ch.id === id);
+      if (idx < 0 || !usageHelpers.supports(channels[idx].type)) return;
+      const ch = channels[idx];
+      const options = { ...(ch.options || {}) };
+      if (enabled) options.trackUsage = "true";
+      else delete options.trackUsage;
+      channels[idx] = { ...ch, options };
+      saveChannels({ immediateKv: true });
+      log(`${ch.name} → 最近调用统计${enabled ? "已开启（每日签到时同步并汇报）" : "已关闭"}`, "info");
+      showToast(enabled ? "已开启最近调用统计" : "已关闭最近调用统计", ch.name, "info");
+    }
+
     function formatQuotaLine(type, q) {
       if (!q || !quotaHelpers.isMonetary(type)) return "";
       const parts = [];
@@ -1331,6 +1361,7 @@
         checkin: "签到",
         status: "状态",
         me: "用户",
+        usage: "查调用",
         login: "登录",
         refresh: "刷新",
       }[action];
@@ -1539,6 +1570,7 @@
                 <div class="name">${nameHtml}</div>
                 <div class="meta">${escapeHtml(a?.name || ch.type)} · ${escapeHtml(ch.baseUrl)}</div>
                 ${quotaBlock}
+                ${usageMarkup(ch)}
                 <div class="tags">${tag}</div>
                 ${detail}
               </div>
@@ -1547,6 +1579,10 @@
                   <input type="checkbox" data-enable-toggle ${enabled ? "checked" : ""} />
                   启用
                 </label>
+                ${usageHelpers.supports(ch.type) ? `<label title="开启后同步模型调用时间，并在每日签到报告中汇报；默认关闭">
+                  <input type="checkbox" data-usage-toggle ${usageHelpers.enabled(ch) ? "checked" : ""} />
+                  最近调用
+                </label>` : ""}
                 ${
                   supportsLottery(ch.type)
                     ? `<label title="签到成功后自动把今日剩余次数一次抽完；结果随签到一起推送（默认只花免费额度）">
@@ -1620,6 +1656,7 @@
               ...data,
               user: me.user,
               tokens: me.tokens || data.tokens,
+              usageInfo: usageHelpers.merge(data.usageInfo, me.usageInfo),
             };
           }
         } catch {
@@ -1740,6 +1777,7 @@
         })();
 
         ch.quotaInfo = extractQuotaInfo(ch.type, data, ch.quotaInfo);
+        if (usageHelpers.supports(ch.type)) ch.usageInfo = usageHelpers.merge(ch.usageInfo, data.usageInfo);
         ch = checkinStateHelpers.withLastResult(ch, {
           ok: !!data.ok,
           pending: !!data.pending,
@@ -2282,6 +2320,8 @@
       if (idx < 0) return;
       const enableInput = ev.target.closest("input[data-enable-toggle]");
       const lotteryInput = ev.target.closest("input[data-lottery-toggle]");
+      const usageInput = ev.target.closest("input[data-usage-toggle]");
+      if (usageInput) { setUsageTracking(id, usageInput.checked); return; }
       if (enableInput) {
         channels[idx] = { ...channels[idx], enabled: !!enableInput.checked };
         saveChannels({ immediateKv: true });
@@ -2716,6 +2756,8 @@
         await loadApp();
       }
     }
+    setInterval(refreshUsageTimes, 60000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshUsageTimes(); });
     boot();
   </script>
 </body>

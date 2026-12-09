@@ -435,7 +435,7 @@ test("the quarter-hour cron processes retries only and never runs the full daily
 test("Sub2API temporary login failures travel through GHA callback and retry on their own adapter", async t => {
   t.mock.method(Date, "now", () => start);
   const sub = { ...ch(), id: "sub-id", name: "Sub fixture", type: "sub2api", baseUrl: "https://sub.invalid",
-    auth: { email: "fixture@example.invalid", password: "synthetic-private-value" } };
+    auth: { email: "fixture@example.invalid", password: "synthetic-private-value" }, options: { trackUsage: true } };
   const env = envFor([sub]);
   globalThis.fetch = async url => {
     assert.equal(new URL(url).pathname, "/api/v1/auth/login");
@@ -454,15 +454,17 @@ test("Sub2API temporary login failures travel through GHA callback and retry on 
     paths.push(parsed.pathname);
     if (parsed.pathname.endsWith("/login")) return Response.json({ code: 0,
       data: { access_token: "sub-access-fixture", refresh_token: "sub-refresh-fixture" } });
+    if (parsed.pathname === "/api/v1/usage") return Response.json({ code: 0, data: { items: [] } });
     assert.equal(parsed.pathname, "/api/v1/check-in");
     assert.equal(init.headers.Authorization, "Bearer sub-access-fixture");
     return Response.json({ code: 0, data: { reward_amount: 2 } });
   };
   await runDeferredRetries(env, { now: () => plan.dueAt });
-  assert.deepEqual(paths, ["/api/v1/auth/login", "/api/v1/check-in"]);
+  assert.deepEqual(paths, ["/api/v1/auth/login", "/api/v1/check-in", "/api/v1/usage"]);
   assert.equal(stored(env).lastResult.ok, true);
   assert.equal(stored(env).auth.accessToken, "sub-access-fixture");
   assert.equal(stored(env).auth.refreshToken, "sub-refresh-fixture");
+  assert.equal(stored(env).usageInfo.status, "empty");
   assert.equal((await job(env)).status, "done");
 });
 

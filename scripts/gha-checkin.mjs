@@ -126,6 +126,7 @@ export async function runOne(channel, runner, action = null) {
       newTokens: r.tokens || null,
       lottery: r.result?.lottery || null,
       quotaInfo: qi,
+      ...(r.usageInfo ? { usageInfo: r.usageInfo } : {}),
       ms: Date.now() - started,
     };
   } catch (e) {

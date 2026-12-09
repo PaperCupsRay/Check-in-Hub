@@ -4,6 +4,7 @@ import { mergeCookie, normalizeCookie } from "../cookies.js";
 import { channelFetch } from "../channel-transport.js";
 import { applyChannelTokens } from "../channel-credentials.js";
 import { classifyCheckinFailure } from "../checkin-errors.js";
+import { queryRecentUsage } from "../usage.js";
 /**
  * New API (one-api fork) check-in adapter
  * Observed from:
@@ -527,6 +528,8 @@ export const newapiAdapter = {
   id: "newapi",
   name: "New API",
   description: "Cookie / 账密 / OAuth 站（pie-xian、哈基米等同系）",
+  actions: [{ action: "usage", label: "查调用", title: "单独查询最近模型调用；不受自动统计开关影响" }],
+  async usage(channel) { return queryRecentUsage(this, channel); },
   fields: [
     {
       key: "baseUrl",

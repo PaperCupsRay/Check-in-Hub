@@ -1,4 +1,5 @@
 import { collectSecrets, redactText } from "./redaction.js";
+import { usageHelpers } from "./usage.js";
 /**
  * Telegram 通知：签到结果汇总推送到 TG Bot。
  * Token/ChatID 通过 Worker secrets 配置：
@@ -154,6 +155,10 @@ function formatCheckinReport(title, results, extra = "", options = {}) {
     const msg = esc(split.message.slice(0, 90));
     const pending = !!(r.pending || r.degraded);
     lines.push(`${pending ? "⏳" : r.ok ? "✅" : "❌"} <b>${esc(r.name)}</b>：${msg}`);
+    if (!pending && Object.hasOwn(r, "usageInfo")) {
+      const usage = usageHelpers.merge(null, r.usageInfo);
+      lines.push(`  ${esc(usageHelpers.reportText(usage, r.usageStale === true))}`);
+    }
     if (!showLottery) continue;
     const lot = split.lottery;
     const lotMsg = String(lot?.message || "").trim();

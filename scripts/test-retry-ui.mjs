@@ -1,6 +1,7 @@
 import { applyChannelTokens } from "../src/channel-credentials.js";
 import { channelRunner } from "../src/channel-capabilities.js";
 import { createCheckinStateHelpers } from "../src/channel-state.js";
+import { usageHelpers } from "../src/usage.js";
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -24,7 +25,7 @@ assert.equal(prev.options.retryCount,4);
 console.log('PASS retry number bounds, zero persistence and clear-to-default');
 
 let saved;const toasts=[];
-const context={credentialHelpers:{applyChannelTokens},routingHelpers:{channelRunner},checkinStateHelpers:createCheckinStateHelpers(),channels:[{id:'fixture',name:'fixture',type:'newapi',auth:{},options:{runner:'worker'}}],
+const context={usageHelpers,credentialHelpers:{applyChannelTokens},routingHelpers:{channelRunner},checkinStateHelpers:createCheckinStateHelpers(),channels:[{id:'fixture',name:'fixture',type:'newapi',auth:{},options:{runner:'worker'}}],
   api:async()=>({ok:false,pending:true,message:'正在自动兜底'}),maybeRefreshUser:async(ch,d)=>d,
   actionLabel:x=>x,log(){},showToast:(...args)=>toasts.push(args),buildSummary:(action,d)=>d.message,
   pickQuotaPerUnit:()=>500000,numOrNull:x=>x==null?null:Number(x),moneyLabel:()=>'',
@@ -58,14 +59,16 @@ assert.equal(context.checkinStateHelpers.checkinSucceededToday(saved),true);
 context.api=async()=>{throw new Error('status unavailable');};
 await assert.rejects(context.run('fixture','status'),/status unavailable/);
 assert.equal(saved.lastCheckinResult.at,signedAt);
-const previous={...saved,type:'newapi',baseUrl:'https://fixture.invalid',auth:{token:'old'},options:{}};
+const previous={...saved,type:'newapi',baseUrl:'https://fixture.invalid',auth:{token:'old'},options:{},usageInfo:{status:'ready',lastUsedAt:signedAt,checkedAt:signedAt}};
 for(const change of [{auth:{token:'edited'}},{auth:{},_clearedKeys:['auth.token']},{type:'sub2api'},{baseUrl:'https://new.invalid'}]) {
   const changed=edit(previous,change);
   assert.equal(changed.lastCheckinResult,undefined);
   assert.equal(changed.lastCheckinAttempt,undefined);
   assert.equal(changed.lastResult,undefined);
+  assert.equal(changed.usageInfo,undefined);
 }
 assert.equal(edit(previous,{name:'renamed',options:{retryCount:3}}).lastCheckinResult.at,signedAt);
+assert.equal(edit(previous,{name:'renamed'}).usageInfo.lastUsedAt,signedAt);
 assert.equal(previous.lastCheckinResult.at,signedAt);
 console.log('PASS successful check-in survives later queries and resets when the account changes');
 

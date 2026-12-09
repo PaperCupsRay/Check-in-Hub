@@ -2,6 +2,7 @@ import { formatUsd as sharedFormatUsd } from "../quota.js";
 import { joinUrl } from "../http-response.js";
 import { channelFetch } from "../channel-transport.js";
 import { readCheckinResponse, classifyCheckinFailure, classifyCheckinException } from "../checkin-errors.js";
+import { queryRecentUsage } from "../usage.js";
 /**
  * Sub2API-style check-in adapter
  * Observed from:
@@ -477,6 +478,7 @@ export const sub2apiAdapter = {
   // count 表示这个动作在卡片上点开的是一个「抽几次」弹窗（见 src/ui.html 的
   // 抽奖弹窗）：面板据此决定要不要渲染次数选择与日志区。
   actions: [
+    { action: "usage", label: "查调用", title: "单独查询最近模型调用；不受自动统计开关影响" },
     {
       action: "lottery",
       label: "抽奖",
@@ -484,6 +486,7 @@ export const sub2apiAdapter = {
       count: { placeholder: "全部", title: "要抽几次（留空 = 抽完今日剩余次数）" },
     },
   ],
+  async usage(channel) { return queryRecentUsage(this, channel); },
   fields: [
     { key: "baseUrl", label: "站点地址", placeholder: "https://k40.example.com", required: true },
     { key: "auth.email", label: "邮箱", placeholder: "user@example.com" },

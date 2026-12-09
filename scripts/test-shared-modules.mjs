@@ -386,6 +386,7 @@ test("browser helper factories remain self-contained after Worker-style bundling
   for (const minify of [false, true]) {
     const result = await build({ stdin: { contents: `
       export { createQuotaHelpers } from "./src/quota.js";
+      export { createUsageHelpers } from "./src/usage.js";
       export { createCredentialHelpers } from "./src/channel-credentials.js";
       export { createRoutingHelpers } from "./src/channel-capabilities.js";
       export { createCheckinStateHelpers } from "./src/channel-state.js";
@@ -395,6 +396,7 @@ test("browser helper factories remain self-contained after Worker-style bundling
     const bundled = vm.runInNewContext(result.outputFiles[0].text + "; shared;");
     const isolated = vm.runInNewContext(`({
       quota: (${bundled.createQuotaHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)}),
+      usage: (${bundled.createUsageHelpers.toString()})(),
       credentials: (${bundled.createCredentialHelpers.toString()})(),
       routing: (${bundled.createRoutingHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)}),
       state: (${bundled.createCheckinStateHelpers.toString()})(),
@@ -408,6 +410,7 @@ test("browser helper factories remain self-contained after Worker-style bundling
     assert.equal(isolated.routing.selectRunnerChannels([channel()], ["gha_api", "gha_browser"], [], "gha_api").length, 0);
     assert.equal(isolated.normalize("Cookie: session=fixture"), "session=fixture");
     const at = Date.now(), signed = { lastResult: { ok: true, action: "checkin", at } };
+    assert.equal(isolated.usage.relative(at - 120000, at), "2 分钟前");
     assert.equal(isolated.state.checkinSucceededToday(isolated.state.withLastResult(signed, { ok: true, action: "me", at }), at), true);
   }
 });

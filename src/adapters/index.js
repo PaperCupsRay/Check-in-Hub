@@ -3,6 +3,7 @@ import { withRequestPolicy } from "../request-policy.js";
 import { requireChannelTransport } from "../channel-transport.js";
 import { runCheckinWithRetry } from "../checkin-retry.js";
 import { withCheckinDiagnostic } from "../checkin-errors.js";
+import { usageHelpers, withRecentUsage } from "../usage.js";
 import { sub2apiAdapter } from "./sub2api.js";
 import { newapiAdapter } from "./newapi.js";
 import { agentrouterAdapter } from "./agentrouter.js";
@@ -32,7 +33,10 @@ export function listAdapters() {
     name: a.name,
     description: a.description,
     capabilities: CHANNEL_CAPABILITIES[a.id] || {},
-    fields: [...a.fields, {
+    fields: [...a.fields, ...(usageHelpers.supports(a.id) ? [{
+      key: "options.trackUsage", type: "checkbox",
+      label: "最近调用统计（签到时同步并汇报；默认关闭）",
+    }] : []), {
       key: "options.proxyUrl", type: "password",
       label: "固定代理（所有渠道通用；填写后强制 Actions 执行，失败不直连、不轮换）",
       placeholder: "http(s)://user:pass@host:port 或 socks5://user:pass@host:port",
@@ -75,7 +79,8 @@ export async function runAction(type, action, channel, extra = {}, retryOptions 
     err.status = 400;
     throw err;
   }
-  return action === "checkin"
-    ? runCheckinWithRetry(adapter, channel, extra, retryOptions)
+  const result = action === "checkin"
+    ? await runCheckinWithRetry(adapter, channel, extra, retryOptions)
     : withCheckinDiagnostic(await adapter[action](channel, extra), action);
+  return action === "usage" ? result : withRecentUsage(adapter, channel, result, action);
 }

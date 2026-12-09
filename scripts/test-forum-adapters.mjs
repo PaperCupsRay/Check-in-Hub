@@ -420,7 +420,7 @@ try {
     ok(/直接点「签到」/.test(fresh.message), "提示直接签到即可", fresh.message);
   }
 
-  console.log("\n[22] 适配器自报动作：linux.sb 抽称号、sub2api 抽奖，其余没有");
+  console.log("\n[22] 适配器自报动作：论坛奖励、Sub2API 抽奖与 New API/Sub2API 查调用");
   {
     const { listAdapters } = await import("../src/adapters/index.js");
     const map = Object.fromEntries(listAdapters().map((a) => [a.id, a.actions]));
@@ -428,7 +428,10 @@ try {
     // sub2api 系（林夕 k40 / 百倍 100xlabs）2026-10-19 起支持抽奖：
     // 面板按这个动作渲染「抽奖」按钮，卡片上的「自动抽奖」开关也以它为准
     ok(map.sub2api?.some((x) => x.action === "lottery"), "sub2api 上报 lottery", JSON.stringify(map.sub2api));
-    for (const id of ["nodeseek", "nodeloc", "newapi"]) {
+    for (const id of ["newapi", "sub2api"]) {
+      ok(map[id]?.some(x => x.action === "usage" && x.label === "查调用"), `${id} 上报独立查调用`, JSON.stringify(map[id]));
+    }
+    for (const id of ["nodeseek", "nodeloc"]) {
       ok(!map[id]?.length, `${id} 没有额外动作`, JSON.stringify(map[id]));
     }
   }
