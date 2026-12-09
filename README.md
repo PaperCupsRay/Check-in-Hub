@@ -153,6 +153,12 @@ cp .dev.vars.example .dev.vars
   当前 HAR 的 Cookie / Authorization 请求头已被省略，**不能据此认为请求不需要认证**；
   响应虽含短期令牌，也不能还原用于长期续期的登录 Cookie。
   回归：`npm run test:newapi`（覆盖 Cookie 续期、令牌直用、回写与旧站兼容）。
+- **甘霖等 IP 地址站点**：若 Worker 续期返回 `HTTP 403`，正文为 `error code: 1003`，
+  这是 Cloudflare 的直接 IP 访问限制。改用站点提供的域名，或将执行通道选为
+  `GitHub Actions · 纯 HTTP（gha_api）`；此类失败允许自动降级到 GHA，不应按缺少登录参数处理。
+  若直连站点返回 `401 / AUTH_UNAUTHORIZED`，则需重新登录该站，更新 Cookie 栏的
+  `new_api_refresh=...`；复制请求头 `Cookie` 中的名称和值，不要附带响应头 `Set-Cookie`
+  的 `Path`、`Expires`、`Max-Age`、`HttpOnly`、`SameSite` 属性。会话 ID 与用户 ID 无法修复失效的刷新 Cookie。
 - **FreeGG（freegg.app，每日补贴）**：HAR 显示 `checkin_enabled:false`，但访问
   `GET /api/user/self` 后余额增加，且当天日志写入 `Daily allowance ＄20.000000`。
   因此仍选 `newapi` 类型，Base URL 填 `https://freegg.app`，项目会自动使用

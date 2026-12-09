@@ -30,7 +30,7 @@ export function classifyCheckinFailure(res, channel, { stage = "checkin", deferR
   if (typeof data.reason === "string" && data.reason && !detail.includes(data.reason)) detail += `（${data.reason}）`;
   const body = typeof data.raw === "string" ? data.raw : "";
   const challenge = `${body} ${detail} ${typeof data.code === "string" ? data.code : ""}`;
-  const provider = /cf-chl|cloudflare|just a moment/i.test(challenge) ? "cloudflare"
+  const provider = /cf-chl|cloudflare|just a moment|\berror\s+code:\s*1003\b/i.test(challenge) ? "cloudflare"
     : /acw_sc__v2|acw_tc|aliyun.*waf/i.test(challenge) ? "aliyun-acw" : null;
   const status = res?.status ?? null;
   const businessCode = String(data.code ?? "");

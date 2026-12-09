@@ -3,6 +3,7 @@ import { readHttpResponse as readJson, joinUrl } from "../http-response.js";
 import { mergeCookie, normalizeCookie } from "../cookies.js";
 import { channelFetch } from "../channel-transport.js";
 import { applyChannelTokens } from "../channel-credentials.js";
+import { classifyCheckinFailure } from "../checkin-errors.js";
 /**
  * New API (one-api fork) check-in adapter
  * Observed from:
@@ -763,6 +764,17 @@ export const newapiAdapter = {
     const data = res.data || {};
     const d = data.data || {};
     if (!res.ok || data.success !== true || !d.access_token) {
+      // Cloudflare's plain-text 1003 is a direct-IP transport block, before auth.
+      // Keep it out of credential advice and allow Worker -> gha_api fallback.
+      if (res.status === 403 && /\berror\s+code:\s*1003\b/i.test(responseTextHint(data))) {
+        return {
+          ...classifyCheckinFailure(res, channel, { stage: "refresh" }),
+          deferToGha: true,
+          message: "刷新会话被 Cloudflare 拦截（HTTP 403 / error code: 1003）：当前出站通道不允许直接访问目标 IP。" +
+            "请改用站点提供的域名，或将执行通道设为 GitHub Actions · 纯 HTTP（gha_api）；" +
+            "补填 Cookie、会话 ID 或访问令牌不能解除该访问限制。",
+        };
+      }
       return {
         ok: false,
         httpStatus: res.status,

@@ -1,5 +1,6 @@
 import { applyChannelTokens } from "../src/channel-credentials.js";
 import { channelRunner } from "../src/channel-capabilities.js";
+import { isPermanentCheckinFailure, shouldRetryCheckin } from "../src/checkin-retry.js";
 /** Cookie-authenticated New API refresh regression; all fetches are mocked. */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -116,6 +117,33 @@ try {
     assert.doesNotMatch(result.message, /缺少完整登录 Cookie/);
     assert.equal(calls.length, 1);
     assert.equal(checkedIn, false);
+  });
+  await test("Cloudflare 1003 on refresh: transport block permits GHA fallback, never credential advice", async () => {
+    calls = [];
+    globalThis.fetch = async (url, init) => {
+      calls.push({ path: new URL(url).pathname, ...init });
+      return new Response("error code: 1003\n", { status: 403,
+        headers: { "Content-Type": "text/plain; charset=UTF-8" } });
+    };
+    const ch = { ...channel({ cookie: COOKIE, token: OLD, authSession: SID }),
+      baseUrl: "http://192.0.2.1:3000" };
+    const before = JSON.stringify(ch);
+    const result = await adapter.checkin(ch);
+    assert.equal(result.ok, false);
+    assert.equal(result.httpStatus, 403);
+    assert.equal(result.deferToGha, true);
+    assert.equal(result.diagnostic.code, "WAF_CHALLENGE");
+    assert.equal(result.diagnostic.provider, "cloudflare");
+    assert.equal(result.diagnostic.stage, "refresh");
+    assert.equal(result.diagnostic.responseKind, "text");
+    assert.equal(result.diagnostic.contentType, "text/plain");
+    assert.equal(isPermanentCheckinFailure(result), false);
+    assert.equal(shouldRetryCheckin(result), false);
+    assert.match(result.message, /1003.*目标 IP/);
+    assert.match(result.message, /gha_api/);
+    assert.doesNotMatch(result.message, /缺少完整登录 Cookie|session\.sid|不是登录凭证/);
+    assert.deepEqual(calls.map(c => c.path), ["/api/user/auth/refresh"]);
+    assert.equal(JSON.stringify(ch), before);
   });
   await test("stale SID: bootstrap once with Cookie and persist the new session bundle", async () => {
     mock();
