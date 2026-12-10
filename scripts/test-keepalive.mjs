@@ -274,11 +274,31 @@ test("Chatflow disabled route switches to Responses once and remembers the accep
   };
   const result = await runKeepaliveAttempt(channel, { now, clock: () => now, manual: true, request });
   assert.equal(result.ok, true); assert.equal(result.keepaliveInfo.apiProtocol, "responses"); assert.equal(calls.length, 2);
-  assert.deepEqual(calls[1].body, { model: "test-model", input: [{ role: "user", content: "ping" }], max_output_tokens: 16, stream: false, store: false });
+  assert.deepEqual(calls[1].body, { model: "test-model", input: [{ role: "user", content: [{ type: "input_text", text: "ping" }] }], max_output_tokens: 16, stream: true, store: false });
   assert.equal(calls[0].signal, calls[1].signal);
   channel.keepaliveInfo = result.keepaliveInfo; calls.length = 0;
   assert.equal((await runKeepaliveAttempt(channel, { now, manual: true, request })).ok, true);
   assert.equal(calls.length, 1); assert.ok(calls[0].url.endsWith("/v1/responses"));
+});
+
+test("Responses streaming accepts only a terminal event and never persists streamed text", async () => {
+  const channel = makeChannel(); channel.options.keepaliveProtocol = "responses";
+  const streamBody = [
+    "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"transient output\"}\n\n",
+    `event: response.completed\ndata: ${JSON.stringify(responseResult({ output: [{ type: "message", text: "transient output" }] }))}\n\n`,
+  ].join("");
+  let calls = 0;
+  const result = await runKeepaliveAttempt(channel, { manual: true, request: async () => {
+    calls++;
+    return new Response(streamBody, { headers: { "content-type": "text/event-stream" } });
+  } });
+  assert.equal(result.ok, true); assert.equal(calls, 1); assert.doesNotMatch(JSON.stringify(result), /transient output/);
+  const failed = await runKeepaliveAttempt(channel, { manual: true, request: async () => new Response(
+    "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+    { headers: { "content-type": "text/event-stream" } },
+  ) });
+  assert.equal(failed.ok, false); assert.match(failed.keepaliveInfo.errorResponse.body, /terminal completion event/);
 });
 
 test("explicit protocols do not switch; invalid protocols send no request", async () => {

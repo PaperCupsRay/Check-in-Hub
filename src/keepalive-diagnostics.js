@@ -2,7 +2,58 @@ import { collectSecrets, redactText } from "./redaction.js";
 
 export const KEEPALIVE_ERROR_BODY_LIMIT = 8192;
 const MAX_ERROR_BYTES = 32 * 1024;
+const MAX_STREAM_BYTES = 1024 * 1024;
 const HEADER_FIELDS = { contentType: "content-type", requestId: "x-request-id", cfRay: "cf-ray", server: "server" };
+
+function streamErrorResponse(message, channel, response) {
+  return normalizeKeepaliveErrorResponse({ source: "http", body: message,
+    contentType: response.headers.get("content-type") || "", statusText: response.statusText }, channel);
+}
+
+/** Read only Responses terminal events; streamed model text is never retained. */
+async function readResponsesStream(response, channel) {
+  if (!response.body) return { payload: null, errorResponse: streamErrorResponse("Responses stream returned no body", channel, response) };
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let bytes = 0, buffer = "", event = "", data = "", terminal = null, streamError = "";
+  const consumeEvent = () => {
+    if (!data) { event = ""; return; }
+    let payload;
+    try { payload = JSON.parse(data); } catch { event = ""; data = ""; return; }
+    const type = typeof payload?.type === "string" ? payload.type : event;
+    if (type === "response.completed" || type === "response.incomplete") terminal = payload.response ?? payload;
+    else if (type === "response.failed") streamError = payload.response?.error?.message || "Responses stream reported a failed response";
+    event = ""; data = "";
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_STREAM_BYTES) { streamError = "Responses stream exceeded the inspection limit"; break; }
+      buffer += decoder.decode(value, { stream: true });
+      let lineEnd;
+      while ((lineEnd = buffer.indexOf("\n")) >= 0) {
+        let line = buffer.slice(0, lineEnd); buffer = buffer.slice(lineEnd + 1);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        if (!line) { consumeEvent(); if (terminal || streamError) break; continue; }
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) data += (data ? "\n" : "") + line.slice(5).trimStart();
+      }
+      if (terminal || streamError) break;
+    }
+    if (!terminal && !streamError) {
+      buffer += decoder.decode();
+      if (buffer.trim() || data) consumeEvent();
+    }
+  } catch (error) {
+    streamError = error instanceof Error ? error.message : "Responses stream read failed";
+  } finally {
+    if (terminal || streamError) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  if (terminal) return { payload: terminal, errorResponse: null };
+  return { payload: null, errorResponse: streamErrorResponse(streamError || "Responses stream ended without a terminal completion event", channel, response) };
+}
 
 /** Preserve error formatting for inspection, but never expose saved credentials or echoed input. */
 export function safeKeepaliveRawText(value, channel = {}) {
@@ -58,7 +109,10 @@ async function readErrorBody(response) {
 }
 
 /** Successful model output stays transient. Failed JSON, HTML and text retain their original format. */
-export async function readKeepaliveModelResponse(response, channel) {
+export async function readKeepaliveModelResponse(response, channel, { responsesStream = false } = {}) {
+  if (response.ok && responsesStream && response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+    return readResponsesStream(response, channel);
+  }
   if (response.ok) {
     const payload = await response.json().catch(() => null);
     return { payload, errorResponse: payload?.error ? normalizeKeepaliveErrorResponse({ source: "http",

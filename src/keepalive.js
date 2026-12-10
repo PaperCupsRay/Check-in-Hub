@@ -140,12 +140,12 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const body = protocol === "responses"
-        ? { model: settings.model, input: [{ role: "user", content: settings.message }], max_output_tokens: 16, stream: false, store: false }
+        ? { model: settings.model, input: [{ role: "user", content: [{ type: "input_text", text: settings.message }] }], max_output_tokens: 16, stream: true, store: false }
         : { model: settings.model, messages: [{ role: "user", content: settings.message }], max_tokens: 8, stream: false };
       const response = await request(active, modelEndpoint(channel, protocol), { method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${settings.apiKey}` },
         body: JSON.stringify(body), redirect: "manual", signal });
-      const { payload, errorResponse } = await readKeepaliveModelResponse(response, active);
+      const { payload, errorResponse } = await readKeepaliveModelResponse(response, active, { responsesStream: protocol === "responses" });
       // This code explicitly rejects the route before inference. Other failures never cause another call.
       if (attempt === 0 && settings.protocol === "auto" && protocol === "chat" && response.status === 400 &&
           payload?.error?.code === "chat_completions_disabled") {
