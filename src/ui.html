@@ -1055,7 +1055,7 @@
         delete merged.usageInfo;
         delete merged.keepaliveInfo;
       }
-      if (["apiKeepalive", "keepaliveModel", "keepaliveIdleHours", "keepaliveMessage", "runner", "proxyUrl"].some(key => merged.options?.[key] !== prev.options?.[key])) delete merged.keepaliveInfo;
+      if (["apiKeepalive", "keepaliveModel", "keepaliveProtocol", "keepaliveIdleHours", "keepaliveMessage", "runner", "proxyUrl"].some(key => merged.options?.[key] !== prev.options?.[key])) delete merged.keepaliveInfo;
       return merged;
     }
 
@@ -1094,6 +1094,11 @@
         const key = escapeHtml(f.key);
         const label = escapeHtml(f.label || f.key);
         const id = `channel_field_${index}`;
+        if (type === "select") {
+          return `<label for="${id}">${label}</label>
+            <select id="${id}" data-field="${key}">${(f.options || []).map(option =>
+              `<option value="${escapeHtml(option.value)}">${escapeHtml(option.label)}</option>`).join("")}</select>`;
+        }
         if (type === "textarea") {
           return `
             <label for="${id}">${label}</label>

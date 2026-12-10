@@ -76,10 +76,11 @@ export class KeepaliveCoordinator {
       }
       if (operation === "/complete") {
         if (record.phase !== "executing" && !(record.phase === "queued" && input.result?.keepaliveInfo?.reason === "dispatch_failed")) return Response.json({ accepted: false });
-        const info = normalizeKeepaliveInfo(input.result?.keepaliveInfo, now);
+        const info = normalizeKeepaliveInfo(input.result?.keepaliveInfo, now, channel);
         if (!info || info.status === "pending" || info.status === "succeeded" && !info.lastSuccessAt) return Response.json({ accepted: false });
         const combined = { ...record.info, ...info };
         delete combined.attemptId;
+        for (const key of ["errorMessage", "reason", "httpStatus"]) if (!Object.hasOwn(info, key)) delete combined[key];
         // Only this attempt can consume its claim; duplicates and stale callbacks are ignored.
         await this.state.storage.put("attempt", { ...record, phase: "completed", nextAt: Math.max(now + 60000, info.nextAt), info: combined });
         if (!active || fingerprint !== record.fingerprint) return Response.json({ accepted: false });

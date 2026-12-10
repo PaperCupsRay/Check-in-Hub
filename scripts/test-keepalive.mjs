@@ -261,3 +261,70 @@ test("read-only PAT diagnostic calls only account/status/usage and sanitizes its
   assert.deepEqual(actions,["me","status","usage"]);
   for(const secret of ["private-pat-fixture","hidden-value","must-not-appear","rotated-sensitive"]) assert.ok(!JSON.stringify(result).includes(secret));
 });
+
+const responseResult = (extra = {}) => ({ object: "response", id: "resp_fixture", status: "completed", output: [], ...extra });
+test("Chatflow disabled route switches to Responses once and remembers the accepted protocol", async () => {
+  const channel = makeChannel(), calls = [], now = Date.now();
+  const request = async (_active, url, init) => {
+    calls.push({ url, body: JSON.parse(init.body), signal: init.signal });
+    return url.endsWith("/chat/completions")
+      ? Response.json({ error: { code: "chat_completions_disabled", message: "本站已停用 /v1/chat/completions，请改用 /v1/responses" } }, { status: 400 })
+      : Response.json(responseResult());
+  };
+  const result = await runKeepaliveAttempt(channel, { now, clock: () => now, manual: true, request });
+  assert.equal(result.ok, true); assert.equal(result.keepaliveInfo.apiProtocol, "responses"); assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].body, { model: "test-model", input: [{ role: "user", content: "ping" }], max_output_tokens: 16, stream: false, store: false });
+  assert.equal(calls[0].signal, calls[1].signal);
+  channel.keepaliveInfo = result.keepaliveInfo; calls.length = 0;
+  assert.equal((await runKeepaliveAttempt(channel, { now, manual: true, request })).ok, true);
+  assert.equal(calls.length, 1); assert.ok(calls[0].url.endsWith("/v1/responses"));
+});
+
+test("explicit protocols do not switch; invalid protocols send no request", async () => {
+  const channel = makeChannel(); let calls = 0;
+  const request = async (_active, url) => { calls++; assert.ok(url.endsWith("/v1/responses")); return Response.json(responseResult()); };
+  channel.options.keepaliveProtocol = "responses";
+  assert.equal((await runKeepaliveAttempt(channel, { manual: true, request })).ok, true); assert.equal(calls, 1);
+  channel.options.keepaliveProtocol = "chat"; calls = 0;
+  const rejected = await runKeepaliveAttempt(channel, { manual: true, request: async () => { calls++; return Response.json({ error: { code: "chat_completions_disabled" } }, { status: 400 }); } });
+  assert.equal(rejected.ok, false); assert.equal(calls, 1);
+  channel.options.keepaliveProtocol = "invalid";
+  assert.equal((await runKeepaliveAttempt(channel, { manual: true, request })).keepaliveInfo.reason, "invalid_protocol"); assert.equal(calls, 1);
+});
+
+test("ambiguous errors never switch endpoints or retry inference", async () => {
+  for (const [status, code] of [[400, "invalid_parameter"], [401, "chat_completions_disabled"], [429, "rate_limit"], [502, "chat_completions_disabled"]]) {
+    let calls = 0;
+    const result = await runKeepaliveAttempt(makeChannel(), { manual: true, request: async () => {
+      calls++; return Response.json({ error: { code, message: "Provider rejected request" } }, { status });
+    } });
+    assert.equal(result.ok, false); assert.equal(calls, 1); assert.equal(result.keepaliveInfo.httpStatus, status);
+  }
+});
+
+test("Responses validation distinguishes completed, token-capped, failed and malformed payloads", async () => {
+  const channel = makeChannel(); channel.options.keepaliveProtocol = "responses";
+  for (const [payload, ok] of [[responseResult(), true], [responseResult({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" } }), true],
+    [responseResult({ status: "failed", error: { message: "failed" } }), false], [responseResult({ status: "in_progress" }), false],
+    [responseResult({ status: "incomplete", incomplete_details: { reason: "content_filter" } }), false], [{ status: "completed" }, false]]) {
+    const result = await runKeepaliveAttempt(channel, { manual: true, request: async () => Response.json(payload) }); assert.equal(result.ok, ok);
+  }
+});
+
+test("provider detail is sanitized, bounded and persists through callbacks without old errors on success", async () => {
+  const channel = makeChannel(); channel.options.proxyUrl = "http://user:proxy-secret@proxy.test:80"; channel.options.keepaliveMessage = "hi";
+  const result = await runKeepaliveAttempt(channel, { manual: true, request: async () => Response.json({ error: {
+    message: 'Unsupported request synthetic-model-secret dashboard-token hi http://user:proxy-secret@proxy.test:80 Bearer unknown-secret <b>bad</b> ' + "x".repeat(400),
+  } }, { status: 400 }) });
+  assert.equal(result.ok, false); assert.match(result.keepaliveInfo.errorMessage, /Unsupported request/);
+  assert.ok(result.keepaliveInfo.errorMessage.length <= 240);
+  for (const secret of ["synthetic-model-secret", "dashboard-token", "proxy-secret", "unknown-secret", "<b>"]) assert.ok(!result.keepaliveInfo.errorMessage.includes(secret));
+  const env = makeEnv(channel), { context } = await reserve(env); await claim(env, context);
+  assert.equal((await complete(env, context, result)).accepted, true);
+  const saved = env.CHECKIN_KV.read("channels")[0]; assert.equal(saved.keepaliveInfo.errorMessage, result.keepaliveInfo.errorMessage);
+  const retryContext = (await coordinateKeepalive(env, "reserve", keepaliveIdentity(channel), { manual: true, requestId: crypto.randomUUID() })).context;
+  await claim(env, retryContext); const now = Date.now();
+  await complete(env, retryContext, { ok: true, keepaliveInfo: { status: "succeeded", apiProtocol: "responses", lastAttemptAt: now, lastSuccessAt: now, nextAt: now + hour } });
+  const success = env.CHECKIN_KV.read("channels")[0].keepaliveInfo;
+  assert.equal(success.errorMessage, undefined); assert.equal(success.httpStatus, undefined); assert.equal(success.reason, undefined);
+});

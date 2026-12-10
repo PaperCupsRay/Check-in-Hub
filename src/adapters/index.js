@@ -42,6 +42,11 @@ export function listAdapters() {
       ...(keepaliveHelpers.supports(a.id) ? [
         { key: "auth.keepaliveToken", type: "password", label: "保活专用模型 API Key（sk-…；建议设置预算上限）" },
         { key: "options.keepaliveModel", label: "保活模型", placeholder: "例如 gpt-4o-mini" },
+        { key: "options.keepaliveProtocol", type: "select", label: "保活接口协议", options: [
+          { value: "", label: "自动（站点明确停用 Chat 时切换 Responses）" },
+          { value: "chat", label: "Chat Completions（/v1/chat/completions）" },
+          { value: "responses", label: "Responses（/v1/responses）" },
+        ] },
         { key: "options.keepaliveIdleHours", type: "number", min: 0.001, step: "any", label: "空闲多久后保活（小时，必填；支持小数）", placeholder: "填写所需小时数" },
         { key: "options.keepaliveMessage", type: "textarea", label: "保活输入消息（最多 2000 字，每次调用都会发送）", placeholder: "请输入保活消息" },
         { key: "options.apiKeepalive", type: "checkbox", label: "启用自动 API 保活（调用会产生模型费用）" },

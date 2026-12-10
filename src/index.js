@@ -147,7 +147,7 @@ function normalizeChannel(input = {}) {
     channel.options.turnstileSiteKey = input.turnstileSiteKey;
   }
   if (input.lastResult != null) channel.lastResult = input.lastResult;
-  const keepaliveInfo = keepaliveHelpers.supports(channel.type) ? normalizeKeepaliveInfo(input.keepaliveInfo) : null;
+  const keepaliveInfo = keepaliveHelpers.supports(channel.type) ? normalizeKeepaliveInfo(input.keepaliveInfo, Date.now(), channel) : null;
   if (keepaliveInfo) channel.keepaliveInfo = keepaliveInfo;
   if (usageHelpers.supports(channel.type)) {
     const usage = usageHelpers.merge(null, input.usageInfo);

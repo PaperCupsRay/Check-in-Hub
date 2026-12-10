@@ -132,9 +132,12 @@ cp .dev.vars.example .dev.vars
   首次查不到日志时先开始观察并等待完整空闲时长；日志接口失败、权限不足或不可用时不发送模型请求。
 - 保活独立于「最近调用统计」开关和签到，保留原签到结果；「查调用」始终可单独使用。
   保活会更新调用时间缓存，关闭统计时仍不加入每日签到报告。保活本身不发送 TG 通知。
-- 使用站点的 OpenAI 兼容 `/v1/chat/completions`，`stream:false`、`max_tokens:8`、15 秒超时；
-  每次最多请求一次，**可能产生模型费用**，模型须支持该接口与参数。请求失败或超时冷却一小时后重新查日志，
-  不立即重试；日志失败约 5 分钟后复查，配置无效约 6 小时后复查。修改配置会重新评估。
+- 「保活接口协议」（`options.keepaliveProtocol`）支持自动、Chat Completions 和 Responses。
+  自动默认请求 `/v1/chat/completions`；仅在 HTTP 400 且错误码明确为 `chat_completions_disabled`（尚未推理）时，
+  改用 `/v1/responses`，之后记录该协议。也可手动选择 Responses，适用于已关闭 Chat 接口的站点（如 Chatflow）。
+  Chat 使用 `max_tokens:8`；Responses 使用 `max_output_tokens:16`、`store:false`，两者均 `stream:false`，总超时 15 秒。
+  **可能产生模型费用**，模型须支持所选接口与参数。其他错误不会切换或立即重试，失败后冷却一小时重新查日志；
+  日志失败约 5 分钟后复查，配置无效约 6 小时后复查。失败状态显示脱敏后的站点错误，不保存原始响应、Key 或输入消息。
 - Worker 渠道直接执行；选择 Actions 或配置固定代理的渠道通过 GHA 纯 HTTP 执行，固定代理失败不会直连。
   GHA 事件仅携带任务标识，凭据通过 `CRON_SECRET` 鉴权领取；回写校验任务与当前配置，artifact 不保存凭据或模型内容。
 - `KEEPALIVE_COORDINATOR` Durable Object 串行领取每个渠道任务，避免重叠 cron / 重跑 GHA 重复执行。

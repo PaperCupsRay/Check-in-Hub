@@ -1,11 +1,13 @@
 import { applyChannelTokens } from "./channel-credentials.js";
 import { channelFetch } from "./channel-transport.js";
 import { usageHelpers } from "./usage.js";
+import { collectSecrets, redactText } from "./redaction.js";
 
 export const KEEPALIVE_CRON = "*/5 * * * *";
 export const KEEPALIVE_RETRY_MS = 5 * 60_000;
 export const KEEPALIVE_PENDING_MS = 30 * 60_000;
 export const KEEPALIVE_REQUEST_COOLDOWN_MS = 60 * 60_000;
+const PROTOCOLS = ["chat", "responses"];
 
 /** Self-contained settings validation and status labels, also embedded in the panel. */
 export function createKeepaliveHelpers() {
@@ -21,6 +23,7 @@ export function createKeepaliveHelpers() {
       if (!String(channel.auth?.keepaliveToken || "").trim()) return "missing_api_key";
       const model = String(channel.options?.keepaliveModel || "").trim();
       if (!model || model.length > 128) return "invalid_model";
+      if (!["auto", "chat", "responses"].includes(channel.options?.keepaliveProtocol || "auto")) return "invalid_protocol";
       const hours = Number(channel.options?.keepaliveIdleHours);
       if (!manual && (!Number.isFinite(hours) || hours <= 0 || Math.round(hours * 3600000) < 1 || !Number.isSafeInteger(Math.round(hours * 3600000)))) return "invalid_idle_hours";
       const message = String(channel.options?.keepaliveMessage || "").trim();
@@ -34,17 +37,17 @@ export function createKeepaliveHelpers() {
     describe(channel) {
       const manual = channel.keepaliveInfo?.manual === true;
       if (!this.enabled(channel) && !manual) return "";
-      const labels = { missing_api_key: "缺少模型 API Key", invalid_model: "请填写有效模型名",
+      const labels = { missing_api_key: "缺少模型 API Key", invalid_model: "请填写有效模型名", invalid_protocol: "请选择有效的保活接口协议",
         invalid_idle_hours: "请填写大于 0 的空闲小时数", invalid_message: "请填写保活消息（最多 2000 字）",
         invalid_base_url: "站点地址无效", usage_query_failed: "调用记录查询失败",
-        usage_endpoint_unsupported: "调用记录接口不可用", request_failed: "调用失败，将稍后重试", dispatch_failed: "Actions 分发失败" };
+        usage_endpoint_unsupported: "调用记录接口不可用", request_failed: "调用失败，请检查接口协议、模型和 Key", dispatch_failed: "Actions 分发失败" };
       const error = this.configError(channel, { manual });
       if (error) return `保活配置不完整：${labels[error] || error}`;
       const info = channel.keepaliveInfo;
       if (!info || info.status === "idle") return "保活已开启 · 等待空闲时段";
       if (info.status === "pending") return "保活任务已提交 · 等待结果";
-      if (info.status === "succeeded") return `${manual ? "上次测试保活成功" : "上次保活"}：${new Date(info.lastSuccessAt).toLocaleString("zh-CN")}`;
-      return `${manual ? "测试保活失败" : "保活暂不可用"}：${labels[info.reason] || "执行失败，将稍后重试"}${info.httpStatus ? `（HTTP ${info.httpStatus}）` : ""}`;
+      if (info.status === "succeeded") return `${manual ? "上次测试保活成功" : "上次保活"}：${new Date(info.lastSuccessAt).toLocaleString("zh-CN")}${info.apiProtocol === "responses" ? "（Responses）" : ""}`;
+      return `${manual ? "测试保活失败" : "保活暂不可用"}：${info.errorMessage || labels[info.reason] || "执行失败，请稍后再试"}${info.httpStatus ? `（HTTP ${info.httpStatus}）` : ""}`;
     },
   };
 }
@@ -54,22 +57,45 @@ export function keepaliveSettings(channel, { manual = false } = {}) {
   const hours = Number(channel.options?.keepaliveIdleHours), idleMs = Math.round(hours * 3600000);
   return reason ? { ok: false, reason } : { ok: true,
     apiKey: String(channel.auth.keepaliveToken).trim(), model: String(channel.options.keepaliveModel).trim(),
-    message: String(channel.options.keepaliveMessage).trim(),
+    message: String(channel.options.keepaliveMessage).trim(), protocol: channel.options.keepaliveProtocol || "auto",
     idleMs: Number.isSafeInteger(idleMs) && idleMs > 0 ? idleMs : KEEPALIVE_REQUEST_COOLDOWN_MS };
 }
 const timestamp = (value, max = Date.now() + 60000) =>
   Number.isSafeInteger(value) && value > 0 && value <= max ? value : null;
-const REASONS = new Set(["missing_api_key", "invalid_model", "invalid_idle_hours", "invalid_message", "invalid_base_url",
+const REASONS = new Set(["missing_api_key", "invalid_model", "invalid_protocol", "invalid_idle_hours", "invalid_message", "invalid_base_url",
   "usage_query_failed", "usage_endpoint_unsupported", "request_failed", "dispatch_failed"]);
-export function keepaliveFailure(now, reason, { usageInfo, tokens, httpStatus, modelRequested = false } = {}) {
+
+/** Only structured error text is exposed; prompts, credentials and provider output are never persisted. */
+export function safeKeepaliveError(value, channel = {}) {
+  if (typeof value !== "string") return "";
+  const secrets = [...collectSecrets(channel.auth), ...collectSecrets({ proxy: channel.options?.proxyUrl }, { allValues: true }),
+    String(channel.options?.keepaliveMessage || "").trim()].filter(Boolean);
+  return redactText(value, { secrets, stripUrls: true, stripEmails: true, stripHtml: true, assignments: true,
+    collapseWhitespace: true, maxLength: 240 }).replace(/\b(?:sk|pat)[-_][A-Za-z0-9_-]{8,}\b/g, "[redacted]");
+}
+export function keepaliveFailure(now, reason, { usageInfo, tokens, httpStatus, modelRequested = false, apiProtocol, errorMessage } = {}) {
   const cooldown = reason.startsWith("invalid_") || reason === "missing_api_key" ? 6 * 3600000
     : modelRequested ? KEEPALIVE_REQUEST_COOLDOWN_MS : KEEPALIVE_RETRY_MS;
   return { ok: false, ...(usageInfo ? { usageInfo } : {}), ...(tokens ? { tokens } : {}), keepaliveInfo: {
     status: "failed", reason, lastAttemptAt: now, nextAt: now + cooldown,
+    ...(PROTOCOLS.includes(apiProtocol) ? { apiProtocol } : {}), ...(errorMessage ? { errorMessage } : {}),
     ...(Number.isInteger(httpStatus) ? { httpStatus } : {}) } };
 }
+
+function modelEndpoint(channel, protocol) {
+  const endpoint = new URL(channel.baseUrl), prefix = endpoint.pathname.replace(/\/+$/, "");
+  endpoint.pathname = `${prefix.endsWith("/v1") ? prefix : `${prefix}/v1`}/${protocol === "responses" ? "responses" : "chat/completions"}`;
+  endpoint.search = endpoint.hash = "";
+  return endpoint.toString();
+}
+function modelSucceeded(payload, protocol) {
+  if (payload?.error) return false;
+  if (protocol === "chat") return !!payload?.choices?.[0]?.message && typeof payload.choices[0].finish_reason === "string";
+  return payload?.object === "response" && typeof payload.id === "string" && !!payload.id && Array.isArray(payload.output) &&
+    (payload.status === "completed" || payload.status === "incomplete" && payload.incomplete_details?.reason === "max_output_tokens");
+}
+
 /** Automatic calls require fresh logs; an explicit manual test validates the model API directly. */
-/** Each attempt sends at most one model request and never retries it. */
 export async function runKeepaliveAttempt(channel, { queryUsage, request = channelFetch, now = Date.now(), clock = Date.now, manual = false } = {}) {
   const settings = keepaliveSettings(channel, { manual });
   if (!settings.ok) return keepaliveFailure(now, settings.reason);
@@ -94,34 +120,47 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
         keepaliveInfo: { status: "idle", lastAttemptAt: now, idleSinceAt, nextAt: idleSinceAt + settings.idleMs } };
     }
   }
-  const endpoint = new URL(channel.baseUrl);
-  const prefix = endpoint.pathname.replace(/\/+$/, "");
-  endpoint.pathname = `${prefix.endsWith("/v1") ? prefix : `${prefix}/v1`}/chat/completions`;
-  endpoint.search = endpoint.hash = "";
   const active = applyChannelTokens(channel, tokens || {});
+  let protocol = settings.protocol === "auto" ? channel.keepaliveInfo?.apiProtocol === "responses" ? "responses" : "chat" : settings.protocol;
+  const signal = AbortSignal.timeout(15000);
   try {
-    const response = await request(active, endpoint.toString(), { method: "POST",
-      headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${settings.apiKey}` },
-      body: JSON.stringify({ model: settings.model, messages: [{ role: "user", content: settings.message }], max_tokens: 8, stream: false }),
-      redirect: "manual", signal: AbortSignal.timeout(15000) });
-    const payload = await response.json().catch(() => null);
-    const choice = payload?.choices?.[0];
-    if (!response.ok || payload?.error || !choice?.message || typeof choice.finish_reason !== "string") {
-      return keepaliveFailure(now, "request_failed", { usageInfo, tokens, httpStatus: response.status, modelRequested: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const body = protocol === "responses"
+        ? { model: settings.model, input: [{ role: "user", content: settings.message }], max_output_tokens: 16, stream: false, store: false }
+        : { model: settings.model, messages: [{ role: "user", content: settings.message }], max_tokens: 8, stream: false };
+      const response = await request(active, modelEndpoint(channel, protocol), { method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${settings.apiKey}` },
+        body: JSON.stringify(body), redirect: "manual", signal });
+      const payload = await response.json().catch(() => null);
+      // This code explicitly rejects the route before inference. Other failures never cause another call.
+      if (attempt === 0 && settings.protocol === "auto" && protocol === "chat" && response.status === 400 &&
+          payload?.error?.code === "chat_completions_disabled") {
+        protocol = "responses";
+        continue;
+      }
+      if (!response.ok || !modelSucceeded(payload, protocol)) {
+        const detail = [payload?.error?.message, payload?.message, payload?.detail, payload?.error?.code, payload?.error]
+          .find(value => typeof value === "string" && value.trim());
+        return keepaliveFailure(now, "request_failed", { usageInfo, tokens, httpStatus: response.status, modelRequested: true,
+          apiProtocol: protocol, errorMessage: safeKeepaliveError(detail, channel) || (response.ok ? "接口未返回有效的模型完成结果" : "") });
+      }
+      const completedAt = Math.max(now, clock());
+      return { ok: true, skipped: false, usageInfo: { status: "ready", lastUsedAt: completedAt, checkedAt: completedAt },
+        ...(tokens ? { tokens } : {}), keepaliveInfo: { status: "succeeded", apiProtocol: protocol, lastAttemptAt: completedAt,
+          lastSuccessAt: completedAt, idleSinceAt: completedAt, nextAt: completedAt + settings.idleMs } };
     }
-  } catch { return keepaliveFailure(now, "request_failed", { usageInfo, tokens, modelRequested: true }); }
-  const completedAt = Math.max(now, clock());
-  return { ok: true, skipped: false, usageInfo: { status: "ready", lastUsedAt: completedAt, checkedAt: completedAt },
-    ...(tokens ? { tokens } : {}), keepaliveInfo: { status: "succeeded", lastAttemptAt: completedAt,
-      lastSuccessAt: completedAt, idleSinceAt: completedAt, nextAt: completedAt + settings.idleMs } };
+  } catch { return keepaliveFailure(now, "request_failed", { usageInfo, tokens, modelRequested: true, apiProtocol: protocol,
+    errorMessage: "请求网络失败或超时，执行结果不确定；请先查调用，再决定是否重新测试" }); }
 }
 
-export function normalizeKeepaliveInfo(value, now = Date.now()) {
+export function normalizeKeepaliveInfo(value, now = Date.now(), channel = {}) {
   if (!value || !["idle", "pending", "succeeded", "failed"].includes(value.status)) return null;
   const lastAttemptAt = timestamp(value.lastAttemptAt, now + 60000), nextAt = timestamp(value.nextAt, Number.MAX_SAFE_INTEGER);
   if (!lastAttemptAt || !nextAt) return null;
   const idleSinceAt = timestamp(value.idleSinceAt, now + 60000), lastSuccessAt = timestamp(value.lastSuccessAt, now + 60000);
+  const errorMessage = value.status === "failed" ? safeKeepaliveError(value.errorMessage, channel) : "";
   return { status: value.status, lastAttemptAt, nextAt, ...(REASONS.has(value.reason) ? { reason: value.reason } : {}),
+    ...(errorMessage ? { errorMessage } : {}), ...(PROTOCOLS.includes(value.apiProtocol) ? { apiProtocol: value.apiProtocol } : {}),
     ...(value.manual === true ? { manual: true } : {}),
     ...(idleSinceAt ? { idleSinceAt } : {}), ...(lastSuccessAt ? { lastSuccessAt } : {}),
     ...(value.status === "pending" && /^[a-f\d-]{36}$/i.test(value.attemptId || "") ? { attemptId: value.attemptId } : {}),
