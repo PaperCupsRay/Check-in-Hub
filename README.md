@@ -135,7 +135,7 @@ cp .dev.vars.example .dev.vars
 - 「保活接口协议」（`options.keepaliveProtocol`）支持自动、Chat Completions 和 Responses。
   自动默认请求 `/v1/chat/completions`；仅在 HTTP 400 且错误码明确为 `chat_completions_disabled`（尚未推理）时，
   改用 `/v1/responses`，之后记录该协议。也可手动选择 Responses，适用于已关闭 Chat 接口的站点（如 Chatflow）。
-  Chat 使用 `messages`、`max_tokens:8`、`stream:false`；Responses 按兼容客户端使用 `input` 中的 `input_text` 内容块、`max_output_tokens:16`、`stream:true`、`store:false`，仅读取终止事件，成功输出不保存；总超时 15 秒。
+  Chat 使用 `messages`、`max_tokens:8`、`stream:false`；Responses 按兼容客户端使用 `input` 中的 `input_text` 内容块、`max_output_tokens:16`、`stream:true`、`store:false`，仅读取终止事件，成功输出不保存。模型请求总超时为 60 秒（包含自动协议检测和响应正文，固定代理同步为 60 秒）；账号与调用日志查询仍为 15 秒。
   **可能产生模型费用**，模型须支持所选接口与参数。其他错误不会切换或立即重试，失败后冷却一小时重新查日志；
   日志失败约 5 分钟后复查，配置无效约 6 小时后复查。失败卡片可展开「原始报错（已脱敏）」查看 HTTP 状态、响应类型、请求 ID 与站点原文（JSON / HTML / 纯文本）；正文最多显示 8192 字符，超出时明确标注截断。网络失败显示原始异常信息，成功后清除旧报错；不保存成功模型输出、Key、Cookie 或输入消息。
 - Worker 渠道直接执行；选择 Actions 或配置固定代理的渠道通过 GHA 纯 HTTP 执行，固定代理失败不会直连。

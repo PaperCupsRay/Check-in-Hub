@@ -8,6 +8,7 @@ export const KEEPALIVE_CRON = "*/5 * * * *";
 export const KEEPALIVE_RETRY_MS = 5 * 60_000;
 export const KEEPALIVE_PENDING_MS = 30 * 60_000;
 export const KEEPALIVE_REQUEST_COOLDOWN_MS = 60 * 60_000;
+export const KEEPALIVE_MODEL_TIMEOUT_MS = 60_000;
 const PROTOCOLS = ["chat", "responses"];
 
 /** Self-contained settings validation and status labels, also embedded in the panel. */
@@ -136,7 +137,7 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
   }
   const active = applyChannelTokens(channel, tokens || {});
   let protocol = settings.protocol === "auto" ? channel.keepaliveInfo?.apiProtocol === "responses" ? "responses" : "chat" : settings.protocol;
-  const signal = AbortSignal.timeout(15000);
+  const signal = AbortSignal.timeout(KEEPALIVE_MODEL_TIMEOUT_MS);
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const body = protocol === "responses"

@@ -5,6 +5,7 @@ import http from "node:http";
 import { gzipSync } from "node:zlib";
 import { createFixedProxyFetch } from "./channel-proxy.mjs";
 import { runOne } from "./gha-checkin.mjs";
+import { runKeepaliveTasks } from "./gha-keepalive.mjs";
 import { adapters } from "../src/adapters/index.js";
 import { channelFetch } from "../src/channel-transport.js";
 
@@ -88,6 +89,35 @@ test("Actions really uses curl through the fixed proxy, including with NO_PROXY=
     delete adapters.proxy_fixture;
     if (oldNoProxy === undefined) delete process.env.NO_PROXY;
     else process.env.NO_PROXY = oldNoProxy;
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test("Actions keepalive waits past 15 seconds through the fixed proxy and sends only one model request", { timeout: 30000 }, async () => {
+  const seen = [];
+  const server = http.createServer(async (request, response) => {
+    for await (const _chunk of request) { /* Drain synthetic input. */ }
+    seen.push(request.url);
+    setTimeout(() => {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.end(`data: ${JSON.stringify({ type: "response.completed", response: { id: "resp_slow_proxy", object: "response", status: "completed", output: [] } })}\n\n`);
+    }, 16000).unref();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  let saved;
+  try {
+    const channel = { id: "slow-proxy", name: "fixture", type: "sub2api", baseUrl: "http://never-resolve.invalid", auth: { keepaliveToken: "synthetic" },
+      options: { keepaliveModel: "fixture", keepaliveProtocol: "responses", keepaliveMessage: "ping", proxyUrl: `http://127.0.0.1:${server.address().port}` } };
+    const result = await runKeepaliveTasks([{ attemptId: "synthetic-attempt" }], { hub: "http://hub.invalid", secret: "synthetic", request: async (url, init) => {
+      if (url.endsWith("/task")) return Response.json({ ok: true, accepted: true, channel, context: { manual: true } });
+      assert.ok(url.endsWith("/result")); saved = JSON.parse(init.body).result;
+      return Response.json({ ok: true, accepted: true });
+    } });
+    assert.equal(saved.ok, true, JSON.stringify(saved.keepaliveInfo));
+    assert.equal(result[0].status, "succeeded");
+    assert.deepEqual(seen, ["http://never-resolve.invalid/v1/responses"]);
+  } finally {
+    server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }
 });

@@ -4,7 +4,7 @@ import { createRequestBudget, withRequestPolicy } from "./request-policy.js";
 import { hasFixedProxy, channelFetch } from "./channel-transport.js";
 import { getChannels, putChannels } from "./kv.js";
 import { usageHelpers, queryRecentUsage } from "./usage.js";
-import { keepaliveHelpers, KEEPALIVE_PENDING_MS, KEEPALIVE_REQUEST_COOLDOWN_MS,
+import { keepaliveHelpers, KEEPALIVE_PENDING_MS, KEEPALIVE_REQUEST_COOLDOWN_MS, KEEPALIVE_MODEL_TIMEOUT_MS,
   keepaliveSettings, keepaliveFailure, normalizeKeepaliveInfo, runKeepaliveAttempt } from "./keepalive.js";
 import { newapiAdapter } from "./adapters/newapi.js";
 import { sub2apiAdapter } from "./adapters/sub2api.js";
@@ -110,8 +110,9 @@ export class KeepaliveCoordinator {
 export async function executeKeepaliveAttempt(channel, { request = channelFetch, now = Date.now(), manual = false } = {}) {
   const adapter = ADAPTERS[channel.type];
   try {
-    const active = withRequestPolicy(channel, { budget: createRequestBudget(8), timeoutMs: 15000 });
-    return await runKeepaliveAttempt(active, { now, manual, queryUsage: target => queryRecentUsage(adapter, target), request });
+    const active = withRequestPolicy(channel, { budget: createRequestBudget(8), timeoutMs: KEEPALIVE_MODEL_TIMEOUT_MS });
+    return await runKeepaliveAttempt(active, { now, manual,
+      queryUsage: target => queryRecentUsage(adapter, withRequestPolicy(target, { timeoutMs: 15000 })), request });
   } catch { return keepaliveFailure(now, "usage_query_failed"); }
 }
 

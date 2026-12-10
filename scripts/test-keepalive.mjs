@@ -95,6 +95,46 @@ test("real Sub2API log parser accepts ISO timestamps, works with tracking off, a
   assert.equal((await executeKeepaliveAttempt(active)).ok, true);
   assert.deepEqual(paths, ["/api/v1/auth/me", "/api/v1/usage", "/v1/chat/completions"]);
 });
+
+test("model discovery and slow SSE share a 60-second deadline; log queries still stop at 15 seconds", async t => {
+  let elapsed = 0, modelCalls = 0;
+  const deadlines = [];
+  t.mock.method(AbortSignal, "timeout", ms => {
+    const controller = new AbortController();
+    deadlines.push({ controller, at: elapsed + ms });
+    return controller.signal;
+  });
+  const advance = ms => {
+    elapsed += ms;
+    for (const { controller, at } of deadlines) if (at <= elapsed) controller.abort(new DOMException("Timed out", "TimeoutError"));
+  };
+  let slowLogs = false;
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/v1/auth/me") return Response.json({ code: 0, data: { id: 1, balance: 1 } });
+    if (path === "/api/v1/usage") {
+      if (slowLogs) { advance(16000); init.signal.throwIfAborted(); }
+      return Response.json({ code: 0, data: { items: [{ created_at: new Date(Date.now() - 3 * hour).toISOString() }] } });
+    }
+    if (path === "/v1/chat/completions") {
+      advance(5000); init.signal.throwIfAborted();
+      return Response.json({ error: { code: "chat_completions_disabled" } }, { status: 400 });
+    }
+    assert.equal(path, "/v1/responses"); modelCalls++;
+    const body = new ReadableStream({ pull(controller) {
+      advance(20000); init.signal.throwIfAborted();
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "response.completed", response: { object: "response", id: "slow-fixture", status: "completed", output: [] } })}\n\n`));
+      controller.close();
+    } });
+    return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  };
+  assert.equal((await executeKeepaliveAttempt(makeChannel())).ok, true);
+  assert.equal(modelCalls, 1); assert.equal(elapsed, 25000);
+  slowLogs = true;
+  const failed = await executeKeepaliveAttempt(makeChannel());
+  assert.equal(failed.ok, false); assert.equal(failed.keepaliveInfo.reason, "usage_query_failed");
+  assert.equal(modelCalls, 1);
+});
 test("durable reservations and claims are exclusive even if KV display state is lost", async () => {
   const env = makeEnv(), original = env.CHECKIN_KV.read("channels");
   const reservations = await Promise.all([reserve(env), reserve(env)]);

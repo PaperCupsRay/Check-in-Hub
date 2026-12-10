@@ -105,7 +105,7 @@ export function createFixedProxyFetch(proxyUrl, { exec = executeCurl, timeoutMs 
   };
 }
 
-export function withFixedProxyTransport(channel) {
+export function withFixedProxyTransport(channel, { timeoutMs = 15000 } = {}) {
   const proxy = fixedProxyUrl(channel);
-  return proxy ? withChannelTransport(channel, createFixedProxyFetch(proxy)) : channel;
+  return proxy ? withChannelTransport(channel, createFixedProxyFetch(proxy, { timeoutMs })) : channel;
 }
