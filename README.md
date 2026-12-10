@@ -137,7 +137,7 @@ cp .dev.vars.example .dev.vars
   改用 `/v1/responses`，之后记录该协议。也可手动选择 Responses，适用于已关闭 Chat 接口的站点（如 Chatflow）。
   Chat 使用 `max_tokens:8`；Responses 使用 `max_output_tokens:16`、`store:false`，两者均 `stream:false`，总超时 15 秒。
   **可能产生模型费用**，模型须支持所选接口与参数。其他错误不会切换或立即重试，失败后冷却一小时重新查日志；
-  日志失败约 5 分钟后复查，配置无效约 6 小时后复查。失败状态显示脱敏后的站点错误，不保存原始响应、Key 或输入消息。
+  日志失败约 5 分钟后复查，配置无效约 6 小时后复查。失败卡片可展开「原始报错（已脱敏）」查看 HTTP 状态、响应类型、请求 ID 与站点原文（JSON / HTML / 纯文本）；正文最多显示 8192 字符，超出时明确标注截断。网络失败显示原始异常信息，成功后清除旧报错；不保存成功模型输出、Key、Cookie 或输入消息。
 - Worker 渠道直接执行；选择 Actions 或配置固定代理的渠道通过 GHA 纯 HTTP 执行，固定代理失败不会直连。
   GHA 事件仅携带任务标识，凭据通过 `CRON_SECRET` 鉴权领取；回写校验任务与当前配置，artifact 不保存凭据或模型内容。
 - `KEEPALIVE_COORDINATOR` Durable Object 串行领取每个渠道任务，避免重叠 cron / 重跑 GHA 重复执行。

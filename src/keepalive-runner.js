@@ -80,7 +80,7 @@ export class KeepaliveCoordinator {
         if (!info || info.status === "pending" || info.status === "succeeded" && !info.lastSuccessAt) return Response.json({ accepted: false });
         const combined = { ...record.info, ...info };
         delete combined.attemptId;
-        for (const key of ["errorMessage", "reason", "httpStatus"]) if (!Object.hasOwn(info, key)) delete combined[key];
+        for (const key of ["errorMessage", "errorResponse", "reason", "httpStatus"]) if (!Object.hasOwn(info, key)) delete combined[key];
         // Only this attempt can consume its claim; duplicates and stale callbacks are ignored.
         await this.state.storage.put("attempt", { ...record, phase: "completed", nextAt: Math.max(now + 60000, info.nextAt), info: combined });
         if (!active || fingerprint !== record.fingerprint) return Response.json({ accepted: false });
@@ -172,7 +172,7 @@ export async function handleKeepaliveRunnerRequest(request, env) {
 function keepaliveResultView(channel, record, now = Date.now()) {
   const pending = ["queued", "executing"].includes(record.phase) && record.nextAt > now;
   const expired = record.phase !== "completed" && !pending;
-  const info = normalizeKeepaliveInfo(record.info, now);
+  const info = normalizeKeepaliveInfo(record.info, now, channel);
   return { ok: !expired && record.phase === "completed" && info?.status === "succeeded", pending,
     attemptId: record.context.attemptId, keepaliveInfo: info,
     usageInfo: usageHelpers.merge(null, channel.usageInfo, now),

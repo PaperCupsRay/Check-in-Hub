@@ -2,6 +2,7 @@ import { applyChannelTokens } from "./channel-credentials.js";
 import { channelFetch } from "./channel-transport.js";
 import { usageHelpers } from "./usage.js";
 import { collectSecrets, redactText } from "./redaction.js";
+import { readKeepaliveModelResponse, normalizeKeepaliveErrorResponse, keepaliveNetworkDiagnostic } from "./keepalive-diagnostics.js";
 
 export const KEEPALIVE_CRON = "*/5 * * * *";
 export const KEEPALIVE_RETRY_MS = 5 * 60_000;
@@ -33,6 +34,16 @@ export function createKeepaliveHelpers() {
         if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return "invalid_base_url";
       } catch { return "invalid_base_url"; }
       return "";
+    },
+    errorDetails(info) {
+      if (info?.status !== "failed" || !info.errorResponse) return "";
+      const error = info.errorResponse;
+      return [error.source === "network" ? "网络异常（未收到完整 HTTP 响应）" : `HTTP ${info.httpStatus || "未知"}${error.statusText ? ` ${error.statusText}` : ""}`,
+        ...[["contentType", "Content-Type"], ["requestId", "Request-ID"], ["cfRay", "CF-Ray"], ["server", "Server"]]
+          .filter(([key]) => error[key]).map(([key, label]) => `${label}: ${error[key]}`),
+        "", error.body || (error.bodyReadError ? "（响应正文未能读取）" : "（响应正文为空）"),
+        ...(error.truncated ? ["", "（正文超过显示上限，已截断）"] : []),
+        ...(error.bodyReadError ? ["", "（响应正文读取中断，以上为已收到内容）"] : [])].join("\n");
     },
     describe(channel) {
       const manual = channel.keepaliveInfo?.manual === true;
@@ -75,12 +86,13 @@ export function safeKeepaliveError(value, channel = {}) {
   return redactText(value, { secrets, stripUrls: true, stripEmails: true, stripHtml: true, assignments: true,
     collapseWhitespace: true, maxLength: 240 }).replace(/\b(?:sk|pat)[-_][A-Za-z0-9_-]{8,}\b/g, "[redacted]");
 }
-export function keepaliveFailure(now, reason, { usageInfo, tokens, httpStatus, modelRequested = false, apiProtocol, errorMessage } = {}) {
+export function keepaliveFailure(now, reason, { usageInfo, tokens, httpStatus, modelRequested = false, apiProtocol, errorMessage, errorResponse } = {}) {
   const cooldown = reason.startsWith("invalid_") || reason === "missing_api_key" ? 6 * 3600000
     : modelRequested ? KEEPALIVE_REQUEST_COOLDOWN_MS : KEEPALIVE_RETRY_MS;
   return { ok: false, ...(usageInfo ? { usageInfo } : {}), ...(tokens ? { tokens } : {}), keepaliveInfo: {
     status: "failed", reason, lastAttemptAt: now, nextAt: now + cooldown,
     ...(PROTOCOLS.includes(apiProtocol) ? { apiProtocol } : {}), ...(errorMessage ? { errorMessage } : {}),
+    ...(errorResponse ? { errorResponse } : {}),
     ...(Number.isInteger(httpStatus) ? { httpStatus } : {}) } };
 }
 
@@ -133,7 +145,7 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
       const response = await request(active, modelEndpoint(channel, protocol), { method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${settings.apiKey}` },
         body: JSON.stringify(body), redirect: "manual", signal });
-      const payload = await response.json().catch(() => null);
+      const { payload, errorResponse } = await readKeepaliveModelResponse(response, active);
       // This code explicitly rejects the route before inference. Other failures never cause another call.
       if (attempt === 0 && settings.protocol === "auto" && protocol === "chat" && response.status === 400 &&
           payload?.error?.code === "chat_completions_disabled") {
@@ -144,7 +156,7 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
         const detail = [payload?.error?.message, payload?.message, payload?.detail, payload?.error?.code, payload?.error]
           .find(value => typeof value === "string" && value.trim());
         return keepaliveFailure(now, "request_failed", { usageInfo, tokens, httpStatus: response.status, modelRequested: true,
-          apiProtocol: protocol, errorMessage: safeKeepaliveError(detail, channel) || (response.status >= 500
+          apiProtocol: protocol, errorResponse, errorMessage: safeKeepaliveError(detail, channel) || (response.status >= 500
             ? "站点或模型上游网关异常；执行结果不确定，请先查调用后再试" : response.ok ? "接口未返回有效的模型完成结果" : "") });
       }
       const completedAt = Math.max(now, clock());
@@ -152,8 +164,8 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
         ...(tokens ? { tokens } : {}), keepaliveInfo: { status: "succeeded", apiProtocol: protocol, lastAttemptAt: completedAt,
           lastSuccessAt: completedAt, idleSinceAt: completedAt, nextAt: completedAt + settings.idleMs } };
     }
-  } catch { return keepaliveFailure(now, "request_failed", { usageInfo, tokens, modelRequested: true, apiProtocol: protocol,
-    errorMessage: "请求网络失败或超时，执行结果不确定；请先查调用，再决定是否重新测试" }); }
+  } catch (error) { return keepaliveFailure(now, "request_failed", { usageInfo, tokens, modelRequested: true, apiProtocol: protocol,
+    errorMessage: "请求网络失败或超时，执行结果不确定；请先查调用，再决定是否重新测试", errorResponse: keepaliveNetworkDiagnostic(error, active) }); }
 }
 
 export function normalizeKeepaliveInfo(value, now = Date.now(), channel = {}) {
@@ -162,8 +174,10 @@ export function normalizeKeepaliveInfo(value, now = Date.now(), channel = {}) {
   if (!lastAttemptAt || !nextAt) return null;
   const idleSinceAt = timestamp(value.idleSinceAt, now + 60000), lastSuccessAt = timestamp(value.lastSuccessAt, now + 60000);
   const errorMessage = value.status === "failed" ? safeKeepaliveError(value.errorMessage, channel) : "";
+  const errorResponse = value.status === "failed" ? normalizeKeepaliveErrorResponse(value.errorResponse, channel) : null;
   return { status: value.status, lastAttemptAt, nextAt, ...(REASONS.has(value.reason) ? { reason: value.reason } : {}),
     ...(errorMessage ? { errorMessage } : {}), ...(PROTOCOLS.includes(value.apiProtocol) ? { apiProtocol: value.apiProtocol } : {}),
+    ...(errorResponse ? { errorResponse } : {}),
     ...(value.manual === true ? { manual: true } : {}),
     ...(idleSinceAt ? { idleSinceAt } : {}), ...(lastSuccessAt ? { lastSuccessAt } : {}),
     ...(value.status === "pending" && /^[a-f\d-]{36}$/i.test(value.attemptId || "") ? { attemptId: value.attemptId } : {}),

@@ -321,6 +321,9 @@
     .log-line .warn { color: #fde68a; }
     details { margin-top: 14px; }
     summary { cursor: pointer; color: var(--muted); }
+    .keepalive-error { min-width: 0; max-width: 100%; }
+    .keepalive-error > summary { min-height: 44px; padding: 12px 0; box-sizing: border-box; color: var(--text); }
+    .keepalive-error > pre { max-height: 300px; max-width: 100%; overflow-wrap: anywhere; }
     .empty { color: var(--muted); text-align: center; padding: 34px 10px; grid-column: 1 / -1; }
 
     /* Access gate */
@@ -1327,7 +1330,9 @@
     function keepaliveMarkup(ch) {
       if (!keepaliveHelpers.supports(ch.type)) return "";
       const description = keepaliveHelpers.describe(ch);
+      const errorDetails = keepaliveHelpers.errorDetails(ch.keepaliveInfo);
       return `${description ? `<div class="hint keepalive-info" role="status">${escapeHtml(description)}</div>` : ""}
+        ${errorDetails ? `<details class="keepalive-error"><summary>原始报错（已脱敏）</summary><pre tabindex="0" aria-label="保活原始错误详情">${escapeHtml(errorDetails)}</pre></details>` : ""}
         <div class="hint">测试保活会立即发送配置消息，可能产生模型费用。</div>`;
     }
 
@@ -1362,6 +1367,8 @@
         }
         const message = result.pending ? "Actions 仍在排队或执行，稍后可重新点击查看状态。" : result.message || "测试未完成";
         log(`${original.name} 测试保活 → ${message}`, result.pending ? "info" : result.ok ? "ok" : "err");
+        const errorDetails = keepaliveHelpers.errorDetails(result.keepaliveInfo);
+        if (errorDetails) log(`${original.name} 原始报错（已脱敏）：\n${errorDetails}`, "err");
         showToast(`${original.name}：${result.pending ? "等待结果" : result.ok ? "测试保活成功" : "测试保活失败"}`, message, result.pending ? "info" : result.ok ? "ok" : "err", 6000);
       } catch (error) {
         log(`${original.name} 测试保活 → ${error.message}`, "err");

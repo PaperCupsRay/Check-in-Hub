@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import vm from "node:vm";
 import { test, afterEach } from "node:test";
 import { runKeepaliveAttempt, keepaliveSettings, normalizeKeepaliveInfo, keepaliveFailure } from "../src/keepalive.js";
 import { KeepaliveCoordinator, coordinateKeepalive, keepaliveIdentity, runKeepaliveCron, executeKeepaliveAttempt } from "../src/keepalive-runner.js";
@@ -338,4 +339,84 @@ test("bare HTTP 502 is an upstream failure, retains uncertainty and never sugges
   assert.equal(result.ok, false); assert.equal(calls, 1); assert.equal(result.keepaliveInfo.httpStatus, 502);
   assert.match(result.keepaliveInfo.errorMessage, /上游网关异常/); assert.doesNotMatch(result.keepaliveInfo.errorMessage, /synthetic-model-secret|检查.*Key/);
   assert.match(keepaliveHelpers.describe({ ...channel, keepaliveInfo: { status: "failed", manual: true, reason: "request_failed", httpStatus: 502 } }), /上游网关异常/);
+});
+
+test("raw JSON, HTML, plain text and empty HTTP errors remain inspectable without retries", async () => {
+  const { keepaliveHelpers } = await import("../src/keepalive.js");
+  const bodies = ['{\n  "error": {"code":"upstream_502","message":"route unavailable"},\n  "debug":"preserve this detail"\n}',
+    '<html>\n<title>Bad Gateway</title>\n<script>window.injected = true</script>\n</html>', 'upstream connection reset\ntrace=fixture', ''];
+  for (const body of bodies) {
+    let calls = 0;
+    const result = await runKeepaliveAttempt(makeChannel(), { manual: true, request: async () => { calls++;
+      return new Response(body, { status: 502, statusText: "Bad Gateway", headers: { "content-type": "text/plain", "x-request-id": "req-fixture", "cf-ray": "ray-fixture", server: "fixture", "set-cookie": "unsafe=never-display" } });
+    } });
+    const info = result.keepaliveInfo;
+    assert.equal(calls, 1); assert.equal(info.errorResponse.body, body); assert.equal(info.errorResponse.requestId, "req-fixture");
+    assert.equal(info.errorResponse.truncated, false); assert.equal(info.errorResponse.statusText, "Bad Gateway");
+    const details = keepaliveHelpers.errorDetails(info); assert.match(details, /HTTP 502 Bad Gateway/); assert.match(details, /Request-ID: req-fixture/);
+    if (!body) assert.match(details, /响应正文为空/);
+    assert.ok(!JSON.stringify(info).includes("unsafe=never-display"));
+  }
+});
+
+test("raw errors redact saved, encoded and echoed credentials while retaining formatting", async () => {
+  const { safeKeepaliveRawText } = await import("../src/keepalive-diagnostics.js");
+  const channel = makeChannel(); channel.auth.password = 'fixture"private\\value'; channel.options.keepaliveMessage = 'hello\nprivate';
+  channel.options.proxyUrl = 'http://user:proxy-private@fixture.test:80';
+  const body = JSON.stringify({ detail: "upstream says no", token: "unknown-opaque-value", access_token: "another-sensitive-value",
+    knownKey: channel.auth.keepaliveToken, escapedPassword: channel.auth.password, prompt: channel.options.keepaliveMessage,
+    encodedKey: encodeURIComponent(channel.auth.password), proxy: channel.options.proxyUrl }, null, 2) + '\nCookie: unknown=private; other=value\nAuthorization: Bearer another-secret\n';
+  const result = await runKeepaliveAttempt(channel, { manual: true, request: async () => new Response(body, { status: 502 }) });
+  const raw = result.keepaliveInfo.errorResponse.body;
+  assert.match(raw, /upstream says no/); assert.ok(raw.includes('\n'));
+  for (const secret of [channel.auth.keepaliveToken, 'unknown-opaque-value', 'another-sensitive-value', 'private\\\\value', 'hello', 'proxy-private', 'unknown=private', 'another-secret', encodeURIComponent(channel.auth.password)]) assert.ok(!raw.includes(secret), secret);
+  assert.equal(safeKeepaliveRawText('unchanged\nline 2'), 'unchanged\nline 2');
+});
+
+test("oversized error streams are bounded and marked truncated; read failures keep received data", async () => {
+  const { KEEPALIVE_ERROR_BODY_LIMIT } = await import("../src/keepalive-diagnostics.js");
+  let cancelled = false;
+  const stream = new ReadableStream({ pull(controller) { controller.enqueue(new TextEncoder().encode('x'.repeat(4096))); }, cancel() { cancelled = true; } });
+  const result = await runKeepaliveAttempt(makeChannel(), { manual: true, request: async () => new Response(stream, { status: 502 }) });
+  assert.ok(cancelled); assert.equal(result.keepaliveInfo.errorResponse.body.length, KEEPALIVE_ERROR_BODY_LIMIT); assert.equal(result.keepaliveInfo.errorResponse.truncated, true);
+  let step = 0;
+  const interrupted = new ReadableStream({ pull(controller) { if (step++ === 0) controller.enqueue(new TextEncoder().encode('partial upstream error')); else controller.error(new Error('stream interrupted')); } });
+  const failed = await runKeepaliveAttempt(makeChannel(), { manual: true, request: async () => new Response(interrupted, { status: 502 }) });
+  assert.equal(failed.keepaliveInfo.httpStatus, 502); assert.equal(failed.keepaliveInfo.errorResponse.body, 'partial upstream error'); assert.equal(failed.keepaliveInfo.errorResponse.bodyReadError, true);
+});
+
+test("network exceptions expose sanitized original message and cause, without a fabricated HTTP status", async () => {
+  const result = await runKeepaliveAttempt(makeChannel(), { manual: true, request: async () => {
+    throw new TypeError('fetch failed synthetic-model-secret', { cause: Object.assign(new Error('upstream connection reset'), { code: 'ECONNRESET' }) });
+  } });
+  assert.equal(result.keepaliveInfo.httpStatus, undefined); assert.equal(result.keepaliveInfo.errorResponse.source, 'network');
+  assert.match(result.keepaliveInfo.errorResponse.body, /TypeError: fetch failed/); assert.match(result.keepaliveInfo.errorResponse.body, /ECONNRESET/);
+  assert.ok(!JSON.stringify(result).includes('synthetic-model-secret'));
+});
+
+test("raw diagnostic survives callback/status/KV normalization and clears after a successful test", async () => {
+  const channel = makeChannel(), env = makeEnv(channel), first = (await reserve(env)).context; await claim(env, first);
+  const result = await runKeepaliveAttempt(channel, { manual: true, request: async () => Response.json({ error: { message: 'upstream bad gateway' }, debug: 'detail fixture' }, { status: 502 }) });
+  await complete(env, first, result);
+  const status = await coordinateKeepalive(env, 'status', keepaliveIdentity(channel), { attemptId: first.attemptId });
+  assert.match(status.keepaliveInfo.errorResponse.body, /detail fixture/);
+  const saved = env.CHECKIN_KV.read('channels')[0];
+  await worker.fetch(new Request('https://hub.test/api/kv/channels', { method: 'PUT', headers: { 'X-Access-Password': env.ACCESS_PASSWORD }, body: JSON.stringify({ channels: [saved] }) }), env);
+  assert.deepEqual(env.CHECKIN_KV.read('channels')[0].keepaliveInfo.errorResponse, saved.keepaliveInfo.errorResponse);
+  const second = (await coordinateKeepalive(env, 'reserve', keepaliveIdentity(channel), { manual: true, requestId: crypto.randomUUID() })).context; await claim(env, second);
+  const now = Date.now(); await complete(env, second, { ok: true, keepaliveInfo: { status: 'succeeded', lastAttemptAt: now, lastSuccessAt: now, nextAt: now + hour } });
+  assert.equal(env.CHECKIN_KV.read('channels')[0].keepaliveInfo.errorResponse, undefined);
+});
+
+test("raw error markup escapes HTML and keeps a keyboard-operable persistent disclosure", async () => {
+  const { keepaliveHelpers } = await import("../src/keepalive.js");
+  const page = await (await worker.fetch(new Request('https://hub.test/'), {})).text();
+  const start = page.indexOf('    function keepaliveMarkup('), end = page.indexOf('    async function testKeepalive(', start);
+  const escapeHtml = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+  const render = vm.runInNewContext(page.slice(start, end) + '; keepaliveMarkup', { keepaliveHelpers, escapeHtml });
+  const channel = makeChannel(); channel.keepaliveInfo = { status: 'failed', manual: true, httpStatus: 502,
+    errorResponse: { source: 'http', contentType: 'text/html', body: '<script>window.injected=true</script>\nBad Gateway', truncated: false } };
+  const output = render(channel);
+  assert.match(output, /<details class="keepalive-error"><summary>原始报错（已脱敏）<\/summary>/);
+  assert.match(output, /tabindex="0"/); assert.match(output, /&lt;script&gt;/); assert.ok(!output.includes('<script>'));
 });
