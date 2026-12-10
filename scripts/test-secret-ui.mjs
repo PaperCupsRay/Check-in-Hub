@@ -104,3 +104,21 @@ test("closing the editor and changing auth gate state conceal their sensitive fi
   vm.runInContext(source("closeChannelModal") + source("showGate") + '\ncloseChannelModal();showGate(true);showGate(false);', context);
   assert.deepEqual(events, [nodes.channelModal, doc, nodes.authGate]);
 });
+
+test("recently updated is the default and sorts edits independently of recent execution", () => {
+  assert.match(html, /<option value="updated" selected>最近更新<\/option>/);
+  assert.match(html, /let sortBy = "updated"/);
+  const channels = [
+    { id: "old", name: "Z", type: "newapi", updatedAt: 100, lastResult: { at: 900 } },
+    { id: "new", name: "A", type: "sub2api", updatedAt: 200, lastResult: { at: 10 } },
+    { id: "legacy-1", name: "Z legacy", type: "newapi" }, { id: "legacy-2", name: "A legacy", type: "newapi" },
+  ];
+  const context = vm.createContext({ channels, filterType: "", sortBy: "updated" });
+  const getVisible = vm.runInContext(source("getVisibleChannels") + "\ngetVisibleChannels", context);
+  assert.deepEqual(Array.from(getVisible(), ch => ch.id), ["new", "old", "legacy-1", "legacy-2"]);
+  channels[0].updatedAt = 300;
+  assert.equal(getVisible()[0].id, "old");
+  context.sortBy = "recent"; assert.equal(getVisible()[0].id, "old");
+  context.filterType = "sub2api"; assert.deepEqual(Array.from(getVisible(), ch => ch.id), ["new"]);
+  assert.deepEqual(channels.map(ch => ch.id), ["old", "new", "legacy-1", "legacy-2"]);
+});

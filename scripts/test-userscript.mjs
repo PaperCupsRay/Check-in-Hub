@@ -140,7 +140,11 @@ test('真实 Worker 登录、追加、重复检测，保留原渠道凭据/选�
   const h = harness({ env });
   const channel = h.makeChannel(site);
   assert.equal((await h.addChannel(config, channel)).action, 'added');
-  assert.deepEqual(env.CHECKIN_KV.read('channels'), [existing, plain(channel)]);
+  const saved = env.CHECKIN_KV.read('channels');
+  assert.deepEqual(saved[0], existing);
+  const { updatedAt, ...added } = saved[1];
+  assert.deepEqual(added, plain(channel));
+  assert.ok(Number.isSafeInteger(updatedAt) && updatedAt <= Date.now() && updatedAt > Date.now() - 60000);
   assert.deepEqual(h.requests.map(r => r.method), ['POST', 'GET', 'PUT']);
   assert.ok(h.requests.every(r => r.anonymous && r.redirect === 'error' && new URL(r.url).origin === config.hubUrl));
   assert.equal(JSON.parse(h.requests[0].data).password, config.password);

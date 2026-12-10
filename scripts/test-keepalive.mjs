@@ -328,3 +328,14 @@ test("provider detail is sanitized, bounded and persists through callbacks witho
   const success = env.CHECKIN_KV.read("channels")[0].keepaliveInfo;
   assert.equal(success.errorMessage, undefined); assert.equal(success.httpStatus, undefined); assert.equal(success.reason, undefined);
 });
+
+test("bare HTTP 502 is an upstream failure, retains uncertainty and never suggests a bad Key", async () => {
+  const { keepaliveHelpers } = await import("../src/keepalive.js"); const channel = makeChannel();
+  channel.options.keepaliveProtocol = "responses"; let calls = 0;
+  const result = await runKeepaliveAttempt(channel, { manual: true, request: async () => {
+    calls++; return new Response('<html><title>Bad Gateway</title>synthetic-model-secret</html>', { status: 502 });
+  } });
+  assert.equal(result.ok, false); assert.equal(calls, 1); assert.equal(result.keepaliveInfo.httpStatus, 502);
+  assert.match(result.keepaliveInfo.errorMessage, /上游网关异常/); assert.doesNotMatch(result.keepaliveInfo.errorMessage, /synthetic-model-secret|检查.*Key/);
+  assert.match(keepaliveHelpers.describe({ ...channel, keepaliveInfo: { status: "failed", manual: true, reason: "request_failed", httpStatus: 502 } }), /上游网关异常/);
+});

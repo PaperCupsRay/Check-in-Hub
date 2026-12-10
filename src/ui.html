@@ -699,6 +699,7 @@
           <div>
             <label>排序</label>
             <select id="sortBy">
+              <option value="updated" selected>最近更新</option>
               <option value="recent">最近运行优先</option>
               <option value="created">添加顺序</option>
               <option value="name">名称 A-Z</option>
@@ -720,7 +721,7 @@
     let channels = loadChannelsLocal();
     let authState = { authRequired: false, authenticated: true, token: localStorage.getItem(SESSION_KEY) || "" };
     let filterType = "";
-    let sortBy = "recent";
+    let sortBy = "updated";
     let kvState = { bound: false, ready: false, channelCount: null, lastRun: null, syncing: false };
     let kvPersistTimer = null;
     let kvHydrated = false;
@@ -1178,6 +1179,7 @@
         enabled: $("channelEnabled") ? !!$("channelEnabled").checked : true,
         auth: {},
         options: {},
+        updatedAt: Date.now(),
       };
       // 记录被清空的字段：这些 key 在界面上存在但用户留空，
       // 表示「要删掉」，与「该类型没有这个字段」必须区分开。
@@ -1383,7 +1385,7 @@
         renderList();
         return;
       }
-      channels[idx] = candidate;
+      channels[idx] = { ...candidate, updatedAt: Date.now() };
       delete channels[idx].keepaliveInfo;
       saveChannels({ immediateKv: true });
       log(`${channel.name} → API 保活${enabled ? "已开启" : "已关闭"}${enabled ? "（将产生模型调用费用）" : ""}`, "info");
@@ -1396,7 +1398,7 @@
       const options = { ...(ch.options || {}) };
       if (enabled) options.trackUsage = "true";
       else delete options.trackUsage;
-      channels[idx] = { ...ch, options };
+      channels[idx] = { ...ch, options, updatedAt: Date.now() };
       saveChannels({ immediateKv: true });
       log(`${ch.name} → 最近调用统计${enabled ? "已开启（每日签到时同步并汇报）" : "已关闭"}`, "info");
       showToast(enabled ? "已开启最近调用统计" : "已关闭最近调用统计", ch.name, "info");
@@ -1571,8 +1573,10 @@
       const visible = channels.filter((ch) => !filterType || ch.type === filterType);
       const byName = (a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh-CN");
       const byType = (a, b) => String(a.type || "").localeCompare(String(b.type || ""), "zh-CN") || byName(a, b);
+      const byUpdated = (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0);
       const byRecent = (a, b) => (b.lastResult?.at || 0) - (a.lastResult?.at || 0) || byName(a, b);
       const byStatus = (a, b) => Number(!!b.lastResult?.ok) - Number(!!a.lastResult?.ok) || byRecent(a, b);
+      if (sortBy === "updated") return visible.sort(byUpdated);
       if (sortBy === "name") return visible.sort(byName);
       if (sortBy === "type") return visible.sort(byType);
       if (sortBy === "status") return visible.sort(byStatus);
@@ -2409,7 +2413,7 @@
       const keepaliveInput = ev.target.closest("input[data-keepalive-toggle]");
       if (keepaliveInput) { setKeepaliveEnabled(id, keepaliveInput.checked); return; }
       if (enableInput) {
-        channels[idx] = { ...channels[idx], enabled: !!enableInput.checked };
+        channels[idx] = { ...channels[idx], enabled: !!enableInput.checked, updatedAt: Date.now() };
         saveChannels({ immediateKv: true });
         log(`${channels[idx].name} → ${enableInput.checked ? "已启用" : "已停用"}（批量/定时将跳过停用项）`, "info");
         showToast(enableInput.checked ? "已启用渠道" : "已停用渠道", channels[idx].name, "info");
@@ -2421,7 +2425,7 @@
         const options = { ...(prev.options || {}) };
         if (lotteryInput.checked) options.autoLottery = "true";
         else delete options.autoLottery;
-        channels[idx] = { ...prev, options };
+        channels[idx] = { ...prev, options, updatedAt: Date.now() };
         saveChannels({ immediateKv: true });
         log(
           `${prev.name} → 自动抽奖${lotteryInput.checked ? "已开启" : "已关闭"}` +
@@ -2494,7 +2498,7 @@
               (typeof ch.options.checkinTime !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(ch.options.checkinTime)))) {
             throw new Error("每日签到时间必须为北京时间 HH:mm（00:00–23:59），留空使用默认 08:30");
           }
-          channels = arr;
+          channels = arr.map(ch => ({ ...ch, updatedAt: Date.now() }));
           saveChannels({ immediateKv: true });
           log(`已导入 ${arr.length} 个渠道`, "ok");
           showToast("导入成功", `${arr.length} 个渠道`, "ok");

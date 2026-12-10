@@ -47,7 +47,9 @@ export function createKeepaliveHelpers() {
       if (!info || info.status === "idle") return "保活已开启 · 等待空闲时段";
       if (info.status === "pending") return "保活任务已提交 · 等待结果";
       if (info.status === "succeeded") return `${manual ? "上次测试保活成功" : "上次保活"}：${new Date(info.lastSuccessAt).toLocaleString("zh-CN")}${info.apiProtocol === "responses" ? "（Responses）" : ""}`;
-      return `${manual ? "测试保活失败" : "保活暂不可用"}：${info.errorMessage || labels[info.reason] || "执行失败，请稍后再试"}${info.httpStatus ? `（HTTP ${info.httpStatus}）` : ""}`;
+      const fallback = info.httpStatus >= 500 ? "站点或模型上游网关异常；执行结果不确定，请先查调用后再试"
+        : info.httpStatus === 429 ? "站点限流，请稍后再试" : labels[info.reason] || "执行失败，请稍后再试";
+      return `${manual ? "测试保活失败" : "保活暂不可用"}：${info.errorMessage || fallback}${info.httpStatus ? `（HTTP ${info.httpStatus}）` : ""}`;
     },
   };
 }
@@ -142,7 +144,8 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
         const detail = [payload?.error?.message, payload?.message, payload?.detail, payload?.error?.code, payload?.error]
           .find(value => typeof value === "string" && value.trim());
         return keepaliveFailure(now, "request_failed", { usageInfo, tokens, httpStatus: response.status, modelRequested: true,
-          apiProtocol: protocol, errorMessage: safeKeepaliveError(detail, channel) || (response.ok ? "接口未返回有效的模型完成结果" : "") });
+          apiProtocol: protocol, errorMessage: safeKeepaliveError(detail, channel) || (response.status >= 500
+            ? "站点或模型上游网关异常；执行结果不确定，请先查调用后再试" : response.ok ? "接口未返回有效的模型完成结果" : "") });
       }
       const completedAt = Math.max(now, clock());
       return { ok: true, skipped: false, usageInfo: { status: "ready", lastUsedAt: completedAt, checkedAt: completedAt },

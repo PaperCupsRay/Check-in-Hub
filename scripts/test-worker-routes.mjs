@@ -793,3 +793,31 @@ test("Telegram actions webhook exposes balances, extra adapter actions, lottery 
   const output = JSON.stringify(telegram.map((call) => call.body));
   assert.doesNotMatch(output, /private-sub-access|private-linux-cookie|private-onyx-cookie|private-raw-result|csrf-private|sub\.example|linux\.example|onyx\.example/);
 });
+
+test("channel updatedAt survives KV saves, results and older clients omitting the field", async () => {
+  const env = makeEnv(), now = Date.now();
+  const channel = { id: "updated-fixture", name: "fixture", type: "sub2api", baseUrl: "https://fixture.test", auth: {}, options: {}, updatedAt: now - 10000 };
+  let response = await call(env, "/api/kv/channels", { method: "PUT", login: true, body: { channels: [channel] } });
+  assert.equal(response.status, 200); assert.equal(env.CHECKIN_KV.read("channels")[0].updatedAt, channel.updatedAt);
+  const { applyChannelResult } = await import("../src/channel-state.js");
+  const withResult = applyChannelResult(channel, { ok: true, message: "queried" }, { action: "me", at: now });
+  assert.equal(withResult.updatedAt, channel.updatedAt);
+  const legacy = { ...withResult }; delete legacy.updatedAt;
+  await call(env, "/api/kv/channels", { method: "PUT", login: true, body: { channels: [legacy] } });
+  assert.equal(env.CHECKIN_KV.read("channels")[0].updatedAt, channel.updatedAt);
+  const edited = { ...withResult, updatedAt: now, options: { trackUsage: true } };
+  await call(env, "/api/kv/channels", { method: "PUT", login: true, body: { channels: [edited] } });
+  const snapshot = await (await call(env, "/api/kv/channels", { login: true })).json(); assert.equal(snapshot.channels[0].updatedAt, now);
+  response = await call(env, "/api/kv/channels", { method: "PUT", login: true, body: { channels: [{ ...edited, id: "new-fixture", updatedAt: Number.MAX_SAFE_INTEGER }] } });
+  assert.equal(response.status, 200); assert.ok(env.CHECKIN_KV.read("channels")[0].updatedAt <= Date.now());
+});
+
+test("saving legacy channels does not invent a recent edit ahead of an actually edited channel", async () => {
+  const env = makeEnv(), now = Date.now();
+  const legacy = { id: "legacy", name: "legacy", type: "sub2api", baseUrl: "https://fixture.test", auth: {}, options: {} };
+  const edited = { ...legacy, id: "edited", name: "edited", updatedAt: now - 1000 };
+  await env.CHECKIN_KV.put("channels", JSON.stringify([legacy, edited]));
+  const response = await call(env, "/api/kv/channels", { method: "PUT", login: true, body: { channels: [legacy, edited] } });
+  assert.equal(response.status, 200);
+  const saved = env.CHECKIN_KV.read("channels"); assert.equal(saved[0].updatedAt, undefined); assert.equal(saved[1].updatedAt, edited.updatedAt);
+});

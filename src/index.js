@@ -146,6 +146,7 @@ function normalizeChannel(input = {}) {
   if (input.turnstileSiteKey && !channel.options.turnstileSiteKey) {
     channel.options.turnstileSiteKey = input.turnstileSiteKey;
   }
+  if (Number.isSafeInteger(input.updatedAt) && input.updatedAt > 0 && input.updatedAt <= Date.now() + 60000) channel.updatedAt = input.updatedAt;
   if (input.lastResult != null) channel.lastResult = input.lastResult;
   const keepaliveInfo = keepaliveHelpers.supports(channel.type) ? normalizeKeepaliveInfo(input.keepaliveInfo, Date.now(), channel) : null;
   if (keepaliveInfo) channel.keepaliveInfo = keepaliveInfo;
@@ -597,6 +598,12 @@ async function handleKvPutChannels(request, env) {
   }
 
   try {
+    const previous = await getChannels(env);
+    const now = Date.now();
+    for (const channel of channels) {
+      const old = previous.find(item => item.id && item.id === channel.id);
+      if (!channel.updatedAt && (old?.updatedAt || !old)) channel.updatedAt = old?.updatedAt || now;
+    }
     await putChannels(env, channels);
     return json({
       ok: true,
