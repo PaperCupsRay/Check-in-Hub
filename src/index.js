@@ -7,7 +7,7 @@ import { collectSecrets, redactText, redactValue } from "./redaction.js";
 import { createKeepaliveHelpers, keepaliveHelpers, normalizeKeepaliveInfo, KEEPALIVE_CRON } from "./keepalive.js";
 import { createQuotaHelpers, quotaPerUnit } from "./quota.js";
 import { createUsageHelpers, usageHelpers } from "./usage.js";
-import { runKeepaliveCron as runApiKeepaliveCron, handleKeepaliveRunnerRequest } from "./keepalive-runner.js";
+import { runKeepaliveCron as runApiKeepaliveCron, handleKeepaliveRunnerRequest, handleKeepalivePanelRequest } from "./keepalive-runner.js";
 export { KeepaliveCoordinator } from "./keepalive-runner.js";
 import { createCheckinStateHelpers, persistChannelOutcomes, reportResult, saveRunResult, resultPending, sameChannel } from "./channel-state.js";
 import { isPermanentCheckinFailure } from "./checkin-retry.js";
@@ -1596,6 +1596,15 @@ export default {
         if (pathname === "/" || pathname === "/index.html") return html(appUiHtml);
         return unauthorized();
       }
+    }
+
+    if (pathname === "/api/keepalive/test" && request.method === "POST" || pathname === "/api/keepalive/status" && request.method === "GET") {
+      return handleKeepalivePanelRequest(request, env, {
+        dispatch: async attempts => {
+          if (!env.GH_TOKEN || !env.GH_REPO) throw new Error("GitHub not configured");
+          await ghDispatchChannels(env, ["gha_api"], attempts.map(item => item.name), { task: "keepalive", attempts });
+        },
+      });
     }
 
     if (["/api/keepalive/task", "/api/keepalive/result"].includes(pathname) && request.method === "POST") {

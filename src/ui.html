@@ -1316,9 +1316,53 @@
     }
 
 
+    const keepaliveTests = new Set();
     function keepaliveMarkup(ch) {
-      if (!keepaliveHelpers.enabled(ch)) return "";
-      return `<div class="hint keepalive-info" title="该调用可能产生模型费用；API Key 不会显示">${escapeHtml(keepaliveHelpers.describe(ch))}</div>`;
+      if (!keepaliveHelpers.supports(ch.type)) return "";
+      const description = keepaliveHelpers.describe(ch);
+      return `${description ? `<div class="hint keepalive-info" role="status">${escapeHtml(description)}</div>` : ""}
+        <div class="hint">测试保活会立即发送配置消息，可能产生模型费用。</div>`;
+    }
+
+    async function testKeepalive(id) {
+      const original = channels.find(ch => ch.id === id);
+      if (!original || keepaliveTests.has(id)) return;
+      if (keepaliveHelpers.configError(original, { manual: true })) {
+        showToast("请先编辑并保存保活配置", "测试需要模型 API Key、模型名和输入消息；无需开启自动保活。", "warn");
+        return;
+      }
+      keepaliveTests.add(id);
+      renderList();
+      const apply = data => {
+        const index = channels.indexOf(original);
+        if (index < 0 || data.ignored) return false;
+        if (data.keepaliveInfo) original.keepaliveInfo = data.keepaliveInfo;
+        original.usageInfo = usageHelpers.merge(original.usageInfo, data.usageInfo);
+        writeChannelsLocal();
+        renderList();
+        return true;
+      };
+      try {
+        showToast(`${original.name}：测试保活中`, "使用服务端已保存配置，执行一次模型调用。", "info");
+        let { result } = await apiRequest("/api/keepalive/test", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, requestId: crypto.randomUUID() }) });
+        if (!apply(result)) return;
+        const started = Date.now();
+        while (result.pending && Date.now() - started < 15 * 60000 && channels.includes(original)) {
+          await new Promise(resolve => setTimeout(resolve, 5000));
+          ({ result } = await apiRequest(`/api/keepalive/status?id=${encodeURIComponent(id)}&attemptId=${encodeURIComponent(result.attemptId)}`));
+          if (!apply(result)) return;
+        }
+        const message = result.pending ? "Actions 仍在排队或执行，稍后可重新点击查看状态。" : result.message || "测试未完成";
+        log(`${original.name} 测试保活 → ${message}`, result.pending ? "info" : result.ok ? "ok" : "err");
+        showToast(`${original.name}：${result.pending ? "等待结果" : result.ok ? "测试保活成功" : "测试保活失败"}`, message, result.pending ? "info" : result.ok ? "ok" : "err", 6000);
+      } catch (error) {
+        log(`${original.name} 测试保活 → ${error.message}`, "err");
+        showToast("测试保活请求未完成", error.message + "；请先查看任务状态，避免立即重复调用。", "err", 6000);
+      } finally {
+        keepaliveTests.delete(id);
+        renderList();
+      }
     }
 
     function setKeepaliveEnabled(id, enabled) {
@@ -1629,6 +1673,7 @@
               <button data-act="checkin" class="success">签到</button>
               ${extraButtons(ch.type, ch.id)}
               <button data-act="me" class="secondary">余额</button>
+              ${keepaliveHelpers.supports(ch.type) ? `<button data-act="keepaliveTest" class="secondary" title="使用已保存的 API Key、模型与消息立即调用一次，可能产生费用" aria-busy="${keepaliveTests.has(ch.id)}" ${keepaliveTests.has(ch.id) ? "disabled" : ""}>${keepaliveTests.has(ch.id) ? "测试中…" : "测试保活"}</button>` : ""}
               <button data-act="log" class="secondary" title="查看该渠道最近一次结果与日志">日志</button>
               <button data-act="edit" class="secondary" title="编辑 / 状态 / 登录校验">编辑</button>
               <button data-act="delete" class="danger" title="删除渠道">删除</button>
@@ -2309,6 +2354,7 @@
       const id = card?.dataset.id;
       const act = btn.dataset.act;
       if (!id) return;
+      if (act === "keepaliveTest") { await testKeepalive(id); return; }
       if (act === "edit") {
         const ch = channels.find((c) => c.id === id);
         if (ch) openChannelModal(ch);

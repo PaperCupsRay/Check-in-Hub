@@ -18,7 +18,7 @@ export async function runKeepaliveTasks(attempts, { hub, secret, request = fetch
   for (const context of attempts) {
     const claimed = await send("task", { context });
     if (!claimed.accepted) { results.push({ name: context.name, ignored: true }); continue; }
-    const result = await execute(withFixedProxyTransport(claimed.channel));
+    const result = await execute(withFixedProxyTransport(claimed.channel), { manual: claimed.context?.manual === true });
     const saved = await send("result", { context, result });
     results.push({ name: context.name, ok: !!result.ok, skipped: !!result.skipped, accepted: !!saved.accepted,
       status: result.keepaliveInfo?.status, reason: result.keepaliveInfo?.reason || null });

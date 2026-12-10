@@ -15,13 +15,14 @@ export function createKeepaliveHelpers() {
       const value = channel?.options?.apiKeepalive;
       return this.supports(channel?.type) && (value === true || ["1", "true", "yes", "on"].includes(String(value ?? "").trim().toLowerCase()));
     },
-    configError(channel) {
-      if (!this.enabled(channel)) return "disabled";
+    configError(channel, { manual = false } = {}) {
+      if (!this.supports(channel?.type)) return "unsupported";
+      if (!manual && !this.enabled(channel)) return "disabled";
       if (!String(channel.auth?.keepaliveToken || "").trim()) return "missing_api_key";
       const model = String(channel.options?.keepaliveModel || "").trim();
       if (!model || model.length > 128) return "invalid_model";
       const hours = Number(channel.options?.keepaliveIdleHours);
-      if (!Number.isFinite(hours) || hours <= 0 || Math.round(hours * 3600000) < 1 || !Number.isSafeInteger(Math.round(hours * 3600000))) return "invalid_idle_hours";
+      if (!manual && (!Number.isFinite(hours) || hours <= 0 || Math.round(hours * 3600000) < 1 || !Number.isSafeInteger(Math.round(hours * 3600000)))) return "invalid_idle_hours";
       const message = String(channel.options?.keepaliveMessage || "").trim();
       if (!message || message.length > 2000) return "invalid_message";
       try {
@@ -31,27 +32,30 @@ export function createKeepaliveHelpers() {
       return "";
     },
     describe(channel) {
-      if (!this.enabled(channel)) return "";
+      const manual = channel.keepaliveInfo?.manual === true;
+      if (!this.enabled(channel) && !manual) return "";
       const labels = { missing_api_key: "缺少模型 API Key", invalid_model: "请填写有效模型名",
         invalid_idle_hours: "请填写大于 0 的空闲小时数", invalid_message: "请填写保活消息（最多 2000 字）",
         invalid_base_url: "站点地址无效", usage_query_failed: "调用记录查询失败",
         usage_endpoint_unsupported: "调用记录接口不可用", request_failed: "调用失败，将稍后重试", dispatch_failed: "Actions 分发失败" };
-      const error = this.configError(channel);
+      const error = this.configError(channel, { manual });
       if (error) return `保活配置不完整：${labels[error] || error}`;
       const info = channel.keepaliveInfo;
       if (!info || info.status === "idle") return "保活已开启 · 等待空闲时段";
       if (info.status === "pending") return "保活任务已提交 · 等待结果";
-      if (info.status === "succeeded") return `上次保活：${new Date(info.lastSuccessAt).toLocaleString("zh-CN")}`;
-      return `保活暂不可用：${labels[info.reason] || "执行失败，将稍后重试"}${info.httpStatus ? `（HTTP ${info.httpStatus}）` : ""}`;
+      if (info.status === "succeeded") return `${manual ? "上次测试保活成功" : "上次保活"}：${new Date(info.lastSuccessAt).toLocaleString("zh-CN")}`;
+      return `${manual ? "测试保活失败" : "保活暂不可用"}：${labels[info.reason] || "执行失败，将稍后重试"}${info.httpStatus ? `（HTTP ${info.httpStatus}）` : ""}`;
     },
   };
 }
 export const keepaliveHelpers = createKeepaliveHelpers();
-export function keepaliveSettings(channel) {
-  const reason = keepaliveHelpers.configError(channel);
+export function keepaliveSettings(channel, { manual = false } = {}) {
+  const reason = keepaliveHelpers.configError(channel, { manual });
+  const hours = Number(channel.options?.keepaliveIdleHours), idleMs = Math.round(hours * 3600000);
   return reason ? { ok: false, reason } : { ok: true,
     apiKey: String(channel.auth.keepaliveToken).trim(), model: String(channel.options.keepaliveModel).trim(),
-    message: String(channel.options.keepaliveMessage).trim(), idleMs: Math.round(Number(channel.options.keepaliveIdleHours) * 3600000) };
+    message: String(channel.options.keepaliveMessage).trim(),
+    idleMs: Number.isSafeInteger(idleMs) && idleMs > 0 ? idleMs : KEEPALIVE_REQUEST_COOLDOWN_MS };
 }
 const timestamp = (value, max = Date.now() + 60000) =>
   Number.isSafeInteger(value) && value > 0 && value <= max ? value : null;
@@ -64,29 +68,31 @@ export function keepaliveFailure(now, reason, { usageInfo, tokens, httpStatus, m
     status: "failed", reason, lastAttemptAt: now, nextAt: now + cooldown,
     ...(Number.isInteger(httpStatus) ? { httpStatus } : {}) } };
 }
-
-/** Fresh account logs are mandatory before every optional, billable completion. No model retries. */
-export async function runKeepaliveAttempt(channel, { queryUsage, request = channelFetch, now = Date.now(), clock = Date.now } = {}) {
-  const settings = keepaliveSettings(channel);
+/** Automatic calls require fresh logs; an explicit manual test validates the model API directly. */
+/** Each attempt sends at most one model request and never retries it. */
+export async function runKeepaliveAttempt(channel, { queryUsage, request = channelFetch, now = Date.now(), clock = Date.now, manual = false } = {}) {
+  const settings = keepaliveSettings(channel, { manual });
   if (!settings.ok) return keepaliveFailure(now, settings.reason);
-  let usage;
-  try { usage = await queryUsage(channel); }
-  catch { return keepaliveFailure(now, "usage_query_failed"); }
-  const incoming = usageHelpers.merge(null, usage?.usageInfo, now);
-  const usageInfo = usageHelpers.merge(channel.usageInfo, incoming, now);
-  const tokens = usage?.tokens;
-  if (!usage?.ok || !incoming || !["ready", "empty"].includes(incoming.status) ||
-      incoming.status === "ready" && !timestamp(incoming.lastUsedAt, now + 60000)) {
-    return keepaliveFailure(now, incoming?.status === "unsupported" ? "usage_endpoint_unsupported" : "usage_query_failed",
-      { usageInfo, tokens, httpStatus: usage?.httpStatus });
-  }
-  // Retained success also covers log ingestion delay or a provider clearing its log history.
-  const idleSinceAt = Math.max(timestamp(usageInfo.lastUsedAt, now + 60000) || 0,
-    timestamp(channel.keepaliveInfo?.lastSuccessAt, now + 60000) || 0,
-    timestamp(channel.keepaliveInfo?.idleSinceAt, now + 60000) || 0) || now;
-  if (now - idleSinceAt < settings.idleMs) {
-    return { ok: true, skipped: true, usageInfo, ...(tokens ? { tokens } : {}),
-      keepaliveInfo: { status: "idle", lastAttemptAt: now, idleSinceAt, nextAt: idleSinceAt + settings.idleMs } };
+  let usageInfo = channel.usageInfo, tokens;
+  if (!manual) {
+    let usage;
+    try { usage = await queryUsage(channel); }
+    catch { return keepaliveFailure(now, "usage_query_failed"); }
+    const incoming = usageHelpers.merge(null, usage?.usageInfo, now);
+    usageInfo = usageHelpers.merge(channel.usageInfo, incoming, now);
+    tokens = usage?.tokens;
+    if (!usage?.ok || !incoming || !["ready", "empty"].includes(incoming.status) ||
+        incoming.status === "ready" && !timestamp(incoming.lastUsedAt, now + 60000)) {
+      return keepaliveFailure(now, incoming?.status === "unsupported" ? "usage_endpoint_unsupported" : "usage_query_failed",
+        { usageInfo, tokens, httpStatus: usage?.httpStatus });
+    }
+    const idleSinceAt = Math.max(timestamp(usageInfo.lastUsedAt, now + 60000) || 0,
+      timestamp(channel.keepaliveInfo?.lastSuccessAt, now + 60000) || 0,
+      timestamp(channel.keepaliveInfo?.idleSinceAt, now + 60000) || 0) || now;
+    if (now - idleSinceAt < settings.idleMs) {
+      return { ok: true, skipped: true, usageInfo, ...(tokens ? { tokens } : {}),
+        keepaliveInfo: { status: "idle", lastAttemptAt: now, idleSinceAt, nextAt: idleSinceAt + settings.idleMs } };
+    }
   }
   const endpoint = new URL(channel.baseUrl);
   const prefix = endpoint.pathname.replace(/\/+$/, "");
@@ -116,6 +122,7 @@ export function normalizeKeepaliveInfo(value, now = Date.now()) {
   if (!lastAttemptAt || !nextAt) return null;
   const idleSinceAt = timestamp(value.idleSinceAt, now + 60000), lastSuccessAt = timestamp(value.lastSuccessAt, now + 60000);
   return { status: value.status, lastAttemptAt, nextAt, ...(REASONS.has(value.reason) ? { reason: value.reason } : {}),
+    ...(value.manual === true ? { manual: true } : {}),
     ...(idleSinceAt ? { idleSinceAt } : {}), ...(lastSuccessAt ? { lastSuccessAt } : {}),
     ...(value.status === "pending" && /^[a-f\d-]{36}$/i.test(value.attemptId || "") ? { attemptId: value.attemptId } : {}),
     ...(Number.isInteger(value.httpStatus) && value.httpStatus >= 100 && value.httpStatus <= 599 ? { httpStatus: value.httpStatus } : {}) };

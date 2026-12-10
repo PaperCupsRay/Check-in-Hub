@@ -198,3 +198,66 @@ test("redirect responses fail without following or repeating the model request",
   } });
   assert.equal(result.ok, false); assert.equal(calls, 1); assert.equal(result.keepaliveInfo.httpStatus, 302);
 });
+
+test("manual test works with automation disabled, no idle duration and no dashboard credentials", async () => {
+  const channel = makeChannel(); channel.options.apiKeepalive = false; delete channel.options.keepaliveIdleHours;
+  channel.auth = { keepaliveToken: "synthetic-model-secret" };
+  const now = Date.now(); let calls = 0;
+  assert.equal(keepaliveSettings(channel, { manual: true }).ok, true);
+  const result = await runKeepaliveAttempt(channel, { manual: true, now, clock: () => now,
+    queryUsage: async () => assert.fail("manual model test must not depend on account logs"),
+    request: async (_active, url) => { calls++; assert.ok(url.endsWith("/chat/completions")); return completion(); } });
+  assert.equal(result.ok, true); assert.equal(result.skipped, false); assert.equal(calls, 1);
+  assert.equal(channel.options.apiKeepalive, false);
+});
+
+test("manual panel test authenticates, uses stored configuration, deduplicates and preserves history", async () => {
+  const channel = makeChannel(); channel.options.apiKeepalive = false;
+  channel.lastResult = { ok: true, action: "checkin", at: Date.now(), summary: "confirmed" };
+  const env = makeEnv(channel); let calls = 0;
+  globalThis.fetch = async (url, init) => { calls++; assert.equal(new URL(url).pathname, "/v1/chat/completions");
+    assert.equal(init.headers.Authorization, "Bearer synthetic-model-secret"); return completion(); };
+  const body = { id: channel.id, requestId: crypto.randomUUID(), channel: { auth: { keepaliveToken: "untrusted" } } };
+  const call = (login = true, input = body) => worker.fetch(new Request("https://hub.test/api/keepalive/test", { method: "POST",
+    headers: { "Content-Type": "application/json", ...(login ? { "X-Access-Password": env.ACCESS_PASSWORD } : {}) }, body: JSON.stringify(input) }), env);
+  assert.equal((await call(false)).status, 401);
+  assert.equal((await call(true, { id: channel.id })).status, 400);
+  const { result } = await (await call()).json(); assert.equal(result.ok, true); assert.equal(result.keepaliveInfo.manual, true);
+  assert.equal((await (await call()).json()).result.ok, true); assert.equal(calls, 1);
+  await call(true, { ...body, requestId: crypto.randomUUID() }); assert.equal(calls, 1);
+  const saved = env.CHECKIN_KV.read("channels")[0]; assert.equal(saved.options.apiKeepalive, false); assert.deepEqual(saved.lastResult, channel.lastResult);
+  assert.ok(!JSON.stringify(result).includes("synthetic-model-secret"));
+  const statusUrl = `https://hub.test/api/keepalive/status?id=${channel.id}&attemptId=${result.attemptId}`;
+  assert.equal((await worker.fetch(new Request(statusUrl), env)).status, 401);
+  const status = await (await worker.fetch(new Request(statusUrl, { headers: { "X-Access-Password": env.ACCESS_PASSWORD } }), env)).json();
+  assert.equal(status.result.ok, true); assert.match(status.result.message, /测试保活成功/);
+});
+
+test("manual Actions test binds mode server-side, keeps credentials out of dispatch and rejects overlap", async () => {
+  const channel = makeChannel(); channel.options.apiKeepalive = false; channel.options.proxyUrl = "http://proxy.test:8080";
+  const env = { ...makeEnv(channel), GH_TOKEN: "fake", GH_REPO: "owner/repo" }; let contexts, events = 0;
+  globalThis.fetch = async (url, init) => { assert.ok(String(url).includes("api.github.com"));events++;
+    const body = JSON.parse(init.body); contexts = body.client_payload.attempts;
+    assert.ok(!init.body.includes("synthetic-model-secret")); return new Response(null, { status: 204 }); };
+  const request = new Request("https://hub.test/api/keepalive/test", { method: "POST", headers: { "X-Access-Password": env.ACCESS_PASSWORD },
+    body: JSON.stringify({ id: channel.id, requestId: crypto.randomUUID() }) });
+  const { result } = await (await worker.fetch(request, env)).json(); assert.equal(result.pending, true);assert.equal(contexts[0].manual,true);
+  let executed = 0;
+  const runnerRequest = (url, init) => worker.fetch(new Request(url, init), env);
+  const execute = async (_active, options) => { executed++; assert.equal(options.manual, true); return { ok: true,
+    keepaliveInfo: { status: "succeeded", lastAttemptAt: Date.now(), lastSuccessAt: Date.now(), nextAt: Date.now()+hour } }; };
+  const spoofed = contexts.map(context => ({ ...context, manual: false }));
+  await runKeepaliveTasks(spoofed, { hub: "https://hub.test", secret: env.CRON_SECRET, request: runnerRequest, execute });
+  await runKeepaliveTasks(contexts, { hub: "https://hub.test", secret: env.CRON_SECRET, request: runnerRequest, execute });
+  assert.equal(executed,1);assert.equal(events,1);assert.equal(env.CHECKIN_KV.read("channels")[0].keepaliveInfo.manual,true);
+});
+
+test("read-only PAT diagnostic calls only account/status/usage and sanitizes its report", async () => {
+  const { diagnoseChannel } = await import("./gha-auth-test.mjs"); const actions = [];
+  const channel = makeChannel();channel.auth.token = "private-pat-fixture";
+  const result = await diagnoseChannel(channel, async (_type, action) => { actions.push(action);return { ok: true,
+    message: "private-pat-fixture Bearer hidden-value", raw: { cookie: "must-not-appear" },
+    tokens: { accessToken: "rotated-sensitive" } }; });
+  assert.deepEqual(actions,["me","status","usage"]);
+  for(const secret of ["private-pat-fixture","hidden-value","must-not-appear","rotated-sensitive"]) assert.ok(!JSON.stringify(result).includes(secret));
+});

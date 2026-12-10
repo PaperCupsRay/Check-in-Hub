@@ -37,18 +37,30 @@ export class KeepaliveCoordinator {
       const channels = await getChannels(this.env);
       const channel = channels.find(item => sameChannel(item, input.identity));
       const record = await this.state.storage.get("attempt");
-      const active = channel && channel.enabled !== false && keepaliveHelpers.enabled(channel);
+      const manual = operation === "/reserve" ? input.manual === true : record?.context?.manual === true;
+      const active = channel && (manual ? keepaliveHelpers.supports(channel.type) : channel.enabled !== false && keepaliveHelpers.enabled(channel));
       const fingerprint = active ? await channelExecutionFingerprint(channel) : null;
+      if (operation === "/status") {
+        if (!record || input.attemptId !== record.context.attemptId || !active || fingerprint !== record.fingerprint) {
+          return Response.json({ ok: false, ignored: true, message: "任务已过期或渠道配置已变更，请刷新后查看" });
+        }
+        return Response.json(keepaliveResultView(channel, record, now));
+      }
       if (operation === "/reserve") {
         if (!active) return Response.json({ accepted: false });
+        if (manual && record?.context?.requestId === input.requestId) return Response.json({ accepted: false, ...keepaliveResultView(channel, record, now) });
+        if (manual && record && (["queued", "executing"].includes(record.phase) && record.nextAt > now || record.lastTestAt + 60000 > now)) {
+          return Response.json({ accepted: false, ...keepaliveResultView(channel, record, now), ok: false, message: "已有任务执行中或刚完成测试，请稍后再试" });
+        }
         // Executing claims survive config edits and process crashes for at least one hour.
         if (record?.phase === "executing" && record.nextAt > now ||
-            record?.fingerprint === fingerprint && record.nextAt > now ||
-            !record && channel.keepaliveInfo?.nextAt > now) return Response.json({ accepted: false });
+            !manual && (record?.fingerprint === fingerprint && record.nextAt > now || !record && channel.keepaliveInfo?.nextAt > now)) return Response.json({ accepted: false });
         const previous = record?.fingerprint === fingerprint ? record.info : channel.keepaliveInfo;
-        const context = { ...keepaliveIdentity(channel), attemptId: crypto.randomUUID(), requestedAt: now, fingerprint };
-        const info = { ...previous, status: "pending", lastAttemptAt: now, attemptId: context.attemptId, nextAt: now + KEEPALIVE_PENDING_MS };
-        await this.state.storage.put("attempt", { fingerprint, context, phase: "queued", nextAt: info.nextAt, info });
+        const context = { ...keepaliveIdentity(channel), attemptId: crypto.randomUUID(), requestedAt: now, fingerprint,
+          ...(manual ? { manual: true, requestId: input.requestId } : {}) };
+        const info = { ...previous, manual, status: "pending", lastAttemptAt: now, attemptId: context.attemptId, nextAt: now + KEEPALIVE_PENDING_MS };
+        await this.state.storage.put("attempt", { fingerprint, context, phase: "queued", nextAt: info.nextAt, info,
+          lastTestAt: manual ? now : record?.lastTestAt || 0 });
         if (configuredRunner(channel) !== "worker" || hasFixedProxy(channel)) await this.save(channel, fingerprint, { keepaliveInfo: info });
         return Response.json({ accepted: true, context, channel: { ...channel, keepaliveInfo: info } });
       }
@@ -94,11 +106,11 @@ export class KeepaliveCoordinator {
   }
 }
 
-export async function executeKeepaliveAttempt(channel, { request = channelFetch, now = Date.now() } = {}) {
+export async function executeKeepaliveAttempt(channel, { request = channelFetch, now = Date.now(), manual = false } = {}) {
   const adapter = ADAPTERS[channel.type];
   try {
     const active = withRequestPolicy(channel, { budget: createRequestBudget(8), timeoutMs: 15000 });
-    return await runKeepaliveAttempt(active, { now, queryUsage: target => queryRecentUsage(adapter, target), request });
+    return await runKeepaliveAttempt(active, { now, manual, queryUsage: target => queryRecentUsage(adapter, target), request });
   } catch { return keepaliveFailure(now, "usage_query_failed"); }
 }
 
@@ -154,4 +166,61 @@ export async function handleKeepaliveRunnerRequest(request, env) {
   const operation = new URL(request.url).pathname.endsWith("/task") ? "claim" : "complete";
   const outcome = await coordinateKeepalive(env, operation, keepaliveIdentity(context), { context, ...(operation === "complete" ? { result: body.result } : {}) });
   return Response.json({ ok: true, ...outcome }, { headers: { "Cache-Control": "no-store" } });
+}
+
+function keepaliveResultView(channel, record, now = Date.now()) {
+  const pending = ["queued", "executing"].includes(record.phase) && record.nextAt > now;
+  const expired = record.phase !== "completed" && !pending;
+  const info = normalizeKeepaliveInfo(record.info, now);
+  return { ok: !expired && record.phase === "completed" && info?.status === "succeeded", pending,
+    attemptId: record.context.attemptId, keepaliveInfo: info,
+    usageInfo: usageHelpers.merge(null, channel.usageInfo, now),
+    message: expired ? "任务等待超时，请刷新状态后再试" : pending ? "保活任务已提交，等待执行结果"
+      : keepaliveHelpers.describe({ ...channel, keepaliveInfo: info }) };
+}
+
+/** Explicit panel action: ignore idle schedule, but share the durable claim and transport. */
+export async function runKeepaliveTest(env, { id, requestId, dispatch } = {}) {
+  const channel = (await getChannels(env)).find(item => item.id === id);
+  if (!channel) return { ok: false, message: "渠道不存在，请先保存并刷新列表" };
+  const settings = keepaliveSettings(channel, { manual: true });
+  if (!settings.ok) return { ok: false, message: "请先保存保活模型 API Key、模型名和消息，再测试", reason: settings.reason };
+  const identity = keepaliveIdentity(channel);
+  const reserved = await coordinateKeepalive(env, "reserve", identity, { manual: true, requestId });
+  if (!reserved.accepted) return reserved;
+  const { context } = reserved;
+  if (configuredRunner(channel) !== "worker" || hasFixedProxy(channel)) {
+    try {
+      if (!dispatch) throw new Error("GitHub unavailable");
+      await dispatch([context]);
+    } catch {
+      await coordinateKeepalive(env, "complete", identity, { context, result: keepaliveFailure(Date.now(), "dispatch_failed") });
+    }
+  } else {
+    const claimed = await coordinateKeepalive(env, "claim", identity, { context });
+    if (claimed.accepted) {
+      const result = await executeKeepaliveAttempt(claimed.channel, { manual: true });
+      await coordinateKeepalive(env, "complete", identity, { context, result });
+    }
+  }
+  return coordinateKeepalive(env, "status", identity, { attemptId: context.attemptId });
+}
+
+export async function handleKeepalivePanelRequest(request, env, { dispatch } = {}) {
+  try {
+    const url = new URL(request.url);
+    if (request.method === "GET") {
+      const channel = (await getChannels(env)).find(item => item.id === url.searchParams.get("id"));
+      if (!channel) return Response.json({ ok: false, error: "渠道不存在" }, { status: 404 });
+      const result = await coordinateKeepalive(env, "status", keepaliveIdentity(channel), { attemptId: url.searchParams.get("attemptId") });
+      return Response.json({ ok: true, result }, { headers: { "Cache-Control": "no-store" } });
+    }
+    let body;
+    try { body = await request.json(); } catch { return Response.json({ ok: false, error: "Invalid JSON" }, { status: 400 }); }
+    if (typeof body?.id !== "string" || !/^[a-f\d-]{36}$/i.test(body?.requestId || "")) {
+      return Response.json({ ok: false, error: "id and requestId are required" }, { status: 400 });
+    }
+    const result = await runKeepaliveTest(env, { id: body.id, requestId: body.requestId, dispatch });
+    return Response.json({ ok: true, result }, { headers: { "Cache-Control": "no-store" } });
+  } catch { return Response.json({ ok: false, error: "保活任务服务暂不可用，请稍后重试" }, { status: 503 }); }
 }
