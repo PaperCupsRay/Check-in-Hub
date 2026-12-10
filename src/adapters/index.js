@@ -4,6 +4,7 @@ import { requireChannelTransport } from "../channel-transport.js";
 import { runCheckinWithRetry } from "../checkin-retry.js";
 import { withCheckinDiagnostic } from "../checkin-errors.js";
 import { usageHelpers, withRecentUsage } from "../usage.js";
+import { keepaliveHelpers } from "../keepalive.js";
 import { sub2apiAdapter } from "./sub2api.js";
 import { newapiAdapter } from "./newapi.js";
 import { agentrouterAdapter } from "./agentrouter.js";
@@ -33,21 +34,21 @@ export function listAdapters() {
     name: a.name,
     description: a.description,
     capabilities: CHANNEL_CAPABILITIES[a.id] || {},
-    fields: [...a.fields, ...(usageHelpers.supports(a.id) ? [{
-      key: "options.trackUsage", type: "checkbox",
-      label: "最近调用统计（签到时同步并汇报；默认关闭）",
-    }] : []), {
-      key: "options.proxyUrl", type: "password",
-      label: "固定代理（所有渠道通用；填写后强制 Actions 执行，失败不直连、不轮换）",
-      placeholder: "http(s)://user:pass@host:port 或 socks5://user:pass@host:port",
-    }, {
-      key: "options.retryCount", type: "number", min: 0, max: 5, step: 1,
-      label: "失败重试次数（0–5；Worker 默认 0，Actions 默认 2）",
-      placeholder: "留空使用执行通道默认值；0 表示不重试",
-    }, {
-      key: "options.apiOnly", type: "checkbox",
-      label: "HTTP API only（gha_api 失败不自动转浏览器通道）",
-    }],
+    fields: [...a.fields,
+      ...(usageHelpers.supports(a.id) ? [{
+        key: "options.trackUsage", type: "checkbox",
+        label: "最近调用统计（签到时同步并汇报；默认关闭）",
+      }] : []),
+      ...(keepaliveHelpers.supports(a.id) ? [
+        { key: "auth.keepaliveToken", type: "password", label: "保活专用模型 API Key（sk-…；建议设置预算上限）" },
+        { key: "options.keepaliveModel", label: "保活模型", placeholder: "例如 gpt-4o-mini" },
+        { key: "options.keepaliveIdleHours", type: "number", min: 0.001, step: "any", label: "空闲多久后保活（小时，必填；支持小数）", placeholder: "填写所需小时数" },
+        { key: "options.keepaliveMessage", type: "textarea", label: "保活输入消息（最多 2000 字，每次调用都会发送）", placeholder: "请输入保活消息" },
+        { key: "options.apiKeepalive", type: "checkbox", label: "启用自动 API 保活（调用会产生模型费用）" },
+      ] : []),
+      { key: "options.proxyUrl", type: "password", label: "固定代理（所有渠道通用；填写后强制 Actions 执行，失败不直连、不轮换）", placeholder: "http(s)://user:pass@host:port 或 socks5://proxy:port" },
+      { key: "options.retryCount", type: "number", min: 0, max: 5, step: 1, label: "失败重试次数（0–5；Worker 默认 0，Actions 默认 2）", placeholder: "留空使用渠道默认值；0 表示不重试" },
+      { key: "options.apiOnly", type: "checkbox", label: "HTTP API only（gha_api 失败不自动转浏览器通道）" }],
     // 适配器自报的额外动作（目前只有 linux.sb 的「抽称号」）：面板按它在卡片上
     // 渲染按钮，src/ui.html 的 actionLabel / extraButtons 据此工作。
     actions: a.actions || [],

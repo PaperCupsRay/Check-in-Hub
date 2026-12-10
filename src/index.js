@@ -4,8 +4,11 @@ import { normalizeCookie } from "./cookies.js";
 import { createRequestBudget, withRequestPolicy } from "./request-policy.js";
 import { CHANNEL_CAPABILITIES, createRoutingHelpers, supportsBrowser, channelRunner } from "./channel-capabilities.js";
 import { collectSecrets, redactText, redactValue } from "./redaction.js";
+import { createKeepaliveHelpers, keepaliveHelpers, normalizeKeepaliveInfo, KEEPALIVE_CRON } from "./keepalive.js";
 import { createQuotaHelpers, quotaPerUnit } from "./quota.js";
 import { createUsageHelpers, usageHelpers } from "./usage.js";
+import { runKeepaliveCron as runApiKeepaliveCron, handleKeepaliveRunnerRequest } from "./keepalive-runner.js";
+export { KeepaliveCoordinator } from "./keepalive-runner.js";
 import { createCheckinStateHelpers, persistChannelOutcomes, reportResult, saveRunResult, resultPending, sameChannel } from "./channel-state.js";
 import { isPermanentCheckinFailure } from "./checkin-retry.js";
 import { hasFixedProxy } from "./channel-transport.js";
@@ -58,6 +61,7 @@ const appUiHtml = uiHtml.replaceAll("__CHECKIN_HUB_VERSION__", appVersion)
   .replace("/*__CHECKIN_SHARED_HELPERS__*/", () => `
     const quotaHelpers = (${createQuotaHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)});
     const usageHelpers = (${createUsageHelpers.toString()})();
+    const keepaliveHelpers = (${createKeepaliveHelpers.toString()})();
     const credentialHelpers = (${createCredentialHelpers.toString()})();
     const routingHelpers = (${createRoutingHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)});
     const checkinStateHelpers = (${createCheckinStateHelpers.toString()})();
@@ -143,6 +147,8 @@ function normalizeChannel(input = {}) {
     channel.options.turnstileSiteKey = input.turnstileSiteKey;
   }
   if (input.lastResult != null) channel.lastResult = input.lastResult;
+  const keepaliveInfo = keepaliveHelpers.supports(channel.type) ? normalizeKeepaliveInfo(input.keepaliveInfo) : null;
+  if (keepaliveInfo) channel.keepaliveInfo = keepaliveInfo;
   if (usageHelpers.supports(channel.type)) {
     const usage = usageHelpers.merge(null, input.usageInfo);
     if (usage) channel.usageInfo = usage;
@@ -161,7 +167,6 @@ function storeChannel(input = {}) {
   ch.enabled = isChannelEnabled(input);
   return ch;
 }
-
 function publicResult(action, result) {
   return {
     ok: !!result?.ok,
@@ -187,7 +192,7 @@ function publicResult(action, result) {
  * 失效）才降到下一级；降级是异步 fire-and-forget：dispatch 返回后 GHA 结果经
  * /api/gh/result 回传写 KV + TG 通知，本次调用先返回「已降级分发」状态。
  */
-async function ghDispatchChannels(env, runners, names) {
+async function ghDispatchChannels(env, runners, names, extraPayload = {}) {
   let resp;
   try {
     resp = await fetch(`https://api.github.com/repos/${env.GH_REPO}/dispatches`, {
@@ -199,12 +204,13 @@ async function ghDispatchChannels(env, runners, names) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        event_type: "checkin-run",
+        event_type: extraPayload.task === "keepalive" ? "keepalive-run" : "checkin-run",
         client_payload: {
           runners,
           names,
           callbackSecret: crypto.randomUUID(),
           requestedAt: new Date().toISOString(),
+          ...extraPayload,
         },
       }),
       signal: AbortSignal.timeout(GH_DISPATCH_TIMEOUT_MS),
@@ -1275,6 +1281,7 @@ function isPublicPath(pathname, method) {
   if (pathname === "/api/health" && method === "GET") return true;
   if (pathname === "/api/cron/run" && method === "POST") return true;
   if (pathname === "/api/gh/result" && method === "POST") return true;
+  if (["/api/keepalive/task", "/api/keepalive/result"].includes(pathname) && method === "POST") return true;
   if (pathname === "/api/proxies/test/task" && method === "GET") return true;
   if (pathname === "/api/proxies/test/result" && method === "POST") return true;
   if (pathname === "/api/tg/webhook" && method === "POST") return true;
@@ -1591,6 +1598,10 @@ export default {
       }
     }
 
+    if (["/api/keepalive/task", "/api/keepalive/result"].includes(pathname) && request.method === "POST") {
+      return handleKeepaliveRunnerRequest(request, env);
+    }
+
     if (pathname === "/api/tg/webhook" && request.method === "POST") {
       return handleTelegramWebhook(request, env, ctx, {
         checkinAll: () => runScheduled(env),
@@ -1776,7 +1787,12 @@ export default {
 
   async scheduled(event, env, ctx) {
     if (event.cron === WORKER_BATCH_CRON && isDailyCheckinCronMinute(event.scheduledTime)) return;
-    const task = event.cron === DEFERRED_RETRY_CRON ? runDeferredRetryCron(env)
+    const task = event.cron === KEEPALIVE_CRON ? runApiKeepaliveCron(env, {
+      dispatch: async attempts => {
+        if (!env.GH_TOKEN || !env.GH_REPO) throw new Error("GitHub not configured");
+        await ghDispatchChannels(env, ["gha_api"], attempts.map(item => item.name), { task: "keepalive", attempts });
+      },
+    }) : event.cron === DEFERRED_RETRY_CRON ? runDeferredRetryCron(env)
       : event.cron === WORKER_BATCH_CRON ? runMinuteCheckinCron(env, event.scheduledTime)
         : runScheduledCron(env, event.scheduledTime ?? Date.now());
     ctx.waitUntil(task);

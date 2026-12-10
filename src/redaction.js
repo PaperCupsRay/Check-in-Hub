@@ -3,7 +3,7 @@ export function collectSecrets(value, { allValues = false } = {}) {
   const secrets = new Set();
   const visit = (item, key = "") => {
     if (typeof item === "string") {
-      const sensitive = /password|pass|cookie|session|token|secret|username|email|authorization/i.test(key);
+      const sensitive = /password|pass|cookie|session|token|secret|username|email|authorization|api.?key/i.test(key);
       if (item && (sensitive || allValues && item.length >= 4)) {
         secrets.add(item);
         secrets.add(encodeURIComponent(item));

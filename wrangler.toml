@@ -20,8 +20,17 @@ preview_id = "ca025ec4d00b4e8c9ebac57730f97dbf"
 # 每次调用最多执行一批（4 个）Worker 渠道；新时间点追加到现有队列，不覆盖未完成批次。
 # 每分钟任务跳过 UTC 00:30，由每日触发器负责该分钟，避免同时读写队列。
 # 每 15 分钟另行处理适配器明确标记的临时错误补试队列。
+# 每 5 分钟独立检查 API 保活；Durable Object 串行领取，避免重复执行。
 [triggers]
-crons = ["30 0 * * *", "* * * * *", "*/15 * * * *"]
+crons = ["30 0 * * *", "* * * * *", "*/5 * * * *", "*/15 * * * *"]
+
+[[durable_objects.bindings]]
+name = "KEEPALIVE_COORDINATOR"
+class_name = "KeepaliveCoordinator"
+
+[[migrations]]
+tag = "keepalive-v1"
+new_sqlite_classes = ["KeepaliveCoordinator"]
 
 [vars]
 # APP_TITLE = "Check-in Hub"

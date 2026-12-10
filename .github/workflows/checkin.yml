@@ -6,7 +6,7 @@ name: Check-in Runner
 # 手动触发保留（可勾选通道）。
 on:
   repository_dispatch:
-    types: [checkin-run]
+    types: [checkin-run, keepalive-run]
   workflow_dispatch:
     inputs:
       runners:
@@ -42,7 +42,12 @@ jobs:
           HUB_SECRET: ${{ secrets.HUB_SECRET }}
           HUB_ACCESS_PASSWORD: ${{ secrets.HUB_ACCESS_PASSWORD }}
           RUNNERS: ${{ github.event_name == 'repository_dispatch' && join(github.event.client_payload.runners, ',') || inputs.runners }}
-        run: node scripts/gha-checkin.mjs
+        run: |
+          if [ "${{ github.event.action }}" = "keepalive-run" ]; then
+            node scripts/gha-keepalive.mjs
+          else
+            node scripts/gha-checkin.mjs
+          fi
 
       - name: Upload results
         if: always()

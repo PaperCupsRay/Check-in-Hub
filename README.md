@@ -107,7 +107,7 @@ cp .dev.vars.example .dev.vars
 - 每个 New API / Sub2API 渠道都有独立的 **「查调用」** 按钮，随时查询最近模型调用，
   **不受自动统计开关影响**，不触发签到；会更新缓存并在卡片显示本次手动查询结果。
 - 在卡片勾选「最近调用」，或在编辑窗口开启「最近调用统计」。此开关控制自动查询和签到汇报，
-  每渠道独立、**默认关闭**（`options.trackUsage=true`）；关闭后不自动查日志、不在签到报告中汇报，保留缓存。
+  每渠道独立、**默认关闭**（`options.trackUsage=true`）；关闭后不为统计自动查日志、不在签到报告中汇报，保留缓存。API 保活的必要日志检查另行控制。
 - 开启后点击「余额」或完成 Worker / GHA 纯 HTTP 签到，会查询当前账号的最新调用记录。
   渠道卡片显示「最近调用：X 分钟 / 小时 / 天前」，每日签到的 TG 报告单独列出相同结果；
   「暂无记录」「同步失败」「接口不可用」也会汇报，不影响签到成功与否。
@@ -117,6 +117,25 @@ cp .dev.vars.example .dev.vars
   （`/api/v1/usage`）。不把签到奖励、充值、登录或余额查询计入模型调用。
 - 「暂无记录」仅指站点当前可查范围内没有记录，受日志保留策略限制；接口不可用、权限不足
   或超时会单独显示，并保留上次时间，不影响签到结论。浏览器签到回传未携带调用时间时保留原值。
+
+**自动 API 保活（New API / Sub2API，默认关闭）**
+
+- 编辑渠道，手动填写保活专用模型 API Key（`auth.keepaliveToken`）、模型名（`options.keepaliveModel`）、
+  空闲小时数（`options.keepaliveIdleHours`，必填且大于 0，可填小数）和消息（`options.keepaliveMessage`，最多 2000 字），
+  再开启「API 保活」（`options.apiKeepalive=true`）。没有默认空闲时长；模型 Key 与控制台登录凭据独立保存。
+- Worker 每 5 分钟检查一次，每次最多处理一个到期渠道；多个渠道依次处理，实际执行可能晚于阈值。
+  每次执行前都先读取账号最新模型调用日志；未达到空闲阈值就等待，达到后发送一次配置消息。
+  首次查不到日志时先开始观察并等待完整空闲时长；日志接口失败、权限不足或不可用时不发送模型请求。
+- 保活独立于「最近调用统计」开关和签到，保留原签到结果；「查调用」始终可单独使用。
+  保活会更新调用时间缓存，关闭统计时仍不加入每日签到报告。保活本身不发送 TG 通知。
+- 使用站点的 OpenAI 兼容 `/v1/chat/completions`，`stream:false`、`max_tokens:8`、15 秒超时；
+  每次最多请求一次，**可能产生模型费用**，模型须支持该接口与参数。请求失败或超时冷却一小时后重新查日志，
+  不立即重试；日志失败约 5 分钟后复查，配置无效约 6 小时后复查。修改配置会重新评估。
+- Worker 渠道直接执行；选择 Actions 或配置固定代理的渠道通过 GHA 纯 HTTP 执行，固定代理失败不会直连。
+  GHA 事件仅携带任务标识，凭据通过 `CRON_SECRET` 鉴权领取；回写校验任务与当前配置，artifact 不保存凭据或模型内容。
+- `KEEPALIVE_COORDINATOR` Durable Object 串行领取每个渠道任务，避免重叠 cron / 重跑 GHA 重复执行。
+  未领取任务约 30 分钟后可重新调度，已领取但未回写的任务至少等待一小时再恢复；KV 仅保存配置和显示状态。
+  部署需保留 `wrangler.toml` 中的 Durable Object binding、migration 与保活 cron；GHA 同时需要现有 GitHub 集成及 Secrets。
 
 **Sub2API**
 
@@ -175,6 +194,14 @@ cp .dev.vars.example .dev.vars
   若直连站点返回 `401 / AUTH_UNAUTHORIZED`，则需重新登录该站，更新 Cookie 栏的
   `new_api_refresh=...`；复制请求头 `Cookie` 中的名称和值，不要附带响应头 `Set-Cookie`
   的 `Path`、`Expires`、`Max-Age`、`HttpOnly`、`SameSite` 属性。会话 ID 与用户 ID 无法修复失效的刷新 Cookie。
+  新版刷新密钥每次续期都会轮换，浏览器和 Worker 继续共用同一会话可能重放旧密钥并触发撤销；
+  `AUTH_UNAUTHORIZED` 本身不能区分自然过期、退出登录或重放撤销，建议使用专用会话。
+  也可使用个人设置生成的**管理访问令牌（PAT）**：填入「访问令牌」字段，勿填到保活模型 Key 栏。
+  核对的新版上游权限为：账号查询 `profile:read`，签到状态 `wallet:read`，签到 `wallet:write`，
+  模型调用日志 `usage:read`。PAT 在有效期内可独立 Bearer 认证这些接口，无需刷新 Cookie；
+  其自身过期或被撤销后需更换，不能用于 `/api/user/auth/refresh`。仅余额查询成功不证明签到权限。
+  甘霖公开前端已确认使用新版会话机制并提供访问令牌名称/过期时间设置；具体权限限制仍以该部署响应为准。
+  源码依据见 [AUTH-SOURCES.md](userscripts/AUTH-SOURCES.md)。
 - **FreeGG（freegg.app，每日补贴）**：HAR 显示 `checkin_enabled:false`，但访问
   `GET /api/user/self` 后余额增加，且当天日志写入 `Daily allowance ＄20.000000`。
   因此仍选 `newapi` 类型，Base URL 填 `https://freegg.app`，项目会自动使用

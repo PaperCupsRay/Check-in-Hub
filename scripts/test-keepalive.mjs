@@ -1,0 +1,200 @@
+import assert from "node:assert/strict";
+import { test, afterEach } from "node:test";
+import { runKeepaliveAttempt, keepaliveSettings, normalizeKeepaliveInfo, keepaliveFailure } from "../src/keepalive.js";
+import { KeepaliveCoordinator, coordinateKeepalive, keepaliveIdentity, runKeepaliveCron, executeKeepaliveAttempt } from "../src/keepalive-runner.js";
+import { runKeepaliveTasks } from "./gha-keepalive.mjs";
+import { sub2apiAdapter } from "../src/adapters/sub2api.js";
+import { withChannelTransport } from "../src/channel-transport.js";
+import { loadWorker, memoryKV } from "./test-helpers.mjs";
+const { default: worker } = await loadWorker();
+const nativeFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = nativeFetch; });
+const hour = 3600000;
+const makeChannel = (extra = {}) => ({ id: "channel-1", name: "synthetic", type: "sub2api", baseUrl: "https://model.test",
+  auth: { accessToken: "dashboard-token", keepaliveToken: "synthetic-model-secret" },
+  options: { apiKeepalive: true, keepaliveModel: "test-model", keepaliveMessage: "ping", keepaliveIdleHours: 2 }, ...extra });
+const usage = (now, lastUsedAt = now - 3 * hour) => ({ ok: true, usageInfo: { status: "ready", checkedAt: now, lastUsedAt } });
+const completion = () => Response.json({ choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] });
+function makeEnv(channel = makeChannel()) {
+  const env = { ACCESS_PASSWORD: "panel-password", CRON_SECRET: "runner-secret", CHECKIN_KV: memoryKV({ channels: [channel] }) };
+  const objects = new Map();
+  env.KEEPALIVE_COORDINATOR = { idFromName: key => key, get(key) {
+    if (!objects.has(key)) {
+      const data = new Map(); let queue = Promise.resolve();
+      const state = { storage: { get: async k => structuredClone(data.get(k)), put: async (k, value) => data.set(k, structuredClone(value)) },
+        blockConcurrencyWhile(fn) { const result = queue.then(fn); queue = result.catch(() => {}); return result; } };
+      const object = new KeepaliveCoordinator(state, env);
+      objects.set(key, { fetch: (url, init) => object.fetch(new Request(url, init)) });
+    }
+    return objects.get(key);
+  } };
+  return env;
+}
+async function reserve(env) { return coordinateKeepalive(env, "reserve", keepaliveIdentity(env.CHECKIN_KV.read("channels")[0])); }
+async function claim(env, context) { return coordinateKeepalive(env, "claim", keepaliveIdentity(context), { context }); }
+async function complete(env, context, result) { return coordinateKeepalive(env, "complete", keepaliveIdentity(context), { context, result }); }
+
+test("opt-in config requires explicit idle duration and permits HTTP/IP and fractional hours", () => {
+  const channel = makeChannel(); delete channel.options.keepaliveIdleHours;
+  assert.equal(keepaliveSettings(channel).reason, "invalid_idle_hours");
+  channel.options.keepaliveIdleHours = 0.5; channel.baseUrl = "http://202.140.142.197:3000";
+  assert.equal(keepaliveSettings(channel).idleMs, hour / 2);
+  channel.options.apiKeepalive = false; assert.equal(keepaliveSettings(channel).reason, "disabled");
+  const now = Date.now();
+  assert.equal(normalizeKeepaliveInfo({ status: "idle", lastAttemptAt: now, nextAt: now + 900 * hour }, now).nextAt, now + 900 * hour);
+});
+test("fresh recent usage skips; idle usage sends exactly one bounded completion using separate API key", async () => {
+  const now = Date.now(), channel = makeChannel(), calls = [];
+  const request = async (active, url, init) => { calls.push({ active, url, init }); return completion(); };
+  const skipped = await runKeepaliveAttempt(channel, { now, queryUsage: async () => usage(now, now - hour), request });
+  assert.equal(skipped.skipped, true); assert.equal(calls.length, 0);
+  const result = await runKeepaliveAttempt(channel, { now, clock: () => now, queryUsage: async () => usage(now), request });
+  assert.equal(result.ok, true); assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://model.test/v1/chat/completions");
+  assert.equal(calls[0].init.headers.Authorization, "Bearer synthetic-model-secret");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { model: "test-model", messages: [{ role: "user", content: "ping" }], max_tokens: 8, stream: false });
+  assert.equal(calls[0].init.redirect, "manual");
+  assert.equal(result.keepaliveInfo.nextAt, now + 2 * hour);
+  assert.ok(!JSON.stringify(result).includes("synthetic-model-secret"));
+});
+test("empty history waits a full idle period and retained success prevents repeats while logs lag", async () => {
+  const now = Date.now(), channel = makeChannel(); let calls = 0;
+  const queryUsage = async () => ({ ok: true, usageInfo: { status: "empty", checkedAt: now } });
+  const request = async () => { calls++; return completion(); };
+  const first = await runKeepaliveAttempt(channel, { now, queryUsage, request });
+  assert.equal(first.skipped, true); assert.equal(first.keepaliveInfo.idleSinceAt, now);
+  channel.keepaliveInfo = { ...first.keepaliveInfo, idleSinceAt: now - 3 * hour };
+  assert.equal((await runKeepaliveAttempt(channel, { now, queryUsage, request })).skipped, false);
+  channel.keepaliveInfo.lastSuccessAt = now - hour;
+  assert.equal((await runKeepaliveAttempt(channel, { now, queryUsage, request })).skipped, true);
+  assert.equal(calls, 1);
+});
+test("failed/unavailable log queries never call model; failed/invalid completions cool down without retry", async () => {
+  const now = Date.now(), channel = makeChannel(); let calls = 0;
+  const request = async () => { calls++; throw new Error("synthetic-model-secret"); };
+  for (const input of [null, { ok: false }, { ok: true, usageInfo: { status: "failed", checkedAt: now } }]) {
+    assert.equal((await runKeepaliveAttempt(channel, { now, queryUsage: async () => input, request })).ok, false);
+  }
+  assert.equal(calls, 0);
+  const failed = await runKeepaliveAttempt(channel, { now, queryUsage: async () => usage(now), request });
+  assert.equal(calls, 1); assert.equal(failed.keepaliveInfo.nextAt, now + hour);
+  assert.ok(!JSON.stringify(failed).includes("synthetic-model-secret"));
+  assert.equal((await runKeepaliveAttempt(channel, { now, queryUsage: async () => usage(now), request: async () => Response.json({ choices: [{}] }) })).ok, false);
+});
+test("real Sub2API log parser accepts ISO timestamps, works with tracking off, and preserves transport", async () => {
+  const now = Date.now(), paths = [];
+  globalThis.fetch = async () => assert.fail("fixed proxy must not become direct");
+  const channel = makeChannel(); channel.options.proxyUrl = "http://proxy.test:8080";
+  const active = withChannelTransport(channel, async (url, init) => {
+    const path = new URL(url).pathname; paths.push(path);
+    if (path === "/api/v1/auth/me") return Response.json({ code: 0, data: { id: 1, email: "fixture@example.test", balance: 2 } });
+    if (path === "/api/v1/usage") return Response.json({ code: 0, data: { items: [{ created_at: new Date(now - 3 * hour).toISOString() }] } });
+    assert.equal(path, "/v1/chat/completions"); assert.equal(init.headers.Authorization, "Bearer synthetic-model-secret"); return completion();
+  });
+  assert.equal((await executeKeepaliveAttempt(active)).ok, true);
+  assert.deepEqual(paths, ["/api/v1/auth/me", "/api/v1/usage", "/v1/chat/completions"]);
+});
+test("durable reservations and claims are exclusive even if KV display state is lost", async () => {
+  const env = makeEnv(), original = env.CHECKIN_KV.read("channels");
+  const reservations = await Promise.all([reserve(env), reserve(env)]);
+  assert.equal(reservations.filter(r => r.accepted).length, 1);
+  const { context } = reservations.find(r => r.accepted);
+  await env.CHECKIN_KV.put("channels", JSON.stringify(original));
+  const claims = await Promise.all([claim(env, context), claim(env, context)]);
+  assert.equal(claims.filter(r => r.accepted).length, 1);
+  assert.equal((await reserve(env)).accepted, false);
+});
+test("callbacks preserve check-in history and rotated tokens, reject duplicates and stale configurations", async () => {
+  const channel = makeChannel(); channel.lastResult = { ok: true, action: "checkin", at: Date.now(), summary: "confirmed" };
+  const env = makeEnv(channel), { context } = await reserve(env); await claim(env, context);
+  const now = Date.now(), result = { ok: true, tokens: { accessToken: "rotated-dashboard", refreshToken: "rotated-refresh" },
+    usageInfo: usage(now).usageInfo, keepaliveInfo: { status: "succeeded", lastAttemptAt: now, lastSuccessAt: now, nextAt: now + 2 * hour } };
+  assert.equal((await complete(env, context, result)).accepted, true);
+  const saved = env.CHECKIN_KV.read("channels")[0];
+  assert.deepEqual(saved.lastResult, channel.lastResult); assert.equal(saved.auth.accessToken, "rotated-dashboard");
+  assert.equal((await complete(env, context, result)).accepted, false);
+  assert.equal((await reserve(env)).accepted, false);
+  const other = makeEnv(), old = (await reserve(other)).context; await claim(other, old);
+  const changed = other.CHECKIN_KV.read("channels"); changed[0].options.keepaliveMessage = "changed";
+  await other.CHECKIN_KV.put("channels", JSON.stringify(changed));
+  assert.equal((await complete(other, old, result)).accepted, false);
+  assert.equal(other.CHECKIN_KV.read("channels")[0].auth.accessToken, "dashboard-token");
+});
+test("expired queued/executing tasks recover but old claims cannot execute", async () => {
+  const env = makeEnv(), originalNow = Date.now, start = Date.now();
+  try {
+    Date.now = () => start;
+    const first = (await reserve(env)).context;
+    Date.now = () => start + 31 * 60000;
+    assert.equal((await claim(env, first)).accepted, false);
+    const second = (await reserve(env)).context; assert.notEqual(first.attemptId, second.attemptId);
+    await claim(env, second);
+    Date.now = () => start + 92 * 60000;
+    const third = (await reserve(env)).context; assert.notEqual(second.attemptId, third.attemptId);
+    assert.equal((await claim(env, second)).accepted, false);
+  } finally { Date.now = originalNow; }
+});
+test("GHA scheduling sends no credentials; authenticated task/result loop is idempotent and silent", async () => {
+  const channel = makeChannel(); channel.options.runner = "gha_api";
+  const env = makeEnv(channel), events = []; let executed = 0;
+  globalThis.fetch = async () => assert.fail("no live requests or notifications");
+  await runKeepaliveCron(env, { dispatch: async attempts => events.push(attempts) });
+  assert.equal(events.length, 1); assert.ok(!JSON.stringify(events).includes("synthetic-model-secret"));
+  const request = (url, init) => worker.fetch(new Request(url, init), env);
+  for (const endpoint of ["task", "result"]) {
+    assert.equal((await request(`https://hub.test/api/keepalive/${endpoint}`, { method: "POST", body: "{}" })).status, 401);
+  }
+  const execute = async () => { executed++; return keepaliveFailure(Date.now(), "request_failed"); };
+  const results = await runKeepaliveTasks(events[0], { hub: "https://hub.test", secret: env.CRON_SECRET, request, execute });
+  assert.equal(results[0].accepted, true);
+  assert.ok(!JSON.stringify(results).includes("synthetic-model-secret"));
+  await runKeepaliveTasks(events[0], { hub: "https://hub.test", secret: env.CRON_SECRET, request, execute });
+  assert.equal(executed, 1); assert.equal(env.CHECKIN_KV.read("channels")[0].lastResult, undefined);
+});
+test("cron only dispatches the keepalive workflow; disabled channels cause no network activity", async () => {
+  const channel = makeChannel(); channel.options.runner = "gha_api";
+  const env = { ...makeEnv(channel), GH_TOKEN: "fake-gh", GH_REPO: "owner/repo" };
+  let event;
+  globalThis.fetch = async (url, init) => { assert.ok(String(url).includes("api.github.com")); event = JSON.parse(init.body); return new Response(null, { status: 204 }); };
+  const waits = []; await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now() }, env, { waitUntil: p => waits.push(p) }); await Promise.all(waits);
+  assert.equal(event.event_type, "keepalive-run"); assert.equal(event.client_payload.task, "keepalive");
+  assert.deepEqual(event.client_payload.runners, ["gha_api"]); assert.ok(!JSON.stringify(event).includes("synthetic-model-secret"));
+  channel.options.apiKeepalive = false;
+  assert.deepEqual((await runKeepaliveCron(makeEnv(channel))).results, []);
+});
+test("Sub2API refresh-only bootstrap and token login retain newest rotating credentials", async () => {
+  const channel = makeChannel({ auth: { refreshToken: "old-refresh" } }), calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push(new URL(url).pathname);
+    if (calls.at(-1) === "/api/v1/auth/refresh") return Response.json({ code: 0, data: { access_token: "new-access", refresh_token: "new-refresh" } });
+    assert.equal(init.headers.Authorization, "Bearer new-access"); return Response.json({ code: 0, data: { id: 1, balance: 1 } });
+  };
+  const result = await sub2apiAdapter.login(channel);
+  assert.equal(result.ok, true); assert.equal(result.tokens.accessToken, "new-access"); assert.equal(result.tokens.refreshToken, "new-refresh");
+  assert.deepEqual(calls, ["/api/v1/auth/refresh", "/api/v1/auth/me"]);
+  const adapter = { ...sub2apiAdapter, ensureToken: async () => ({ ok: true, accessToken: "old" }),
+    refresh: async () => ({ ok: true, tokens: { accessToken: "generation-1", refreshToken: "refresh-1" } }) };
+  let tries = 0;
+  const nested = await adapter.withAuthRetry(makeChannel({ auth: { refreshToken: "refresh" } }), async () => ++tries === 1
+    ? { ok: false, httpStatus: 401, message: "unauthorized" }
+    : { ok: true, tokens: { accessToken: "generation-2", refreshToken: "refresh-2" } });
+  assert.equal(nested.tokens.accessToken, "generation-2"); assert.equal(nested.tokens.refreshToken, "refresh-2");
+});
+
+test("round-robin due ordering prevents short idle thresholds starving other channels", async () => {
+  const first = makeChannel(); first.options.runner = "gha_api";
+  first.keepaliveInfo = { status: "idle", lastAttemptAt: Date.now() - 1000, nextAt: Date.now() - 1 };
+  const second = { ...makeChannel(), id: "second", name: "second" }; second.options.runner = "gha_api";
+  const env = makeEnv(first); await env.CHECKIN_KV.put("channels", JSON.stringify([first, second]));
+  let dispatched;
+  await runKeepaliveCron(env, { dispatch: async contexts => { dispatched = contexts; } });
+  assert.equal(dispatched[0].name, "second");
+});
+
+test("redirect responses fail without following or repeating the model request", async () => {
+  const now = Date.now(); let calls = 0;
+  const result = await runKeepaliveAttempt(makeChannel(), { now, queryUsage: async () => usage(now), request: async (_channel, _url, init) => {
+    calls++; assert.equal(init.redirect, "manual"); return new Response(null, { status: 302, headers: { Location: "https://other.test/" } });
+  } });
+  assert.equal(result.ok, false); assert.equal(calls, 1); assert.equal(result.keepaliveInfo.httpStatus, 302);
+});

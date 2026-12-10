@@ -22,6 +22,13 @@
 
 脚本只自动采用同一 `user` 对象内兼容的 `token` / `access_token`，不再自动拼接未经核实的顶层 `token` / `access_token`。定制站若使用其他键，可手填或补充该站源码证据后适配。
 
+## 个人管理访问令牌与甘霖
+
+- [新版管理认证](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/middleware/auth.go) 将 dashboard JWT 和个人访问令牌分开解析；PAT 校验自身有效期和 scope，不依赖浏览器续期 Cookie。会话管理和令牌管理等部分接口要求真实 dashboard session。
+- [路由权限表](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/middleware/access_token_routes.go)：`GET /api/user/self` → `profile:read`，`GET /api/user/checkin` → `wallet:read`，`POST /api/user/checkin` → `wallet:write`，`GET /api/log/self` → `usage:read`。权限表未声明的路由默认拒绝 scoped PAT；查询余额成功不能证明签到或日志权限。
+- 本次重新读取甘霖公开首页与 [公开前端](http://202.140.142.197:3000/static/js/index.04cfd24428.js)，确认首页为 New API，前端包含 `/api/user/auth/refresh`、`X-Auth-Session`、内存 access token 及令牌名称/过期时间校验。只读取公开代码，没有调用创建令牌接口、没有使用真实凭据测试 PAT，不能据此保证该部署与上游权限表完全一致。
+- 甘霖与 FreeGG 均呈现新版会话机制。FreeGG 的每日补贴业务与甘霖手动签到不同，业务差异不能解释或修复刷新 Cookie 失效。401 `AUTH_UNAUTHORIZED` 只证明该次刷新凭据被拒，具体撤销原因需站点审计日志确认。
+
 ## 部署站点公开前端
 
 - **AgentRouter**：[index-CSgceqDE.js](https://agentrouter.org/assets/index-CSgceqDE.js)。已看到 `localStorage.user` 保存与 `user.id` 读取、登录后写入用户对象的流程。SHA-256：`3b1e256235039ccfb586abedb7df12461db94591c8a55b89dac48f9cdcc96ce2`。签到重新登录仍需账号密码，源码不会包含用户密码。

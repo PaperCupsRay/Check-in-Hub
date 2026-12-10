@@ -526,7 +526,7 @@ export const sub2apiAdapter = {
 
   async login(channel) {
     const auth = pickAuth(channel);
-    if (auth.accessToken && !auth.password) {
+    if ((auth.accessToken || auth.refreshToken) && !auth.password) {
       const me = await this.me({ ...channel, auth: { ...channel.auth, accessToken: auth.accessToken } });
       return {
         ok: me.ok,
@@ -534,6 +534,7 @@ export const sub2apiAdapter = {
         tokens: {
           accessToken: auth.accessToken,
           refreshToken: auth.refreshToken || "",
+          ...(me.tokens || {}),
         },
         user: me.user,
         raw: me.raw,
@@ -606,6 +607,11 @@ export const sub2apiAdapter = {
     if (auth.accessToken) {
       return { ok: true, accessToken: auth.accessToken, refreshed: false, tokens: null };
     }
+    if (auth.refreshToken) {
+      const refreshed = await this.refresh(channel);
+      if (refreshed.ok) return { ...refreshed, accessToken: refreshed.tokens.accessToken, refreshed: true, authVia: "refresh" };
+      if (!auth.email || !auth.password) return refreshed;
+    }
     const login = await this.login(channel);
     if (!login.ok) return login;
     return {
@@ -641,7 +647,7 @@ export const sub2apiAdapter = {
       );
     }
 
-    let result = await runner(ensured.accessToken, ensured.refreshed ? "login" : "token");
+    let result = await runner(ensured.accessToken, ensured.authVia || (ensured.refreshed ? "login" : "token"));
     // 只有失败的结果才谈得上「鉴权失效」。成功结果一律不重试：否则成功文案里出现
     // 「登录」「token」等字样（如「登录后签到：…」）会被误判成 401，触发第二次
     // POST /api/v1/check-in —— 重复签到请求，且第二次通常报「今日已签到」覆盖真实奖励。
@@ -694,7 +700,7 @@ export const sub2apiAdapter = {
     }
     if (nextToken) {
       result = await runner(nextToken, retryVia);
-      result.tokens = tokens;
+      result.tokens = { ...tokens, ...(result.tokens || {}) };
       // 新 token 仍被拒：说明问题不在 token，别让日志看着像「回退没跑」
       if (!result.ok) {
         result.message = `${result.message || "失败"}（已用${

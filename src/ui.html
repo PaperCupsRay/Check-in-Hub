@@ -1053,7 +1053,9 @@
         delete merged.lastCheckinAttempt;
         delete merged.lastResult;
         delete merged.usageInfo;
+        delete merged.keepaliveInfo;
       }
+      if (["apiKeepalive", "keepaliveModel", "keepaliveIdleHours", "keepaliveMessage", "runner", "proxyUrl"].some(key => merged.options?.[key] !== prev.options?.[key])) delete merged.keepaliveInfo;
       return merged;
     }
 
@@ -1313,6 +1315,31 @@
       });
     }
 
+
+    function keepaliveMarkup(ch) {
+      if (!keepaliveHelpers.enabled(ch)) return "";
+      return `<div class="hint keepalive-info" title="该调用可能产生模型费用；API Key 不会显示">${escapeHtml(keepaliveHelpers.describe(ch))}</div>`;
+    }
+
+    function setKeepaliveEnabled(id, enabled) {
+      const idx = channels.findIndex(ch => ch.id === id);
+      if (idx < 0 || !keepaliveHelpers.supports(channels[idx].type)) return;
+      const channel = channels[idx];
+      const options = { ...(channel.options || {}) };
+      if (enabled) options.apiKeepalive = "true";
+      else delete options.apiKeepalive;
+      const candidate = { ...channel, options };
+      if (enabled && keepaliveHelpers.configError(candidate)) {
+        showToast("请先编辑保活配置", keepaliveHelpers.describe(candidate), "warn");
+        renderList();
+        return;
+      }
+      channels[idx] = candidate;
+      delete channels[idx].keepaliveInfo;
+      saveChannels({ immediateKv: true });
+      log(`${channel.name} → API 保活${enabled ? "已开启" : "已关闭"}${enabled ? "（将产生模型调用费用）" : ""}`, "info");
+      showToast(enabled ? "已开启 API 保活" : "已关闭 API 保活", channel.name, enabled ? "warn" : "info");
+    }
     function setUsageTracking(id, enabled) {
       const idx = channels.findIndex(ch => ch.id === id);
       if (idx < 0 || !usageHelpers.supports(channels[idx].type)) return;
@@ -1571,6 +1598,7 @@
                 <div class="meta">${escapeHtml(a?.name || ch.type)} · ${escapeHtml(ch.baseUrl)}</div>
                 ${quotaBlock}
                 ${usageMarkup(ch)}
+                ${keepaliveMarkup(ch)}
                 <div class="tags">${tag}</div>
                 ${detail}
               </div>
@@ -1591,6 +1619,10 @@
                 </label>`
                     : ""
                 }
+                ${keepaliveHelpers.supports(ch.type) ? `<label title="按设定的空闲时间发送一次配置消息，可能产生模型调用费用">
+                  <input type="checkbox" data-keepalive-toggle ${keepaliveHelpers.enabled(ch) ? "checked" : ""} />
+                  API 保活
+                </label>` : ""}
               </div>
             </div>
             <div class="actions">
@@ -2242,6 +2274,7 @@
       const ch = readForm();
       if (!ch.baseUrl) return showToast("请填写站点 Base URL", "", "warn");
       if (!/^https?:\/\//i.test(ch.baseUrl)) return showToast("Base URL 格式不正确", "需要以 http(s):// 开头", "warn");
+      if (keepaliveHelpers.enabled(ch) && keepaliveHelpers.configError(ch)) return showToast("保活配置不完整", keepaliveHelpers.describe(ch), "warn");
       const idx = channels.findIndex((c) => c.id === ch.id);
       if (idx >= 0) {
         const prev = channels[idx];
@@ -2322,6 +2355,8 @@
       const lotteryInput = ev.target.closest("input[data-lottery-toggle]");
       const usageInput = ev.target.closest("input[data-usage-toggle]");
       if (usageInput) { setUsageTracking(id, usageInput.checked); return; }
+      const keepaliveInput = ev.target.closest("input[data-keepalive-toggle]");
+      if (keepaliveInput) { setKeepaliveEnabled(id, keepaliveInput.checked); return; }
       if (enableInput) {
         channels[idx] = { ...channels[idx], enabled: !!enableInput.checked };
         saveChannels({ immediateKv: true });
