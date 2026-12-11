@@ -1,6 +1,6 @@
 {
   "name": "checkin-hub",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "private": true,
   "description": "Multi-channel auto check-in hub for Sub2API / NewAPI sites, deployable on Cloudflare Workers",
   "scripts": {
@@ -8,8 +8,8 @@
     "deploy": "wrangler deploy",
     "tail": "wrangler tail",
     "test": "node scripts/test-auth-fallback.mjs && npm run test:newapi && npm run test:retry && npm run test:agentrouter && npm run test:shared && node scripts/test-forum-adapters.mjs && node scripts/test-onyxaxis.mjs && npm run test:oneimg && node scripts/test-lottery.mjs && python scripts/test-captcha.py && python scripts/test-human-verify.py && node scripts/test-proxy.mjs && node scripts/test-proxy-ui.mjs && node scripts/test-worker-routes.mjs && node scripts/test-tg.mjs && npm run test:userscript",
-    "test:shared": "node scripts/test-shared-modules.mjs && node scripts/test-channel-proxy.mjs && node scripts/test-secret-ui.mjs && node scripts/test-usage.mjs && node scripts/test-keepalive.mjs",
-    "test:keepalive": "node scripts/test-keepalive.mjs",
+    "test:shared": "node scripts/test-shared-modules.mjs && node scripts/test-channel-proxy.mjs && node scripts/test-secret-ui.mjs && node scripts/test-usage.mjs && npm run test:keepalive",
+    "test:keepalive": "node scripts/test-keepalive.mjs && node scripts/test-keepalive-stream.mjs && node scripts/test-keepalive-proxy-stream.mjs",
     "test:agentrouter": "node scripts/test-agentrouter.mjs",
     "test:errors": "node scripts/test-checkin-errors.mjs && node scripts/test-deferred-retry.mjs",
     "test:newapi": "node scripts/test-newapi-modern.mjs && node scripts/test-newapi-ui-failure.mjs && node scripts/test-newapi-direct-first.mjs && python scripts/test-newapi-direct-first.py",

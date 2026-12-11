@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import { executeKeepaliveAttempt } from "../src/keepalive-runner.js";
 import { KEEPALIVE_MODEL_TIMEOUT_MS } from "../src/keepalive.js";
+import { KEEPALIVE_STREAM_IDLE_TIMEOUT_MS } from "../src/keepalive-diagnostics.js";
 import { withFixedProxyTransport } from "./channel-proxy.mjs";
 
 /** Each task is durably claimed before credentials are returned; a retried job cannot call twice. */
@@ -19,7 +20,9 @@ export async function runKeepaliveTasks(attempts, { hub, secret, request = fetch
   for (const context of attempts) {
     const claimed = await send("task", { context });
     if (!claimed.accepted) { results.push({ name: context.name, ignored: true }); continue; }
-    const result = await execute(withFixedProxyTransport(claimed.channel, { timeoutMs: KEEPALIVE_MODEL_TIMEOUT_MS }), { manual: claimed.context?.manual === true });
+    const result = await execute(withFixedProxyTransport(claimed.channel, {
+      timeoutMs: KEEPALIVE_MODEL_TIMEOUT_MS, idleTimeoutMs: KEEPALIVE_STREAM_IDLE_TIMEOUT_MS, stream: true,
+    }), { manual: claimed.context?.manual === true });
     const saved = await send("result", { context, result });
     results.push({ name: context.name, ok: !!result.ok, skipped: !!result.skipped, accepted: !!saved.accepted,
       status: result.keepaliveInfo?.status, reason: result.keepaliveInfo?.reason || null });

@@ -96,7 +96,7 @@ test("real Sub2API log parser accepts ISO timestamps, works with tracking off, a
   assert.deepEqual(paths, ["/api/v1/auth/me", "/api/v1/usage", "/v1/chat/completions"]);
 });
 
-test("model discovery and slow SSE share a 60-second deadline; log queries still stop at 15 seconds", async t => {
+test("model discovery and long SSE share a bounded deadline; log queries still stop at 15 seconds", async t => {
   let elapsed = 0, modelCalls = 0;
   const deadlines = [];
   t.mock.method(AbortSignal, "timeout", ms => {
@@ -121,15 +121,16 @@ test("model discovery and slow SSE share a 60-second deadline; log queries still
       return Response.json({ error: { code: "chat_completions_disabled" } }, { status: 400 });
     }
     assert.equal(path, "/v1/responses"); modelCalls++;
+    let chunk = 0;
     const body = new ReadableStream({ pull(controller) {
-      advance(20000); init.signal.throwIfAborted();
-      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "response.completed", response: { object: "response", id: "slow-fixture", status: "completed", output: [] } })}\n\n`));
-      controller.close();
+      advance(40000); init.signal.throwIfAborted();
+      controller.enqueue(new TextEncoder().encode(chunk++ < 2 ? ': keepalive\n\n' : `data: ${JSON.stringify({ type: "response.completed", response: { object: "response", id: "slow-fixture", status: "completed", output: [] } })}\n\n`));
+      if (chunk === 3) controller.close();
     } });
     return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
   };
   assert.equal((await executeKeepaliveAttempt(makeChannel())).ok, true);
-  assert.equal(modelCalls, 1); assert.equal(elapsed, 25000);
+  assert.equal(modelCalls, 1); assert.equal(elapsed, 125000);
   slowLogs = true;
   const failed = await executeKeepaliveAttempt(makeChannel());
   assert.equal(failed.ok, false); assert.equal(failed.keepaliveInfo.reason, "usage_query_failed");

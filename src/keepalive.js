@@ -8,7 +8,7 @@ export const KEEPALIVE_CRON = "*/5 * * * *";
 export const KEEPALIVE_RETRY_MS = 5 * 60_000;
 export const KEEPALIVE_PENDING_MS = 30 * 60_000;
 export const KEEPALIVE_REQUEST_COOLDOWN_MS = 60 * 60_000;
-export const KEEPALIVE_MODEL_TIMEOUT_MS = 60_000;
+export const KEEPALIVE_MODEL_TIMEOUT_MS = 10 * 60_000;
 const PROTOCOLS = ["chat", "responses"];
 
 /** Self-contained settings validation and status labels, also embedded in the panel. */
@@ -146,7 +146,7 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
       const response = await request(active, modelEndpoint(channel, protocol), { method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${settings.apiKey}` },
         body: JSON.stringify(body), redirect: "manual", signal });
-      const { payload, errorResponse } = await readKeepaliveModelResponse(response, active, { responsesStream: protocol === "responses" });
+      const { payload, errorResponse, streamFailure } = await readKeepaliveModelResponse(response, active, { responsesStream: protocol === "responses", signal });
       // This code explicitly rejects the route before inference. Other failures never cause another call.
       if (attempt === 0 && settings.protocol === "auto" && protocol === "chat" && response.status === 400 &&
           payload?.error?.code === "chat_completions_disabled") {
@@ -158,7 +158,8 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
           .find(value => typeof value === "string" && value.trim());
         return keepaliveFailure(now, "request_failed", { usageInfo, tokens, httpStatus: response.status, modelRequested: true,
           apiProtocol: protocol, errorResponse, errorMessage: safeKeepaliveError(detail, channel) || (response.status >= 500
-            ? "站点或模型上游网关异常；执行结果不确定，请先查调用后再试" : response.ok ? "接口未返回有效的模型完成结果" : "") });
+            ? "站点或模型上游网关异常；执行结果不确定，请先查调用后再试" : streamFailure
+              ? "已收到 HTTP 响应，但模型流未正常完成；执行结果不确定，请先查调用再试" : response.ok ? "接口未返回有效的模型完成结果" : "") });
       }
       const completedAt = Math.max(now, clock());
       return { ok: true, skipped: false, usageInfo: { status: "ready", lastUsedAt: completedAt, checkedAt: completedAt },

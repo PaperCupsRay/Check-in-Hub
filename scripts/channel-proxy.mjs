@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { gunzipSync, inflateSync, brotliDecompressSync } from "node:zlib";
 import { normalizeProxy } from "../src/proxy.js";
 import { fixedProxyUrl, withChannelTransport } from "../src/channel-transport.js";
+import { executeStreamingProxy } from "./channel-proxy-stream.mjs";
 
 const MAX_BYTES = 4 * 1024 * 1024;
 
@@ -50,12 +51,13 @@ function parseResponse(output, method) {
   }
 }
 
-export function createFixedProxyFetch(proxyUrl, { exec = executeCurl, timeoutMs = 15000 } = {}) {
+export function createFixedProxyFetch(proxyUrl, { exec = executeCurl, timeoutMs = 15000, idleTimeoutMs = 0, stream = false } = {}) {
   const proxy = normalizeProxy(proxyUrl);
   if (!proxy) throw new Error("固定代理地址格式不合法，已阻止直连");
   // Resolve SOCKS destination names at the proxy, matching the browser route.
   const url = proxy.url.replace(/^socks5:/, "socks5h:").replace(/^socks4:/, "socks4a:");
-  const duration = Math.min(60000, Math.max(1, Number(timeoutMs) || 15000));
+  const duration = Math.min(stream ? 600000 : 60000, Math.max(1, Number(timeoutMs) || 15000));
+  const idleDuration = Math.min(duration, Math.max(0, Number(idleTimeoutMs) || 0));
   return async (input, init = {}) => {
     let target = targetUrl(input), method = String(init.method || "GET").toUpperCase(), body = init.body;
     const headers = new Headers(init.headers);
@@ -72,26 +74,32 @@ export function createFixedProxyFetch(proxyUrl, { exec = executeCurl, timeoutMs 
       const args = ["--disable", "--silent", "--show-error", "--include", "--suppress-connect-headers",
         "--proxy", url, "--noproxy", "", "--proto", "=http,https", "--request", method,
         "--connect-timeout", String(Math.min(10, duration / 1000)), "--max-time", String(duration / 1000),
+        ...(!stream && idleDuration > 0 ? ["--speed-limit", "1", "--speed-time", String(Math.max(1, Math.floor(idleDuration / 1000)))] : []),
         "--max-filesize", String(MAX_BYTES)];
       if (method === "HEAD") args.push("--head");
       for (const [name, value] of headers) args.push("--header", `${name}: ${value}`);
       if (body != null) args.push("--data-binary", "@-");
       args.push("--url", target.href);
-      let output;
-      try {
-        output = await exec(args, { input: body ?? undefined, encoding: "buffer", maxBuffer: MAX_BYTES + 65536,
-          timeout: duration + 1000, signal: init.signal, windowsHide: true });
-      } catch (error) {
-        if (init.signal?.aborted) throw init.signal.reason;
-        // execFile errors include the command and credentials. Return only a numeric exit code.
-        const code = /^\d{1,3}$/.test(String(error.code)) ? `curl ${Number(error.code)}` : "curl 启动或传输失败";
-        throw new Error(`固定代理请求失败（${code}），已阻止直连`);
-      }
       let response;
-      try { response = parseResponse(output, method); }
-      catch { throw new Error("固定代理返回了无效或过大的 HTTP 响应"); }
+      if (stream) {
+        response = await executeStreamingProxy(args, { input: body, method, signal: init.signal,
+          timeoutMs: duration, idleTimeoutMs: idleDuration });
+      } else {
+        let output;
+        try {
+          output = await exec(args, { input: body ?? undefined, encoding: "buffer", maxBuffer: MAX_BYTES + 65536,
+            timeout: duration + 1000, signal: init.signal, windowsHide: true });
+        } catch (error) {
+          if (init.signal?.aborted) throw init.signal.reason;
+          const code = /^\d{1,3}$/.test(String(error.code)) ? `curl ${Number(error.code)}` : "curl 启动或传输失败";
+          throw new Error(`固定代理请求失败（${code}），已阻止直连`);
+        }
+        try { response = parseResponse(output, method); }
+        catch { throw new Error("固定代理返回了无效或过大的 HTTP 响应"); }
+      }
       Object.defineProperty(response, "url", { value: target.href });
       if (![301, 302, 303, 307, 308].includes(response.status) || !response.headers.has("location") || init.redirect === "manual") return response;
+      if (stream) void response.body?.cancel().catch(() => {});
       if (init.redirect === "error" || redirects >= 10) throw new Error("固定代理请求重定向被拒绝或次数过多");
       const next = targetUrl(response.headers.get("location"), target);
       if (next.origin !== target.origin) for (const name of ["authorization", "cookie", "proxy-authorization", "host"]) headers.delete(name);
@@ -105,7 +113,7 @@ export function createFixedProxyFetch(proxyUrl, { exec = executeCurl, timeoutMs 
   };
 }
 
-export function withFixedProxyTransport(channel, { timeoutMs = 15000 } = {}) {
+export function withFixedProxyTransport(channel, { timeoutMs = 15000, idleTimeoutMs = 0, stream = false } = {}) {
   const proxy = fixedProxyUrl(channel);
-  return proxy ? withChannelTransport(channel, createFixedProxyFetch(proxy, { timeoutMs })) : channel;
+  return proxy ? withChannelTransport(channel, createFixedProxyFetch(proxy, { timeoutMs, idleTimeoutMs, stream })) : channel;
 }
