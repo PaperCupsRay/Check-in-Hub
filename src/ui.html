@@ -1059,7 +1059,7 @@
         delete merged.usageInfo;
         delete merged.keepaliveInfo;
       }
-      if (["apiKeepalive", "keepaliveModel", "keepaliveProtocol", "keepaliveIdleHours", "keepaliveMessage", "runner", "proxyUrl"].some(key => merged.options?.[key] !== prev.options?.[key])) delete merged.keepaliveInfo;
+      if (["apiKeepalive", "keepaliveModel", "keepaliveProtocol", "keepaliveReasoningEffort", "keepaliveMaxOutputTokens", "keepaliveIdleHours", "keepaliveMessage", "runner", "proxyUrl"].some(key => merged.options?.[key] !== prev.options?.[key])) delete merged.keepaliveInfo;
       return merged;
     }
 

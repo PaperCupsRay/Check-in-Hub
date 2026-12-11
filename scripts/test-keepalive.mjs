@@ -481,3 +481,131 @@ test("raw error markup escapes HTML and keeps a keyboard-operable persistent dis
   assert.match(output, /<details class="keepalive-error"><summary>原始报错（已脱敏）<\/summary>/);
   assert.match(output, /tabindex="0"/); assert.match(output, /&lt;script&gt;/); assert.ok(!output.includes('<script>'));
 });
+
+test("optional reasoning settings omit provider parameters and preserve legacy budgets", async () => {
+  for (const protocol of ["chat", "responses"]) for (const empty of [undefined, "", null]) {
+    const channel = makeChannel();
+    Object.assign(channel.options, { keepaliveProtocol: protocol, keepaliveReasoningEffort: empty, keepaliveMaxOutputTokens: empty });
+    let body;
+    const result = await runKeepaliveAttempt(channel, { manual: true, request: async (_active, _url, init) => {
+      body = JSON.parse(init.body); return protocol === "chat" ? completion() : Response.json(responseResult());
+    } });
+    assert.equal(result.ok, true);
+    for (const key of ["reasoning", "reasoning_effort", "max_completion_tokens"]) assert.ok(!(key in body));
+    assert.equal(body[protocol === "chat" ? "max_tokens" : "max_output_tokens"], protocol === "chat" ? 8 : 16);
+  }
+});
+
+test("reasoning efforts and shared output budgets map to each protocol in manual and automatic calls", async () => {
+  const now = Date.now();
+  for (const manual of [false, true]) for (const protocol of ["chat", "responses"])
+    for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+      const channel = makeChannel();
+      Object.assign(channel.options, { keepaliveProtocol: protocol, keepaliveReasoningEffort: effort, keepaliveMaxOutputTokens: "1024" });
+      const result = await runKeepaliveAttempt(channel, { manual, now, queryUsage: async () => usage(now),
+        request: async (_active, _url, init) => {
+          const body = JSON.parse(init.body);
+          assert.equal(body[protocol === "chat" ? "max_completion_tokens" : "max_output_tokens"], 1024);
+          assert.ok(!("max_tokens" in body));
+          if (protocol === "chat") { assert.equal(body.reasoning_effort, effort); assert.ok(!("reasoning" in body)); }
+          else { assert.deepEqual(body.reasoning, { effort }); assert.ok(!("reasoning_effort" in body)); }
+          return protocol === "chat" ? completion() : Response.json(responseResult());
+        } });
+      assert.equal(result.ok, true);
+    }
+});
+
+test("custom budgets work without effort and choosing effort alone never increases the default budget", async () => {
+  for (const protocol of ["chat", "responses"]) for (const budget of [16, "1024", 32768, undefined]) {
+    const channel = makeChannel();
+    Object.assign(channel.options, { keepaliveProtocol: protocol, keepaliveMaxOutputTokens: budget,
+      ...(budget === undefined ? { keepaliveReasoningEffort: "low" } : {}) });
+    let body;
+    const result = await runKeepaliveAttempt(channel, { manual: true, request: async (_active, _url, init) => {
+      body = JSON.parse(init.body); return protocol === "chat" ? completion() : Response.json(responseResult());
+    } });
+    assert.equal(result.ok, true);
+    assert.equal(body[protocol === "chat" ? "max_completion_tokens" : "max_output_tokens"], budget === undefined ? protocol === "chat" ? 8 : 16 : Number(budget));
+    if (budget !== undefined) { assert.ok(!("reasoning" in body)); assert.ok(!("reasoning_effort" in body)); }
+  }
+});
+
+test("invalid reasoning settings are blocked before logs or inference and panel helper remains self-contained", async () => {
+  const { createKeepaliveHelpers } = await import("../src/keepalive.js");
+  const panel = vm.runInNewContext(`(${createKeepaliveHelpers.toString()})()`, { URL });
+  assert.equal(panel.configError(makeChannel()), "");
+  for (const [key, reason, values] of [
+    ["keepaliveReasoningEffort", "invalid_reasoning_effort", ["auto", "HIGH", false, {}, ["low"]]],
+    ["keepaliveMaxOutputTokens", "invalid_output_tokens", [0, 8, 15, 32769, 16.5, "16.5", "1e3", " ", true, [], {}, Infinity]],
+  ]) for (const value of values) for (const manual of [false, true]) {
+    const channel = makeChannel(); channel.options[key] = value;
+    assert.equal(panel.configError(channel, { manual }), reason);
+    assert.match(panel.describe(channel), /思考强度|Token 上限/);
+    const result = await runKeepaliveAttempt(channel, { manual,
+      queryUsage: async () => assert.fail("invalid settings must not query usage"),
+      request: async () => assert.fail("invalid settings must not call a model") });
+    assert.equal(result.keepaliveInfo.reason, reason);
+    assert.equal(normalizeKeepaliveInfo(result.keepaliveInfo).reason, reason);
+  }
+});
+
+test("safe protocol discovery carries reasoning and budget; unsupported effort never triggers a retry", async () => {
+  const channel = makeChannel(), calls = [];
+  Object.assign(channel.options, { keepaliveReasoningEffort: "high", keepaliveMaxOutputTokens: 2048 });
+  const request = async (_active, url, init) => {
+    const body = JSON.parse(init.body); calls.push(body);
+    return url.endsWith("/chat/completions") ? Response.json({ error: { code: "chat_completions_disabled" } }, { status: 400 }) : Response.json(responseResult());
+  };
+  const result = await runKeepaliveAttempt(channel, { manual: true, request });
+  assert.equal(result.ok, true); assert.equal(calls.length, 2);
+  assert.equal(calls[0].reasoning_effort, "high"); assert.equal(calls[0].max_completion_tokens, 2048);
+  assert.deepEqual(calls[1].reasoning, { effort: "high" }); assert.equal(calls[1].max_output_tokens, 2048);
+  channel.keepaliveInfo = result.keepaliveInfo; calls.length = 0;
+  assert.equal((await runKeepaliveAttempt(channel, { manual: true, request })).ok, true); assert.equal(calls.length, 1);
+  let rejectedCalls = 0;
+  const rejected = await runKeepaliveAttempt(channel, { manual: true, request: async () => {
+    rejectedCalls++; return Response.json({ error: { code: "unsupported_parameter", message: "reasoning effort is unsupported" } }, { status: 400 });
+  } });
+  assert.equal(rejected.ok, false); assert.equal(rejectedCalls, 1);
+  assert.match(rejected.keepaliveInfo.errorMessage, /reasoning effort is unsupported/);
+});
+
+test("changing reasoning or budget invalidates queued claims and executing callbacks", async () => {
+  for (const [key, value] of [["keepaliveReasoningEffort", "medium"], ["keepaliveMaxOutputTokens", 1024]]) {
+    for (const executing of [false, true]) {
+      const env = makeEnv(), { context } = await reserve(env);
+      if (executing) assert.equal((await claim(env, context)).accepted, true);
+      const changed = env.CHECKIN_KV.read("channels"); changed[0].options[key] = value;
+      await env.CHECKIN_KV.put("channels", JSON.stringify(changed));
+      if (!executing) assert.equal((await claim(env, context)).accepted, false);
+      else {
+        const now = Date.now();
+        assert.equal((await complete(env, context, { ok: true, keepaliveInfo: {
+          status: "succeeded", lastAttemptAt: now, lastSuccessAt: now, nextAt: now + hour } })).accepted, false);
+      }
+      assert.equal(env.CHECKIN_KV.read("channels")[0].options[key], value);
+    }
+  }
+});
+
+test("saved reasoning settings survive KV normalization and manual test ignores client overrides", async () => {
+  const channel = makeChannel();
+  Object.assign(channel.options, { apiKeepalive: false, keepaliveProtocol: "responses", keepaliveReasoningEffort: "medium", keepaliveMaxOutputTokens: "1024" });
+  const env = makeEnv();
+  const headers = { "Content-Type": "application/json", "X-Access-Password": env.ACCESS_PASSWORD };
+  const saved = await worker.fetch(new Request("https://hub.test/api/kv/channels", { method: "PUT", headers, body: JSON.stringify({ channels: [channel] }) }), env);
+  assert.equal(saved.status, 200);
+  const snapshot = await (await worker.fetch(new Request("https://hub.test/api/kv/channels", { headers }), env)).json();
+  assert.equal(snapshot.channels[0].options.keepaliveReasoningEffort, "medium");
+  assert.equal(snapshot.channels[0].options.keepaliveMaxOutputTokens, "1024");
+  let calls = 0;
+  globalThis.fetch = async (url, init) => {
+    calls++; assert.equal(new URL(url).pathname, "/v1/responses");
+    const body = JSON.parse(init.body); assert.deepEqual(body.reasoning, { effort: "medium" }); assert.equal(body.max_output_tokens, 1024);
+    return Response.json(responseResult());
+  };
+  const response = await worker.fetch(new Request("https://hub.test/api/keepalive/test", { method: "POST", headers,
+    body: JSON.stringify({ id: channel.id, requestId: crypto.randomUUID(), options: { keepaliveReasoningEffort: "max", keepaliveMaxOutputTokens: 32768 } }) }), env);
+  assert.equal(response.status, 200); assert.equal((await response.json()).result.ok, true); assert.equal(calls, 1);
+  assert.equal(env.CHECKIN_KV.read("channels")[0].options.apiKeepalive, false);
+});

@@ -135,11 +135,17 @@ cp .dev.vars.example .dev.vars
 - 「保活接口协议」（`options.keepaliveProtocol`）支持自动、Chat Completions 和 Responses。
   自动默认请求 `/v1/chat/completions`；仅在 HTTP 400 且错误码明确为 `chat_completions_disabled`（尚未推理）时，
   改用 `/v1/responses`，之后记录该协议。也可手动选择 Responses，适用于已关闭 Chat 接口的站点（如 Chatflow）。
-  Chat 使用 `messages`、`max_tokens:8`、`stream:false`；Responses 使用 `input_text` 内容块、`max_output_tokens:16`、`stream:true`、`store:false`，仅显式完成或达到输出上限的终态算成功。Responses 连续 180 秒收不到字节时取消（SSE 心跳可重置空闲计时），每次保活仍有 10 分钟总上限；账号与调用日志查询仍为 15 秒。固定代理保活使用流式 curl，读到终态后立即取消连接，无自动重试。
+  默认 Chat 使用 `messages`、`max_tokens:8`、`stream:false`；Responses 使用 `input_text` 内容块、`max_output_tokens:16`、`stream:true`、`store:false`，仅显式完成或达到输出上限的终态算成功。Responses 连续 180 秒收不到字节时取消（SSE 心跳可重置空闲计时），每次保活仍有 10 分钟总上限；账号与调用日志查询仍为 15 秒。固定代理保活使用流式 curl，读到终态后立即取消连接，无自动重试。
   **可能产生模型费用**，模型须支持所选接口与参数。其他错误不会切换或立即重试，失败后冷却一小时重新查日志；
   日志失败约 5 分钟后复查，配置无效约 6 小时后复查。失败卡片可展开「原始报错（已脱敏）」查看 HTTP 状态、响应类型、请求 ID 与站点原文（JSON / HTML / 纯文本）；正文最多显示 8192 字符，超出时明确标注截断。网络失败显示原始异常信息，成功后清除旧报错；不保存成功模型输出、Key、Cookie 或输入消息。
   HTTP 200 只表示流已建立；流内错误和取消同样属于失败。SSE 失败诊断仅记录耗时、字节数、心跳数、事件数量和类型，帮助区分只有心跳、流中断与上游报错，不记录模型文本。
   实现参照 [Sub2API Responses 透传与心跳](https://github.com/Wei-Shaw/Sub2API/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/openai_gateway_passthrough.go)、[New API 流内错误与 PING](https://github.com/Calcium-Ion/new-api/blob/bdad0460966bd8f20c3931d6d2b04f7f602b450a/relay/helper/common.go) 和 [PI-Desktop 空闲计时](https://github.com/vastsa/PI-Desktop/blob/a56209864bc8ac68f40c17162aa84dd3176a3e08/packages/agent-runtime/src/provider-retry.ts)。
+- 「保活思考强度」（`options.keepaliveReasoningEffort`）可选默认、`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。
+  默认不发送该参数，沿用模型默认行为；`none` 显式请求关闭。各模型和网关支持的档位不同，不支持时会保留原始错误，不自动降低档位或重试。
+  Responses 映射为 `reasoning.effort`，Chat 映射为 `reasoning_effort`。
+  「保活输出 Token 上限」（`options.keepaliveMaxOutputTokens`）可选填 16–32768 的整数，**包含思考与可见输出**；开启思考时建议先设 1024，并按模型要求调整，可能增加费用。
+  留空仍保留原有 Chat 8 / Responses 16 的预算，可能在思考结束前就达到上限；不会因新增设置自动增加已有渠道费用。
+  Chat 自定义预算或选择思考档位时使用 `max_completion_tokens`，Responses 使用 `max_output_tokens`。无效设置在请求前拦截；手动测试和自动保活使用同一份已保存配置。
 - Worker 渠道直接执行；选择 Actions 或配置固定代理的渠道通过 GHA 纯 HTTP 执行，固定代理失败不会直连。
   GHA 事件仅携带任务标识，凭据通过 `CRON_SECRET` 鉴权领取；回写校验任务与当前配置，artifact 不保存凭据或模型内容。
 - `KEEPALIVE_COORDINATOR` Durable Object 串行领取每个渠道任务，避免重叠 cron / 重跑 GHA 重复执行。

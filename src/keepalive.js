@@ -26,6 +26,11 @@ export function createKeepaliveHelpers() {
       const model = String(channel.options?.keepaliveModel || "").trim();
       if (!model || model.length > 128) return "invalid_model";
       if (!["auto", "chat", "responses"].includes(channel.options?.keepaliveProtocol || "auto")) return "invalid_protocol";
+      if (!["", "none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(channel.options?.keepaliveReasoningEffort ?? "")) return "invalid_reasoning_effort";
+      const budget = channel.options?.keepaliveMaxOutputTokens;
+      if (budget != null && budget !== "" &&
+          (!(typeof budget === "number" || typeof budget === "string" && /^\d+$/.test(budget.trim())) ||
+           !Number.isInteger(Number(budget)) || Number(budget) < 16 || Number(budget) > 32768)) return "invalid_output_tokens";
       const hours = Number(channel.options?.keepaliveIdleHours);
       if (!manual && (!Number.isFinite(hours) || hours <= 0 || Math.round(hours * 3600000) < 1 || !Number.isSafeInteger(Math.round(hours * 3600000)))) return "invalid_idle_hours";
       const message = String(channel.options?.keepaliveMessage || "").trim();
@@ -50,6 +55,7 @@ export function createKeepaliveHelpers() {
       const manual = channel.keepaliveInfo?.manual === true;
       if (!this.enabled(channel) && !manual) return "";
       const labels = { missing_api_key: "缺少模型 API Key", invalid_model: "请填写有效模型名", invalid_protocol: "请选择有效的保活接口协议",
+        invalid_reasoning_effort: "请选择有效的思考强度", invalid_output_tokens: "输出 Token 上限须为 16–32768 的整数",
         invalid_idle_hours: "请填写大于 0 的空闲小时数", invalid_message: "请填写保活消息（最多 2000 字）",
         invalid_base_url: "站点地址无效", usage_query_failed: "调用记录查询失败",
         usage_endpoint_unsupported: "调用记录接口不可用", request_failed: "调用失败，请检查接口协议、模型和 Key", dispatch_failed: "Actions 分发失败" };
@@ -72,12 +78,14 @@ export function keepaliveSettings(channel, { manual = false } = {}) {
   return reason ? { ok: false, reason } : { ok: true,
     apiKey: String(channel.auth.keepaliveToken).trim(), model: String(channel.options.keepaliveModel).trim(),
     message: String(channel.options.keepaliveMessage).trim(), protocol: channel.options.keepaliveProtocol || "auto",
+    reasoningEffort: channel.options.keepaliveReasoningEffort || "",
+    maxOutputTokens: channel.options.keepaliveMaxOutputTokens == null || channel.options.keepaliveMaxOutputTokens === "" ? null : Number(channel.options.keepaliveMaxOutputTokens),
     idleMs: Number.isSafeInteger(idleMs) && idleMs > 0 ? idleMs : KEEPALIVE_REQUEST_COOLDOWN_MS };
 }
 const timestamp = (value, max = Date.now() + 60000) =>
   Number.isSafeInteger(value) && value > 0 && value <= max ? value : null;
-const REASONS = new Set(["missing_api_key", "invalid_model", "invalid_protocol", "invalid_idle_hours", "invalid_message", "invalid_base_url",
-  "usage_query_failed", "usage_endpoint_unsupported", "request_failed", "dispatch_failed"]);
+const REASONS = new Set(["missing_api_key", "invalid_model", "invalid_protocol", "invalid_reasoning_effort", "invalid_output_tokens",
+  "invalid_idle_hours", "invalid_message", "invalid_base_url", "usage_query_failed", "usage_endpoint_unsupported", "request_failed", "dispatch_failed"]);
 
 /** Only structured error text is exposed; prompts, credentials and provider output are never persisted. */
 export function safeKeepaliveError(value, channel = {}) {
@@ -141,8 +149,13 @@ export async function runKeepaliveAttempt(channel, { queryUsage, request = chann
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const body = protocol === "responses"
-        ? { model: settings.model, input: [{ role: "user", content: [{ type: "input_text", text: settings.message }] }], max_output_tokens: 16, stream: true, store: false }
-        : { model: settings.model, messages: [{ role: "user", content: settings.message }], max_tokens: 8, stream: false };
+        ? { model: settings.model, input: [{ role: "user", content: [{ type: "input_text", text: settings.message }] }],
+          max_output_tokens: settings.maxOutputTokens ?? 16, stream: true, store: false,
+          ...(settings.reasoningEffort ? { reasoning: { effort: settings.reasoningEffort } } : {}) }
+        : { model: settings.model, messages: [{ role: "user", content: settings.message }], stream: false,
+          ...(settings.reasoningEffort || settings.maxOutputTokens !== null
+            ? { max_completion_tokens: settings.maxOutputTokens ?? 8 } : { max_tokens: 8 }),
+          ...(settings.reasoningEffort ? { reasoning_effort: settings.reasoningEffort } : {}) };
       const response = await request(active, modelEndpoint(channel, protocol), { method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${settings.apiKey}` },
         body: JSON.stringify(body), redirect: "manual", signal });

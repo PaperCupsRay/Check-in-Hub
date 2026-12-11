@@ -122,3 +122,58 @@ test("recently updated is the default and sorts edits independently of recent ex
   context.filterType = "sub2api"; assert.deepEqual(Array.from(getVisible(), ch => ch.id), ["new"]);
   assert.deepEqual(channels.map(ch => ch.id), ["old", "new", "legacy-1", "legacy-2"]);
 });
+
+test("keepalive reasoning and budget controls have associated labels, safe defaults and numeric bounds", () => {
+  for (const adapter of listAdapters()) {
+    const output = render(adapter);
+    if (!["newapi", "sub2api"].includes(adapter.id)) {
+      assert.ok(!output.includes('data-field="options.keepaliveReasoningEffort"')); continue;
+    }
+    for (const key of ["keepaliveReasoningEffort", "keepaliveMaxOutputTokens"]) {
+      const tag = output.match(new RegExp(`<(?:select|input)\\b[^>]*data-field="options\\.${key}"[^>]*>`))?.[0];
+      assert.ok(tag, key);
+      assert.ok(output.includes(`<label for="${tag.match(/\bid="([^"]+)"/)[1]}">`));
+    }
+    const select = output.match(/<select\b[^>]*data-field="options.keepaliveReasoningEffort"[^>]*>([\s\S]*?)<\/select>/)[1];
+    assert.match(select, /^<option value="">默认（不发送参数/);
+    for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) assert.ok(select.includes(`value="${effort}"`));
+    const budget = output.match(/<input\b[^>]*data-field="options.keepaliveMaxOutputTokens"[^>]*>/)[0];
+    for (const attribute of ['type="number"', 'min="16"', 'max="32768"', 'step="1"']) assert.ok(budget.includes(attribute));
+    assert.match(output, /含思考/); assert.match(budget, /1024/);
+  }
+});
+
+test("editing loads, saves and clears reasoning options without restoring old values or losing check-in history", () => {
+  const nodes = {};
+  for (const id of ["editId", "name", "type", "baseUrl", "runnerSel", "tsSiteKey", "rcCheck", "channelEnabled"]) nodes[id] = { value: "" };
+  const fields = [
+    { type: "select-one", value: "", getAttribute: () => "options.keepaliveReasoningEffort" },
+    { type: "number", value: "", getAttribute: () => "options.keepaliveMaxOutputTokens" },
+  ];
+  const context = vm.createContext({ $: id => nodes[id], currentType: () => nodes.type.value, renderFields() {},
+    routingHelpers: { configuredRunner: () => "worker" }, document: { querySelectorAll: () => fields } });
+  const functions = ["getByPath", "setByPath", "deleteByPath", "isFlagOn", "isChannelEnabled", "readForm", "fillForm", "mergeChannelEdit"];
+  const ui = vm.runInContext(functions.map(source).join("\n") + "\n({ readForm, fillForm, mergeChannelEdit })", context);
+  const prev = { id: "reasoning-fixture", name: "fixture", type: "sub2api", baseUrl: "https://fixture.test", auth: {},
+    options: { keepaliveReasoningEffort: "medium", keepaliveMaxOutputTokens: 1024, keepaliveModel: "fixture-model" },
+    keepaliveInfo: { status: "succeeded" }, lastCheckinResult: { ok: true, action: "checkin" }, usageInfo: { status: "ready" } };
+  ui.fillForm(prev);
+  assert.deepEqual(fields.map(field => field.value), ["medium", "1024"]);
+  const unchanged = ui.mergeChannelEdit(prev, ui.readForm());
+  assert.equal(unchanged.options.keepaliveReasoningEffort, "medium");
+  assert.equal(unchanged.options.keepaliveMaxOutputTokens, "1024");
+  for (let i = 0; i < fields.length; i++) {
+    ui.fillForm(prev); fields[i].value = i === 0 ? "high" : "2048";
+    const changed = ui.mergeChannelEdit(prev, ui.readForm());
+    assert.equal(changed.keepaliveInfo, undefined);
+    assert.equal(changed.lastCheckinResult, prev.lastCheckinResult);
+    assert.equal(changed.usageInfo, prev.usageInfo);
+  }
+  ui.fillForm(prev); fields.forEach(field => { field.value = ""; });
+  const cleared = ui.mergeChannelEdit(prev, ui.readForm());
+  assert.ok(!("keepaliveReasoningEffort" in cleared.options));
+  assert.ok(!("keepaliveMaxOutputTokens" in cleared.options));
+  assert.equal(cleared.options.keepaliveModel, "fixture-model");
+  assert.equal(cleared.keepaliveInfo, undefined);
+  assert.equal(cleared.lastCheckinResult, prev.lastCheckinResult);
+});
