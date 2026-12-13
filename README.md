@@ -91,8 +91,15 @@ cp .dev.vars.example .dev.vars
 | `nodeloc` | NodeLoc（www.nodeloc.com，Discourse） | Cookie + CSRF | `POST /checkin`（form 编码 + `X-Checkin-Nonce`） |
 | `onyxaxis` | Obsidian Arc 系自建 AI 站（ai.onyxaxis.org 等） | 会话 Cookie（`obsidian_session`）或账密登录 | `POST /api/checkin`（body `{}`，需带同源 `Origin`）；另有「领里程碑」动作 |
 | `oneimg` | OneImg / 玩图（oneimg.cc） | 邮箱密码登录，或门户会话 Bearer Token | `POST /api/backend/api/checkins {}`；`alreadyClaimed` 表示今日已领取，余额与奖励为人民币 |
+| `ninek` | Ninek 中转（ninek.eu.cc） | 账号密码或网站登录令牌 | 先 `GET /api/user/check-in`，开放且未签时再向同一路径提交空请求体的 `POST` |
 
 ### 填写建议
+
+**Ninek 中转**
+
+- 地址填 `https://ninek.eu.cc/relay`。填写用户名或邮箱和密码，令牌过期后会自动重新登录。
+- 也可只填网站登录令牌，使用该站 Local Storage 中的 `imageCreater_token`。请勿填写模型 API Key。
+- 「测试当前表单」可查询中转余额。「状态」可查询签到情况，两者都不会提交签到。签到奖励为美元赠送额度。
 
 **OneImg（玩图）**
 

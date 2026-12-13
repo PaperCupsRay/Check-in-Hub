@@ -14,6 +14,7 @@ import { linuxsbAdapter } from "./linuxsb.js";
 import { nodelocAdapter } from "./nodeloc.js";
 import { onyxaxisAdapter } from "./onyxaxis.js";
 import { oneimgAdapter } from "./oneimg.js";
+import { ninekAdapter } from "./ninek.js";
 
 export const adapters = {
   sub2api: sub2apiAdapter,
@@ -26,6 +27,7 @@ export const adapters = {
   nodeloc: nodelocAdapter, // Discourse + discourse-checkin：POST /checkin
   onyxaxis: onyxaxisAdapter, // Obsidian Arc（Axis AI）：会话 Cookie 或账密登录
   oneimg: oneimgAdapter, // OneImg / 玩图：独立门户 Bearer 会话 + 人民币签到余额
+  ninek: ninekAdapter,
 };
 
 export function listAdapters() {
