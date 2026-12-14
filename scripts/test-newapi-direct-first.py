@@ -1,6 +1,7 @@
 """Offline tests: token-free NewAPI POST must precede all captcha work."""
 import contextlib
 import importlib.util
+import json
 import pathlib
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -59,6 +60,38 @@ class DirectFirst(unittest.IsolatedAsyncioTestCase):
         with patch.multiple(mod, **mocks):
             result = await mod.checkin_one(channel)
         return result, page, mocks
+
+    async def test_requests_keep_channel_id_without_page_storage(self):
+        page = Page()
+        requests = []
+
+        @contextlib.asynccontextmanager
+        async def browser_page(proxy):
+            yield page
+
+        async def evaluate(expression, args):
+            if '/api/user/self' in expression:
+                requests.append(('balance', json.loads(args)))
+                return {'quota': 99}
+            if '/api/user/checkin?month=' in expression:
+                requests.append(('status', json.loads(args[0])))
+                return {'ok': True, 'checkedInToday': False}
+            requests.append(('checkin', json.loads(args[1])))
+            return {'status': 200, 'body': {'success': True}}
+
+        page.evaluate = evaluate
+        for auth in [{'userId': 42, 'token': 'fixture'}, {'newApiUser': ' 42 ', 'cookie': 'session=fixture'}]:
+            requests.clear()
+            with patch.object(mod, 'browser_page', browser_page), patch.object(mod, 'seed_localstorage_auth', AsyncMock()), \
+                    patch.object(mod, 'log', lambda *_: None):
+                result = await mod.checkin_one({'name': 'future', 'baseUrl': 'https://future.example.test', 'auth': auth})
+            self.assertTrue(result['ok'])
+            expected = {'New-Api-User': '42'}
+            if 'token' in auth:
+                expected['Authorization'] = 'Bearer fixture'
+            self.assertEqual(requests, [(step, expected) for step in ('status', 'checkin', 'balance')])
+        for uid in ['', '0', 'bad', '42\r\nX-Other: test']:
+            self.assertEqual(json.loads(mod.auth_headers_js('', uid)), {})
 
     async def test_direct_success_skips_even_declared_captcha(self):
         for flags in [{'turnstile_check': True}, {'checkin_turnstile_check': True, 'checkin_hcaptcha_check': True}]:

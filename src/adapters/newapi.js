@@ -1,4 +1,4 @@
-import { formatUsd as sharedFormatUsd } from "../quota.js";
+import { formatUsd as sharedFormatUsd, numberOrNull } from "../quota.js";
 import { readHttpResponse as readJson, joinUrl } from "../http-response.js";
 import { mergeCookie, normalizeCookie } from "../cookies.js";
 import { channelFetch } from "../channel-transport.js";
@@ -28,11 +28,9 @@ import { queryRecentUsage } from "../usage.js";
  *           check /api/status → turnstile_checkin before assuming it is needed)
  */
 
-// FreeGG HAR: /api/user/self grants the daily allowance; standard check-in is disabled.
-// Do not generalize checkin_enabled=false to other New API deployments.
-function isDailyAllowanceSite(channel) {
-  try { return new URL(channel.baseUrl).hostname.toLowerCase() === "freegg.app"; }
-  catch { return false; }
+function siteHost(channel) {
+  try { return new URL(channel.baseUrl).hostname.toLowerCase(); }
+  catch { return ""; }
 }
 
 function dailyAllowanceProof(payload, tz) {
@@ -524,6 +522,53 @@ function normalizeCheckin(payload) {
   };
 }
 
+// 12ZX 的仪表盘以美元展示 amount_awarded，状态接口不接受标准月历结构。
+async function checkin12zx(adapter, channel, statusOnly = false) {
+  const ensured = await adapter.ensureSession(channel);
+  if (!ensured.ok) return ensured;
+  const active = sessionChannel(channel, ensured);
+  const path = "/api/user/checkin";
+  let tokens = ensured.tokens;
+  let cookie = ensured.cookie;
+  const request = async method => {
+    const res = await adapter.request(active, path, { method, cookie });
+    if (res.setCookies?.length) {
+      cookie = mergeCookie(cookie, res.setCookies);
+      tokens = { ...tokens, cookie };
+    }
+    return res;
+  };
+  const pre = await request("GET");
+  const d = pre.data?.data;
+  if (!pre.ok || pre.data?.success !== true || typeof d?.enabled !== "boolean" ||
+      (d.enabled && typeof d.today_checked_in !== "boolean")) {
+    return { ok: false, httpStatus: pre.status, tokens, raw: pre.data,
+      message: pre.data?.message || `12ZX 无法确认签到状态（HTTP ${pre.status}），未提交签到` };
+  }
+  const status = { enabled: d.enabled, checkedInToday: d.today_checked_in === true };
+  const message = !status.enabled ? "站点未开启签到" : status.checkedInToday ? "今日已签到" : "今日未签到";
+  const state = { ok: true, httpStatus: pre.status, status, message, raw: pre.data, tokens };
+  if (statusOnly) return state;
+  if (!status.enabled) return { ...state, ok: false, retryable: false };
+  if (status.checkedInToday) {
+    return { ...state, result: { success: true, alreadyCheckedIn: true, message } };
+  }
+
+  const post = await request("POST");
+  if (!post.ok || post.data?.success !== true) {
+    return { ok: false, httpStatus: post.status, status, tokens, raw: post.data,
+      message: post.data?.message || `12ZX 签到未确认（HTTP ${post.status}）` };
+  }
+  const amount = numberOrNull(post.data.data?.amount_awarded);
+  const reward = amount != null && amount >= 0 ? amount * 500000 : null;
+  const summary = reward == null ? "签到成功" : `签到成功，奖励 $${amount.toLocaleString("en-US", {
+    minimumFractionDigits: 2, maximumFractionDigits: 6,
+  })}`;
+  return { ok: true, httpStatus: post.status, status: { ...status, checkedInToday: true },
+    result: { success: true, alreadyCheckedIn: false, reward, message: summary },
+    message: summary, tokens, raw: post.data };
+}
+
 export const newapiAdapter = {
   id: "newapi",
   name: "New API",
@@ -906,7 +951,10 @@ export const newapiAdapter = {
   },
 
   async status(channel) {
-    if (isDailyAllowanceSite(channel)) return this.dailyAllowance(channel, { statusOnly: true });
+    const host = siteHost(channel);
+    // FreeGG 的 /api/user/self 触发每日补贴，仅该域名适用。
+    if (host === "freegg.app") return this.dailyAllowance(channel, { statusOnly: true });
+    if (host === "api.12zx.net") return checkin12zx(this, channel, true);
     const ensured = await this.ensureSession(channel);
     if (!ensured.ok) return ensured;
     const month = currentMonth(channel.options?.timezone || "Asia/Shanghai");
@@ -987,7 +1035,9 @@ export const newapiAdapter = {
   },
 
   async checkin(channel) {
-    if (isDailyAllowanceSite(channel)) return this.dailyAllowance(channel);
+    const host = siteHost(channel);
+    if (host === "freegg.app") return this.dailyAllowance(channel);
+    if (host === "api.12zx.net") return checkin12zx(this, channel);
     const ensured = await this.ensureSession(channel);
     if (!ensured.ok) return ensured;
     const auth = pickAuth(channel);

@@ -1455,25 +1455,24 @@ async def sub2api_login_checkin(channel, proxy=None) -> dict:
             pass
 
 
-def auth_headers_js(token):
-    """页内 fetch 用的凭证头（只给 Bearer）。
-
-    New-Api-User 故意不在这里拼：它是 NewAPI 系的强制头，而它的值就是
-    localStorage.user.id —— 我们进页面时已经写好了。所以由下面各处的 JS 在
-    页面里自己补（JSFUNC_MERGE_AUTH），跟站点前端发请求的方式一致，也省得给
-    每个函数加 user_id 参数。
-    """
-    return json.dumps({"Authorization": f"Bearer {token}"} if token else {})
+def auth_headers_js(token, user_id=""):
+    """页面刷新或清空存储后，仍用本次渠道配置的数字 ID。"""
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    uid = str(user_id or "").strip()
+    if re.fullmatch(r"[1-9][0-9]*", uid):
+        headers["New-Api-User"] = uid
+    return json.dumps(headers)
 
 
-# 页内合并凭证头：Bearer 由 Python 侧给，New-Api-User 从 localStorage.user.id 取。
-# 没有 id 就保持原样（cookie 模式的站不受影响）。
+# 未配置 ID 的渠道仍可从当前页面读取，页面缓存不能覆盖显式配置。
 JSFUNC_MERGE_AUTH = """
             const __h = JSON.parse(headersJs || '{}');
-            try {
-                const __u = JSON.parse(localStorage.getItem('user') || 'null');
-                if (__u && __u.id != null) __h['New-Api-User'] = String(__u.id);
-            } catch (e) {}
+            if (!__h['New-Api-User']) {
+                try {
+                    const __u = JSON.parse(localStorage.getItem('user') || 'null');
+                    if (__u && __u.id != null) __h['New-Api-User'] = String(__u.id);
+                } catch (e) {}
+            }
 """
 
 
@@ -1576,13 +1575,13 @@ async def login_for_session(page, name, base, username, password, user_id=""):
 
 
 
-async def inpage_checkin(page, token, ts_token):
+async def inpage_checkin(page, token, ts_token, user_id=""):
     """页面内 fetch /api/user/checkin，返回 {status, body}。
 
     ts_token 为 None 时不带 turnstile 参数 —— 站点两段式流程的第一枪就是这么发的，
     同时也是「服务端是否真强制 Turnstile」的探针。
     """
-    auth = auth_headers_js(token)
+    auth = auth_headers_js(token, user_id)
     return await page.evaluate(
         ("""async ([ts, headersJs]) => {
             MERGE_AUTH
@@ -2159,14 +2158,14 @@ async def captcha_checkin(page, name, base, token, tz, channel=None, attempts=CA
 
 
 
-async def attach_quota(page, result, token):
+async def attach_quota(page, result, token, user_id=""):
     """顺手把余额写进 result["quotaInfo"]（失败不影响签到结果）。
 
     提成公共函数是因为「探针命中」那条成功路径也要回余额 —— 它原本直接 return，
     面板就少一项额度（src/index.js 会合并 quotaInfo）。
     """
     try:
-        headers_js = auth_headers_js(token)
+        headers_js = auth_headers_js(token, user_id)
         # 必须设上限：/api/user/self 在慢代理上若卡住，会把一次**已经成功**的签到
         # 拖到 CHANNEL_BUDGET_S 超时，报成 ❌「超时」并再触发换代理重试。
         me = await asyncio.wait_for(
@@ -2295,14 +2294,14 @@ async def click_site_checkin(page):
     return {"found": True, "text": hit.get("text")}
 
 
-async def inpage_checkin_status(page, token, tz="Asia/Shanghai"):
+async def inpage_checkin_status(page, token, tz="Asia/Shanghai", user_id=""):
     """GET /api/user/checkin?month=YYYY-MM —— 签到的权威状态（照 worker 侧同一套做法）。
 
     为什么非有不可：Turnstile token 是**一次性**的。我们点了站点自己的签到按钮之后，
     站点前端和我们在抢同一个 token —— 它先 POST 就把 token 消费掉了，我们那一枪必然报
     「校验失败」，可奖励其实已经发下来了。光看 POST 的回话分不清这两种，只有状态查询能定论。
     """
-    auth = auth_headers_js(token)
+    auth = auth_headers_js(token, user_id)
     # 必须设上限：状态查询悬挂会把这枪很可能已经发奖的尝试拖成 ❌「超时」，而「超时」
     # 又匹配 RETRYABLE_VIA_PROXY，接着白烧一轮代理。超时按「不知道」处理（返回 None）。
     return await asyncio.wait_for(
@@ -2336,10 +2335,10 @@ async def inpage_checkin_status(page, token, tz="Asia/Shanghai"):
     )
 
 
-async def confirm_checked_in(page, token, name, tz="Asia/Shanghai"):
+async def confirm_checked_in(page, token, name, tz="Asia/Shanghai", user_id=""):
     """「今天到底签没签」的权威答案：签了返回成功结果，没签返回 None（调用方照旧报失败）。"""
     try:
-        st = await inpage_checkin_status(page, token, tz)
+        st = await inpage_checkin_status(page, token, tz, user_id)
     except Exception as e:  # noqa: BLE001
         log(f"  ⚠️ {name}: 签到状态查询失败 {str(e)[:80]}")
         return None
@@ -3205,7 +3204,7 @@ async def checkin_one(channel, proxy=None) -> dict:
     password = auth.get("password") or ""
     # New-Api-User 是 NewAPI 系的**强制**头：只带 Bearer 会 401
     # 「Unauthorized, New-Api-User header not provided」（new.xinjianya.top 实测）。
-    # 页内 fetch 的头一律从 localStorage.user.id 取，见 auth_headers_js。
+    # 请求直接带渠道 ID，避免依赖页面存储的生命周期。
     user_id = str(auth.get("userId") or auth.get("newApiUser") or "").strip()
     # 时区只影响状态查询里的 month= 与「当天奖励」的匹配（是否已签到由服务端标志决定），
     # 但跨月/跨日时按站点自己的时区算才不会串天。与 worker 侧取同一个选项。
@@ -3250,18 +3249,18 @@ async def checkin_one(channel, proxy=None) -> dict:
         await seed_localstorage_auth(page, token, user_id)
         # First try the endpoint itself, before reading captcha flags or mounting widgets.
         # Login-only turnstile_check (e.g. Future) must not force a check-in challenge.
-        done = await confirm_checked_in(page, token, name, tz)
+        done = await confirm_checked_in(page, token, name, tz, user_id)
         if done:
-            await attach_quota(page, done, token)
+            await attach_quota(page, done, token, user_id)
             return done
         log(f"  🧪 {name}: 先不带验证码 token 直签 ...")
-        pre = await inpage_checkin(page, token, None)
+        pre = await inpage_checkin(page, token, None, user_id)
         pb = pre.get("body") if isinstance(pre.get("body"), dict) else {}
         pmsg = str(pb.get("message") or pb.get("code") or "")[:120]
         if checkin_ok(pb, pre.get("status")):
             res = {"name": name, "ok": True,
                    "message": checkin_message(True, pb, pre.get("status"))}
-            await attach_quota(page, res, token)
+            await attach_quota(page, res, token, user_id)
             return res
         log(f"  🧪 {name}: 直签被拒（HTTP {pre.get('status')}：{pmsg or str(pb)[:100]}）")
         if (re.search(r"recaptcha|g-recaptcha", pmsg, re.I) or
@@ -3272,7 +3271,7 @@ async def checkin_one(channel, proxy=None) -> dict:
             log(f"  🧩 {name}: 签到接口要求人机验证（{pmsg}），走多厂商自挂组件")
             res = await selfmounted_captcha_checkin(page, name, base, token, tz, f"直签回话：{pmsg}")
             if res.get("ok"):
-                await attach_quota(page, res, token)
+                await attach_quota(page, res, token, user_id)
             return res
         if (not re.search(r"turnstile|hcaptcha", pmsg, re.I) and
                 (channel.get("options") or {}).get("captchaCheckin") is not False and
@@ -3280,13 +3279,13 @@ async def checkin_one(channel, proxy=None) -> dict:
                  or CAPTCHA_WRONG_RE.search(pmsg) or CAPTCHA_EXPIRED_RE.search(pmsg))):
             res = await captcha_checkin(page, name, base, token, tz, channel)
             if res.get("ok"):
-                await attach_quota(page, res, token)
+                await attach_quota(page, res, token, user_id)
             return res
         if not re.search(r"turnstile|hcaptcha|人机验证|人机校验", pmsg, re.I):
             # 与 Turnstile 无关的失败：认证/限流/网络失败不通过挂组件解决。
-            done = await confirm_checked_in(page, token, name, tz)
+            done = await confirm_checked_in(page, token, name, tz, user_id)
             if done:
-                await attach_quota(page, done, token)
+                await attach_quota(page, done, token, user_id)
                 return done
             code = pre.get("status")
             return {"name": name, "ok": False,
@@ -3308,7 +3307,7 @@ async def checkin_one(channel, proxy=None) -> dict:
                 log(f"  🔐 {name}: 站点启用了签到图片验证码，走验证码通道（最多 {CAPTCHA_ATTEMPTS} 次）")
                 res = await captcha_checkin(page, name, base, token, tz, channel)
                 if res.get("ok"):
-                    await attach_quota(page, res, token)
+                    await attach_quota(page, res, token, user_id)
                 return res
 
 
@@ -3459,9 +3458,9 @@ async def checkin_one(channel, proxy=None) -> dict:
             # Reuse that refusal while falling back to the site's native widget.
             # 先问一次权威状态再去折腾 widget：站点可能今天早就签过了（那它不会再挂
             # widget、按钮文案也变成「已签到」），光等 40s 只会白等并报一条假失败。
-            done = await confirm_checked_in(page, token, name, tz)
+            done = await confirm_checked_in(page, token, name, tz, user_id)
             if done:
-                await attach_quota(page, done, token)
+                await attach_quota(page, done, token, user_id)
                 return done
             # 站点自己的 widget 是它前端在「自己那次请求被拒」之后才挂的，我们绕开前端
             # 发的那一枪站点前端并不知道 —— 所以把人的动作重放一遍：点它自己的签到按钮，
@@ -3479,9 +3478,9 @@ async def checkin_one(channel, proxy=None) -> dict:
             if not ts_token:
                 # 两处都拿不到 token 时，先问权威状态再下结论：我们点过站点自己的按钮，
                 # 站点前端很可能已经把签到做完了（它拿到 token 就自己 POST 了）。
-                done = await confirm_checked_in(page, token, name, tz)
+                done = await confirm_checked_in(page, token, name, tz, user_id)
                 if done:
-                    await attach_quota(page, done, token)
+                    await attach_quota(page, done, token, user_id)
                     return done
                 # 写清这条失败的性质：空 token POST 的回话是**站点对空 token 的固定话术**，
                 # 不是「我们的 token 被拒」。旧日志把这句话原样透传，读起来像是盾没过或
@@ -3498,7 +3497,7 @@ async def checkin_one(channel, proxy=None) -> dict:
                 }
 
         log(f"  🎉 {name}: 拿到 token（来源 {ts_src}，长度 {len(ts_token)}），页面内签到...")
-        checkin = await inpage_checkin(page, token, ts_token)
+        checkin = await inpage_checkin(page, token, ts_token, user_id)
         body = checkin.get("body") if isinstance(checkin.get("body"), dict) else {}
         ok = checkin_ok(body, checkin.get("status"))
         result = {
@@ -3523,9 +3522,9 @@ async def checkin_one(channel, proxy=None) -> dict:
                 # token 是一次性的，而站点前端和我们在抢同一个：点过它自己的按钮之后，
                 # 它先 POST 就把 token 消费掉了，我们这一枪必然报校验失败 —— 奖励其实已经发了。
                 # 所以先问权威状态，能定论就按成功算，别报一条「站点已经签到成功」的假失败。
-                done = await confirm_checked_in(page, token, name, tz)
+                done = await confirm_checked_in(page, token, name, tz, user_id)
                 if done:
-                    await attach_quota(page, done, token)
+                    await attach_quota(page, done, token, user_id)
                     return done
             if turnstile_said and st_code == 200:
                 # 服务端在**应用层**拒了这次 token（不是 CF 层拦截），才写这句说明
@@ -3542,7 +3541,7 @@ async def checkin_one(channel, proxy=None) -> dict:
                     f"（本次已带 turnstile token，来源 {ts_src}）"
                 )[:300]
 
-        await attach_quota(page, result, token)
+        await attach_quota(page, result, token, user_id)
         return result
     finally:
         await stack.aclose()
