@@ -13,6 +13,7 @@ import { nodeseekAdapter } from "./nodeseek.js";
 import { linuxsbAdapter } from "./linuxsb.js";
 import { nodelocAdapter } from "./nodeloc.js";
 import { onyxaxisAdapter } from "./onyxaxis.js";
+import { jarvisAdapter, isJarvisHost } from "./jarvis.js";
 import { oneimgAdapter } from "./oneimg.js";
 import { ninekAdapter } from "./ninek.js";
 
@@ -91,7 +92,8 @@ export function getAdapter(type) {
  * 不读的适配器忽略即可 —— 这样加参数不用改每个适配器的签名。
  */
 export async function runAction(type, action, channel, extra = {}, retryOptions = {}) {
-  const adapter = getAdapter(type);
+  const jarvisAction = ["checkin", "status", "me", "login"].includes(action);
+  const adapter = type === "sub2api" && jarvisAction && isJarvisHost(channel?.baseUrl) ? jarvisAdapter : getAdapter(type);
   requireChannelTransport(channel);
   channel = withRequestPolicy(channel);
   if (typeof adapter[action] !== "function") {
@@ -102,5 +104,6 @@ export async function runAction(type, action, channel, extra = {}, retryOptions 
   const result = action === "checkin"
     ? await runCheckinWithRetry(adapter, channel, extra, retryOptions)
     : withCheckinDiagnostic(await adapter[action](channel, extra), action);
-  return action === "usage" ? result : withRecentUsage(adapter, channel, result, action);
+  return action === "usage" || type === "sub2api" && jarvisAction && isJarvisHost(channel?.baseUrl)
+    ? result : withRecentUsage(adapter, channel, result, action);
 }

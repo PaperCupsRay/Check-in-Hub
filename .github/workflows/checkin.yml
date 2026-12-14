@@ -107,8 +107,16 @@ jobs:
       - name: Install Camoufox + cloudscraper + ddddocr
         run: |
           python -m pip install --upgrade pip
-          pip install 'camoufox[geoip]' cloudscraper ddddocr opencv-python pillow numpy
+          # Camoufox 0.5.11 is a compatibility package. Pin its launcher as well.
+          python -m pip install 'camoufox[geoip]==0.5.11' 'camoucat==0.5.11' 'playwright==1.62.0' cloudscraper ddddocr opencv-python pillow numpy
           python -m camoufox fetch
+
+      - name: Verify browser startup on a blank page
+        timeout-minutes: 2
+        env:
+          CHECKIN_HEADLESS: "false"
+          CAMOUFOX_VIRTUAL_DISPLAY_SIZE: "1366x768x24"
+        run: python scripts/browser-checkin.py --check-browser
 
       # 浏览器内完成 Turnstile 解证 + 页面内 fetch 签到。
       # 请求从真实浏览器发出，TLS/IP/cookie 一致，绕开 TLS 指纹拦截。

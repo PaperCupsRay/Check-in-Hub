@@ -83,7 +83,7 @@ cp .dev.vars.example .dev.vars
 
 | 类型 | 样例站点 | 鉴权 | 签到方式 |
 |------|----------|------|----------|
-| `sub2api` | Sub2API 系站点（林夕 k40 / 百倍 100xlabs 等） | Bearer JWT | `POST /api/v1/check-in`；另有「抽奖」动作与「自动抽奖」开关（`POST /api/v1/lottery`） |
+| `sub2api` | Sub2API 系站点（林夕 k40 / 百倍 100xlabs 等）；`jarvisai.to` 福利签到沿用相同 Bearer 令牌 | Bearer JWT | 默认 `POST /api/v1/check-in`；Jarvis 先查 `/perks/api/status`，未签到才向 `/perks/api/checkin` POST 空请求体 |
 | `newapi` | NewAPI / OneAPI 系 | Cookie + `New-Api-User`；带图片验证码的定制站**必须**有 `session=` | `POST /api/user/checkin`（有验证码时先 `POST /api/user/checkin/captcha` 取图） |
 | `agentrouter` | AgentRouter 等同系 | 用户名+密码；Cookie 辅助会话 | 先退出再登录触发签到，用新会话查询余额 |
 | `nodeseek` | NodeSeek（www.nodeseek.com） | Cookie | **`gha_browser` 通道**：真浏览器过 CF 挑战后，页面内 `POST /api/attendance?random=true`（收益=鸡腿） |
@@ -99,7 +99,13 @@ cp .dev.vars.example .dev.vars
 
 - 地址填 `https://ninek.eu.cc/relay`。填写用户名或邮箱和密码，令牌过期后会自动重新登录。
 - 也可只填网站登录令牌，使用该站 Local Storage 中的 `imageCreater_token`。请勿填写模型 API Key。
-- 「测试当前表单」可查询中转余额。「状态」可查询签到情况，两者都不会提交签到。签到奖励为美元赠送额度。
+- 「测试当前表单」可查询中转余额。「状态」可查询签到情况，两者都不会提交签到。
+
+**JarvisAI（jarvisai.to）**
+
+- 沿用现有 `sub2api` 渠道类型和 Bearer 令牌；密码登录时通过 Jarvis 的登录接口获取令牌。
+- 签到先读取 `/perks/api/status`，今日已签时不会再次提交。未签时向 `/perks/api/checkin` 发送空请求体。
+- 奖励和连续签到天数按网站实际返回值展示；余额查询仍使用原 Sub2API 接口。
 
 **OneImg（玩图）**
 

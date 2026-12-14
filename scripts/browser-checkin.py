@@ -31,6 +31,7 @@ import io
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -78,15 +79,7 @@ NAV_TIMEOUT_PROXY = 60000
 # commit 之后给页面留一点时间加载 turnstile api.js 等外部脚本
 PROXY_SETTLE_MS = 6000
 
-# 拟人光标移动的**最大**秒数。Camoufox 的 humanize=True 是「不设上限」，官方文档
-# 只说「光标通常最多 1.5 秒移动完」——而等 token 的循环每轮都要对每个 Cloudflare
-# iframe 做一次 mouse.move，于是 `for _ in range(45)` 根本不是 45 秒：
-# 2026-09-11 首次 GHA 实测跑到 30 分钟 job 上限被 cancelled（日志停在「等待
-# Turnstile token」那一行）。传具体秒数给 humanize 才有上限。
-HUMANIZE_MAX_S = 0.6
-
-# 等 token 的墙钟预算（秒）。原来按「循环轮数 ≈ 秒数」估算，那个假设在 humanize
-# 下不成立，所以改成真按时间判断，循环里每轮检查 time.monotonic()。
+# 按实际耗时控制等待预算，不依赖循环次数。
 TOKEN_WAIT_S = 45
 # sub2api 站填表后站点会自己渲染 widget，通常 4s 内出 token；这段先等它，
 # 超了才自行挂载一个。
@@ -355,12 +348,7 @@ async def _browser_page_raw(proxy=None, window=(1366, 768), geoip_proxy=None):
             # 有头才拿得到 token（见 HEADLESS 注释）。GHA 上用 'virtual'，
             # Camoufox 自己拉 Xvfb，workflow 不用再套 xvfb-run。
             "headless": "virtual" if (not HEADLESS and IN_CI) else HEADLESS,
-            # 传数值而不是 True：True 时 Camoufox 对光标移动时长不设上限（文档说
-            # "typically up to 1.5 seconds"）。等 token 的循环每轮都要 mouse.move，
-            # 45 轮就被拉到 20 分钟以上，2026-09-11 的 GHA run 因此撞上 30 分钟
-            # job 超时被 cancel。0.5s 足够保留拟人轨迹，又让单轮开销可预期。
-            "humanize": HUMANIZE_MAX_S,
-            # 见 ev_script()：不开这个，主世界的 window.turnstile 取不到
+            "humanize": True,
             "main_world_eval": True,
             # 官方文档明确写着用于「让跨域 iframe 里的 Turnstile 勾选框可点击」
             "disable_coop": True,
@@ -2302,7 +2290,6 @@ async def click_site_checkin(page):
     )
     if not pos.get("ok"):
         return {"found": False, "why": pos.get("why") or "坐标自检失败", "text": hit.get("text")}
-    # 拟人点击（Camoufox 的 humanize 会接管 mouse.move 的轨迹）
     await page.mouse.move(pos["x"], pos["y"], steps=5)
     await page.mouse.click(pos["x"], pos["y"])
     return {"found": True, "text": hit.get("text")}
@@ -5414,6 +5401,8 @@ def browser_retryable(result):
     if result.get("ok") or result.get("retryable") is False:
         return False
     message = str(result.get("message") or "")
+    if re.search(r"\bhumanize=|got an unexpected keyword argument", message, re.I):
+        return False
     if re.search(r"未登录|unauthorized|invalid (?:access |refresh )?token|凭证.*(?:失效|无效|过期)|密码.*(?:错误|不正确)|未配置|不支持", message, re.I):
         return False
     return result.get("retryable") is True or bool(RETRYABLE_VIA_PROXY.search(message))
@@ -5478,6 +5467,7 @@ async def run_browser_channel(channel, safe, job_deadline, *, run=None, sleep=as
                 r["message"] = f"{r.get('message', '签到成功')}（第 {i + 1}/{len(plan)} 次尝试，经{via}）"[:700]
             break
         if not browser_retryable(r):
+            r["retryable"] = False
             log(f"  ⏹️ {name}: 该失败不可重试，停止")
             break
     if r is None:
@@ -5586,5 +5576,13 @@ async def main():
         json.dump(results, f, ensure_ascii=False, indent=2)
 
 
+async def check_browser_startup():
+    """Use the same launch settings as the job without loading channels or visiting a site."""
+    async with browser_page() as page:
+        if await page.evaluate("1 + 1") != 2:
+            raise RuntimeError("浏览器空白页自检失败")
+    log("浏览器启动自检通过")
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(check_browser_startup() if sys.argv[1:] == ["--check-browser"] else main())

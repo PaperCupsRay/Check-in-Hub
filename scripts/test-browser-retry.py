@@ -32,6 +32,36 @@ class BrowserRetry(unittest.IsolatedAsyncioTestCase):
         r,run,sleep,_=await self.run_case([{'name':'fixture','ok':True,'message':'Turnstile/hCaptcha 签到成功'}])
         self.assertTrue(r['ok']);self.assertEqual(run.await_count,1);sleep.assert_not_awaited();self.assertEqual(r['attempts'],1)
 
+    async def test_incompatible_browser_options_do_not_rotate_proxies(self):
+        message = 'humanize=0.6: the browser does not humanize input: each Playwright call is one event.'
+        for failure in [ValueError(message), {'ok':False,'retryable':True,'message':f'异常: {message}'}]:
+            result, run, sleep, _ = await self.run_case([failure], proxies=['https://safe:443'])
+            self.assertFalse(result['ok'])
+            self.assertFalse(result['retryable'])
+            self.assertEqual(run.await_count, 1)
+            sleep.assert_not_awaited()
+
+    async def test_startup_check_uses_pinned_options_without_site_requests(self):
+        from contextlib import asynccontextmanager
+        browser = unittest.mock.MagicMock()
+        page = unittest.mock.MagicMock()
+        page.evaluate = AsyncMock(return_value=2)
+        browser.new_page = AsyncMock(return_value=page)
+        calls = []
+        @asynccontextmanager
+        async def launch(**kwargs):
+            calls.append(kwargs)
+            yield browser
+        camoufox = unittest.mock.MagicMock(AsyncCamoufox=launch)
+        with patch.dict('sys.modules', {'camoufox.async_api': camoufox}), \
+             patch.object(mod, 'ENGINE', 'camoufox'), patch.object(mod, 'IN_CI', True), \
+             patch.object(mod, 'HEADLESS', False), patch.object(mod, 'log'):
+            await mod.check_browser_startup()
+        self.assertEqual(calls[0]['headless'], 'virtual')
+        self.assertIs(calls[0]['humanize'], True)
+        browser.new_page.assert_awaited_once_with(ignore_https_errors=False)
+        page.goto.assert_not_called()
+
     async def test_execution_snapshot_is_echoed_without_recomputing_after_refresh(self):
         context={'id':'12345678-1234-1234-1234-123456789abc','at':1795912200000,'fingerprint':'a'*64}
         for mode in ('success','error','invalid-proxy','budget'):
