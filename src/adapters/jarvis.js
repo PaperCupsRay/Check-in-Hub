@@ -9,7 +9,7 @@ export function isJarvisHost(value) {
   catch { return false; }
 }
 
-async function request(channel, path, token, method = "GET", body) {
+async function request(channel, path, token, method = "GET") {
   const origin = new URL(channel.baseUrl).origin;
   const headers = { Accept: "*/*", Referer: `${origin}/perks/` };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -18,54 +18,25 @@ async function request(channel, path, token, method = "GET", body) {
     headers.Pragma = "no-cache";
   } else {
     headers.Origin = origin;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
   }
   return readHttpResponse(await channelFetch(channel, origin + path, {
-    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    method, headers,
     redirect: "manual", signal: AbortSignal.timeout(15000),
   }));
 }
 
-async function passwordLogin(channel) {
-  const auth = channel.auth || {};
-  const account = String(auth.email || auth.username || "").trim();
-  const password = String(auth.password || "");
-  if (!account || !password) return { ok: false, retryable: false, message: "Jarvis 需要有效的 Bearer 令牌，或用户名/邮箱和密码" };
-  let response;
-  try {
-    response = await request(channel, "/api/auth/login", null, "POST", { account, username: account, password });
-  } catch (error) {
-    return classifyCheckinException(error, channel, { stage: "login" });
-  }
-  const token = response.data?.data?.token;
-  if (!response.ok || !response.parsed || response.data?.code !== 200 || typeof token !== "string" || !token.trim()) {
-    return classifyCheckinFailure(response, channel, { stage: "login" });
-  }
-  return { ok: true, token, tokens: { accessToken: token.trim() } };
-}
-
-const expired = result => result?.httpStatus === 401 || result?.diagnostic?.code === "AUTH_REJECTED" ||
-  /AUTH_REJECTED/.test(String(result?.raw?.code || ""));
-
+// 福利页使用主站的 Sub2API 登录态，认证请求始终从站点根目录发出。
 async function withAuth(channel, operation) {
-  const credentials = channel.auth || {};
-  let token = String(credentials.accessToken || credentials.token || "").trim().replace(/^Bearer\s+/i, "");
-  let tokens = null;
-  if (!token) {
-    const login = await passwordLogin(channel);
-    if (!login.ok) return login;
-    token = login.token;
-    tokens = login.tokens;
-  }
-  let result = await operation(token);
-  if (!result.ok && expired(result) && (credentials.email || credentials.username) && credentials.password) {
-    const login = await passwordLogin(channel);
-    if (!login.ok) return { ...result, message: `${result.message || "Jarvis 会话失效"}；重新登录失败：${login.message}` };
-    token = login.token;
-    tokens = login.tokens;
-    result = await operation(token);
-  }
-  return tokens ? { ...result, tokens } : result;
+  const auth = channel.auth || {};
+  const accessToken = String(auth.accessToken || auth.token || "").trim().replace(/^Bearer\s+/i, "");
+  const active = { ...channel, baseUrl: new URL(channel.baseUrl).origin,
+    auth: { ...auth, accessToken, token: accessToken } };
+  const result = await sub2apiAdapter.withAuthRetry(active, async token => {
+    try { return await operation(token); }
+    catch (error) { return classifyCheckinException(error, active, { stage: "status" }); }
+  });
+  // 通用 Sub2API 浏览器脚本不支持 /perks 签到，不能转发到普通签到端点。
+  return result.needsBrowser ? { ...result, needsBrowser: false } : result;
 }
 
 function accountStatus(response, channel) {
@@ -124,7 +95,9 @@ export const jarvisAdapter = {
             currentStreak: before.status.currentStreak, checkInDate: before.status.checkInDate },
           message: `今日已签到${before.status.todayReward != null ? `，奖励 ${formatUsd(before.status.todayReward)}` : ""}` };
       }
-      const response = await request(channel, "/perks/api/checkin", token, "POST");
+      let response;
+      try { response = await request(channel, "/perks/api/checkin", token, "POST"); }
+      catch (error) { return classifyCheckinException(error, channel, { stage: "checkin" }); }
       const d = response.data || {};
       if (!response.ok || !response.parsed || !Number.isFinite(d.amount) || d.amount < 0 || !Number.isFinite(d.streak)) {
         return { ...classifyCheckinFailure(response, channel, { stage: "checkin" }), raw: { keys: Object.keys(d) } };

@@ -97,13 +97,13 @@ cp .dev.vars.example .dev.vars
 
 **Ninek 中转**
 
-- 地址填 `https://ninek.eu.cc/relay`。填写用户名或邮箱和密码，令牌过期后会自动重新登录。
+- 地址填 `https://ninek.eu.cc/relay`。填写用户名或邮箱和密码后，令牌被拒绝（401 或空响应 403）会自动重新登录一次并复查状态。
 - 也可只填网站登录令牌，使用该站 Local Storage 中的 `imageCreater_token`。请勿填写模型 API Key。
 - 「测试当前表单」可查询中转余额。「状态」可查询签到情况，两者都不会提交签到。
 
 **JarvisAI（jarvisai.to）**
 
-- 沿用现有 `sub2api` 渠道类型和 Bearer 令牌；密码登录时通过 Jarvis 的登录接口获取令牌。
+- 沿用 `sub2api` 主站的登录态。访问令牌失效时先调用 `/api/v1/auth/refresh` 续期，续期不可用时用邮箱和密码调用 `/api/v1/auth/login`。
 - 签到先读取 `/perks/api/status`，今日已签时不会再次提交。未签时向 `/perks/api/checkin` 发送空请求体。
 - 奖励和连续签到天数按网站实际返回值展示；余额查询仍使用原 Sub2API 接口。
 

@@ -79,6 +79,41 @@ test("Ninek refreshes an expired login once and rechecks before submitting", asy
   assert.equal(calls[2].headers.Authorization, "Bearer fresh");
 });
 
+const credentials = { ...auth, username: "test", password: "fixture-password" };
+const empty403 = () => new Response(null, { status: 403 });
+
+test("Ninek renews an empty 403 once, rechecks the state and submits only if unsigned", async () => {
+  const { run, calls } = fixture([empty403(), { token: "renewed" }, unsigned, signed], credentials);
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.equal(result.tokens.accessToken, "renewed");
+  assert.deepEqual(calls.map(c => c.method + " " + c.url.pathname), [
+    "GET /api/user/check-in", "POST /api/auth/login", "GET /api/user/check-in", "POST /api/user/check-in",
+  ]);
+  assert.deepEqual(calls.map(c => c.headers.Authorization), ["Bearer fixture-token", undefined, "Bearer renewed", "Bearer renewed"]);
+});
+
+test("Ninek rechecks after a POST 403 and does not repeat an accepted claim", async () => {
+  const { run, calls } = fixture([unsigned, empty403(), { token: "renewed" }, signed], credentials);
+  assert.equal((await run()).result.alreadyCheckedIn, true);
+  assert.equal(calls.filter(c => c.url.pathname === "/api/user/check-in" && c.method === "POST").length, 1);
+});
+
+test("Ninek distinguishes empty 403 from HTML and account blocks, and bounds login attempts", async () => {
+  for (const response of [new Response("<html>Blocked</html>", { status: 403 }),
+    Response.json({ code: 423, message: "account locked" }, { status: 403 })]) {
+    const { run, calls } = fixture([response], credentials);
+    assert.equal((await run("status")).ok, false);
+    assert.equal(calls.length, 1);
+  }
+  const twice = fixture([empty403(), { token: "new" }, empty403()], credentials);
+  assert.equal((await twice.run()).ok, false);
+  assert.equal(twice.calls.length, 3);
+  const onlyToken = fixture([empty403()]);
+  assert.match((await onlyToken.run()).message, /请更新 Ninek 网站登录令牌/);
+  assert.equal(onlyToken.calls.length, 1);
+});
+
 test("Ninek status and balance are read only and omit unrelated account data", async () => {
   const { run, calls } = fixture([unsigned, { balance: 0, tokens: ["private"] }]);
   assert.equal((await run("status")).status.checkedInToday, false);

@@ -17,6 +17,7 @@ async function request(channel, stage, token, body) {
   if (method === "GET") {
     url.searchParams.set("_refresh", Date.now());
     headers["Cache-Control"] = "no-cache";
+    headers.Pragma = "no-cache";
   } else {
     headers.Origin = ORIGIN;
     if (body) headers["Content-Type"] = "application/json";
@@ -27,7 +28,9 @@ async function request(channel, stage, token, body) {
     }));
     if (!res.ok || res.data?.code !== 200) {
       const error = classifyCheckinFailure(res, channel, { stage });
-      if (res.status === 401 || res.data?.code === 401) error.unauthorized = true;
+      // Ninek 过期令牌会收到空 403。HTML 验证页和明确的权限拒绝不触发重登。
+      if (res.status === 401 || res.data?.code === 401 ||
+          (token && res.status === 403 && res.responseKind === "empty")) error.unauthorized = true;
       return error;
     }
     return { ok: true, httpStatus: res.status, data: res.data.data };
@@ -80,7 +83,9 @@ async function run(channel, action) {
   const canLogin = account && password;
   if (token && (action !== "login" || !canLogin)) {
     const result = await execute(channel, action, token);
-    if (!result.unauthorized || !canLogin) return result;
+    if (!result.unauthorized) return result;
+    if (!canLogin) return { ...result, retryable: false,
+      message: `${result.message}。请更新 Ninek 网站登录令牌，或填写账号和密码以自动重新登录。` };
   }
   if (!canLogin) return failure("缺少凭证，请填写 Ninek 账号和密码，或网站登录令牌");
   const login = await request(channel, "login", null, { account, username: account, password });

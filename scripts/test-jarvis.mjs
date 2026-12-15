@@ -17,7 +17,8 @@ function channel(routes) {
   const value = withChannelTransport({ type: "sub2api", baseUrl, auth: { accessToken: fixtureToken }, options: { retryCount: 0 } }, async (url, init) => {
     const target = new URL(url);
     calls.push({ url: target, method: init.method, body: init.body, headers: new Headers(init.headers) });
-    const route = routes[`${init.method} ${target.pathname}`];
+    const reply = routes[`${init.method} ${target.pathname}`];
+    const route = Array.isArray(reply) ? reply.shift() : reply;
     assert.ok(route, `Unexpected request: ${init.method} ${target.pathname}`);
     return route instanceof Response ? route : Response.json(route);
   });
@@ -30,21 +31,65 @@ test("Jarvis dispatch is host-bound and leaves other Sub2API features intact", (
   assert.equal(getAdapter("sub2api").id, "sub2api");
 });
 
-test("Jarvis password login uses its own endpoint and its returned Bearer token", async () => {
+test("Jarvis password login uses the main site's Sub2API endpoint and stores both tokens", async () => {
   const routes = channel({
-    "POST /api/auth/login": { code: 200, data: { token: "fresh-token", user: { name: "jarvis-test" } } },
+    "POST /api/v1/auth/login": { code: 0, data: { access_token: "fresh-token", refresh_token: "next" } },
     "GET /perks/api/status": status(true),
   });
   const result = await runAction("sub2api", "login", { ...routes.value,
     auth: { email: "j@example.com", password: "fixture-password" } });
   assert.equal(result.ok, true);
-  assert.deepEqual(result.tokens, { accessToken: "fresh-token" });
-  assert.deepEqual(routes.calls.map(call => call.url.pathname), ["/api/auth/login", "/perks/api/status"]);
+  assert.equal(result.tokens.accessToken, "fresh-token");
+  assert.equal(result.tokens.refreshToken, "next");
+  assert.deepEqual(routes.calls.map(call => call.url.pathname), ["/api/v1/auth/login", "/perks/api/status"]);
   assert.deepEqual(JSON.parse(routes.calls[0].body), {
-    account: "j@example.com", username: "j@example.com", password: "fixture-password",
+    email: "j@example.com", password: "fixture-password",
   });
   assert.equal(routes.calls[0].headers.has("authorization"), false);
   assert.equal(routes.calls[1].headers.get("authorization"), "Bearer fresh-token");
+});
+
+const rejected = () => Response.json({ error: "身份校验失败了，刷新一下页面再试" }, { status: 401 });
+
+test("Jarvis 401 refreshes once and checks the daily state again before claiming", async () => {
+  const { value, calls } = channel({
+    "GET /perks/api/status": [rejected(), status(false)],
+    "POST /api/v1/auth/refresh": { code: 0, data: { access_token: "replacement", refresh_token: "rotated" } },
+    "POST /perks/api/checkin": { amount: 100, streak: 3 },
+  });
+  const result = await runAction("sub2api", "checkin", { ...value, baseUrl: baseUrl + "/perks/",
+    auth: { accessToken: "Bearer previous", refreshToken: "original", email: "j@example.com", password: "fixture" } });
+  assert.equal(result.ok, true);
+  assert.equal(result.tokens.accessToken, "replacement");
+  assert.equal(result.tokens.refreshToken, "rotated");
+  assert.deepEqual(calls.map(c => c.url.pathname), ["/perks/api/status", "/api/v1/auth/refresh", "/perks/api/status", "/perks/api/checkin"]);
+  assert.deepEqual(JSON.parse(calls[1].body), { refresh_token: "original" });
+  assert.deepEqual(calls.map(c => c.headers.get("authorization")), ["Bearer previous", null, "Bearer replacement", "Bearer replacement"]);
+});
+
+test("Jarvis falls back to login when refresh expires and skips an already claimed reward", async () => {
+  const { value, calls } = channel({
+    "GET /perks/api/status": [rejected(), status(true)],
+    "POST /api/v1/auth/refresh": rejected(),
+    "POST /api/v1/auth/login": { code: 0, data: { access_token: "new", refresh_token: "next" } },
+  });
+  const result = await runAction("sub2api", "checkin", { ...value, auth: { ...value.auth,
+    refreshToken: "old", email: "j@example.com", password: "fixture" } });
+  assert.equal(result.result.alreadyCheckedIn, true);
+  assert.equal(result.tokens.refreshToken, "next");
+  assert.deepEqual(calls.map(c => c.url.pathname), ["/perks/api/status", "/api/v1/auth/refresh", "/api/v1/auth/login", "/perks/api/status"]);
+});
+
+test("Jarvis stops on a second 401 and preserves the rotated credentials", async () => {
+  const { value, calls } = channel({
+    "GET /perks/api/status": [rejected(), rejected()],
+    "POST /api/v1/auth/refresh": { code: 0, data: { access_token: "new", refresh_token: "rotated" } },
+  });
+  const result = await runAction("sub2api", "checkin", { ...value, auth: { ...value.auth, refreshToken: "old" } });
+  assert.equal(result.ok, false);
+  assert.equal(result.httpStatus, 401);
+  assert.equal(result.tokens.refreshToken, "rotated");
+  assert.equal(calls.length, 3);
 });
 
 const jarvis = channel({ "GET /perks/api/status": status(true) });
