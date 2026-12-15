@@ -9,11 +9,12 @@ const paths = { status: CHECKIN, checkin: CHECKIN, login: "/api/auth/login", me:
 const failure = message => ({ ok: false, retryable: false, message });
 const usd = amount => `$${amount.toFixed(6)}`;
 
-async function request(channel, stage, token, body) {
+async function request(channel, stage, token, { body, checkinCookie } = {}) {
   const url = new URL(paths[stage], ORIGIN);
   const method = stage === "login" || stage === "checkin" ? "POST" : "GET";
   const headers = { Accept: "application/json", Referer: `${ORIGIN}/relay` };
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (stage === "checkin" && checkinCookie) headers.Cookie = checkinCookie;
   if (method === "GET") {
     url.searchParams.set("_refresh", Date.now());
     headers["Cache-Control"] = "no-cache";
@@ -33,7 +34,10 @@ async function request(channel, stage, token, body) {
           (token && res.status === 403 && res.responseKind === "empty")) error.unauthorized = true;
       return error;
     }
-    return { ok: true, httpStatus: res.status, data: res.data.data };
+    // 只在本次同源查询和领取之间保留站点下发的签到 Cookie。
+    const checkinCookie = stage === "status"
+      ? res.setCookies.find(pair => pair.startsWith("__Host-nk-checkin=")) : undefined;
+    return { ok: true, httpStatus: res.status, data: res.data.data, checkinCookie };
   } catch (error) {
     return classifyCheckinException(error, channel, { stage });
   }
@@ -43,7 +47,15 @@ function checkinState(response) {
   const d = response.data;
   if (typeof d?.checkedIn !== "boolean" || typeof d.enabled !== "boolean") return null;
   return { enabled: d.enabled, checkedInToday: d.checkedIn, checkInDate: d.checkInDate,
+    reviewState: d.reviewState ?? "none",
     todayReward: d.checkedIn ? numberOrNull(d.rewardAmount) : null };
+}
+
+function reviewMessage(status) {
+  if (status?.checkedInToday) return "";
+  if (status?.reviewState === "pending") return "签到待管理员复核，通过后请在今天结束前领取";
+  if (status?.reviewState === "rejected") return "签到复核未通过，请联系站点管理员";
+  return "";
 }
 
 async function execute(channel, action, token) {
@@ -59,12 +71,23 @@ async function execute(channel, action, token) {
   let status = checkinState(res);
   if (!status) return failure("签到状态不完整，未提交签到");
   const alreadyCheckedIn = status.checkedInToday;
+  const review = reviewMessage(status);
+  if (review) return { ok: action === "status", retryable: false, status, message: review };
   let message = alreadyCheckedIn ? "今日已签到" : status.enabled ? "今日未签到" : "站点未开启签到";
   if (action === "checkin" && !alreadyCheckedIn) {
     if (!status.enabled) return failure(message);
-    const post = await request(channel, "checkin", token);
-    if (!post.ok) return post;
-    status = checkinState(post);
+    const post = await request(channel, "checkin", token, { checkinCookie: res.checkinCookie });
+    if (!post.ok) {
+      // 官网在领取被拒后会刷新状态，复核中的账号不能再发起领取。
+      if (post.httpStatus !== 400) return post;
+      const refreshed = checkinState(await request(channel, "status", token));
+      if (reviewMessage(refreshed)) return { ...failure(reviewMessage(refreshed)), status: refreshed };
+      if (!refreshed?.checkedInToday) return { ...post, retryable: false };
+      status = refreshed;
+    } else {
+      status = checkinState(post);
+      if (reviewMessage(status)) return { ...failure(reviewMessage(status)), status };
+    }
     // A generic 200 is inconclusive. Let the shared retry handler verify with GET before retrying.
     if (!status?.checkedInToday) return { ok: false, message: "提交后未能确认签到状态" };
     message = "签到成功";
@@ -88,7 +111,7 @@ async function run(channel, action) {
       message: `${result.message}。请更新 Ninek 网站登录令牌，或填写账号和密码以自动重新登录。` };
   }
   if (!canLogin) return failure("缺少凭证，请填写 Ninek 账号和密码，或网站登录令牌");
-  const login = await request(channel, "login", null, { account, username: account, password });
+  const login = await request(channel, "login", null, { body: { account, username: account, password } });
   if (!login.ok) return login;
   const fresh = login.data?.token;
   if (typeof fresh !== "string" || !fresh.trim()) return failure("登录响应缺少网站令牌");

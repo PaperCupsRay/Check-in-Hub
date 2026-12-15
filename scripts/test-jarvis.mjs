@@ -92,6 +92,23 @@ test("Jarvis stops on a second 401 and preserves the rotated credentials", async
   assert.equal(calls.length, 3);
 });
 
+test("Jarvis stops when interactive login is required and directs the user to update the same account", async () => {
+  const { value, calls } = channel({
+    "GET /perks/api/status": rejected(),
+    "POST /api/v1/auth/refresh": rejected(),
+    "POST /api/v1/auth/login": Response.json({ message: "Turnstile verification required" }, { status: 400 }),
+  });
+  const result = await runAction("sub2api", "checkin", { ...value, options: { retryCount: 2 },
+    auth: { ...value.auth, refreshToken: "expired", email: "j@example.com", password: "fixture" } });
+  assert.equal(result.ok, false);
+  assert.equal(result.diagnostic.stage, "login");
+  assert.equal(result.retryable, false);
+  assert.equal(result.deferRetry, false);
+  assert.equal(result.needsBrowser, false);
+  assert.match(result.message, /登录.*人机验证.*更新原账号/);
+  assert.deepEqual(calls.map(c => c.url.pathname), ["/perks/api/status", "/api/v1/auth/refresh", "/api/v1/auth/login"]);
+});
+
 const jarvis = channel({ "GET /perks/api/status": status(true) });
 test("Jarvis reads today's status and never repeats an already completed check-in", async () => {
   const result = await runAction("sub2api", "checkin", jarvis.value);

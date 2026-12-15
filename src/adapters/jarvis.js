@@ -35,8 +35,13 @@ async function withAuth(channel, operation) {
     try { return await operation(token); }
     catch (error) { return classifyCheckinException(error, active, { stage: "status" }); }
   });
-  // 通用 Sub2API 浏览器脚本不支持 /perks 签到，不能转发到普通签到端点。
-  return result.needsBrowser ? { ...result, needsBrowser: false } : result;
+  // 普通 Sub2API 浏览器任务不支持 Jarvis 的 /perks 接口。
+  if (!result.needsBrowser) return result;
+  if (["login", "refresh"].includes(result.diagnostic?.stage)) {
+    return { ...result, needsBrowser: false, retryable: false, deferRetry: false,
+      message: "贾维斯续期失败，登录需要人机验证。请在 jarvisai.to 登录后，用油猴「一键添加当前站点」更新原账号凭据。" };
+  }
+  return { ...result, needsBrowser: false };
 }
 
 function accountStatus(response, channel) {

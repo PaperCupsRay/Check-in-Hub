@@ -93,6 +93,47 @@ test("Ninek renews an empty 403 once, rechecks the state and submits only if uns
   assert.deepEqual(calls.map(c => c.headers.Authorization), ["Bearer fixture-token", undefined, "Bearer renewed", "Bearer renewed"]);
 });
 
+test("Ninek sends only the current status cookie on the matching claim, without persisting it", async () => {
+  const headers = new Headers();
+  headers.append("Set-Cookie", "unrelated=ignored; Path=/");
+  headers.append("Set-Cookie", "__Host-nk-checkin=temporary; Path=/; HttpOnly; Secure; SameSite=Lax");
+  const state = Response.json({ code: 200, data: { ...unsigned, reviewState: "approved" } }, { headers });
+  const { run, calls } = fixture([empty403(), { token: "renewed" }, state, signed, signed], credentials);
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.tokens, { accessToken: "renewed" });
+  assert.doesNotMatch(JSON.stringify(result), /temporary|ignored/);
+  await run("status");
+  assert.deepEqual(calls.map(c => c.headers.Cookie), [undefined, undefined, undefined, "__Host-nk-checkin=temporary", undefined]);
+});
+
+test("Ninek review states never trigger another claim and are visible to status queries", async () => {
+  for (const reviewState of ["pending", "rejected"]) {
+    const state = { ...unsigned, reviewState };
+    const { run, calls } = fixture([state, state]);
+    const query = await run("status");
+    assert.equal(query.ok, true);
+    assert.equal(query.status.reviewState, reviewState);
+    const result = await run();
+    assert.equal(result.ok, false);
+    assert.equal(result.retryable, false);
+    assert.match(result.message, reviewState === "pending" ? /待管理员复核/ : /复核未通过/);
+    assert.deepEqual(calls.map(c => c.method), ["GET", "GET"]);
+  }
+});
+
+test("Ninek checks the outcome of a rejected claim without sending another POST", async () => {
+  for (const after of [{ ...unsigned, reviewState: "pending" }, unsigned, signed]) {
+    const rejection = Response.json({ code: 400, message: "请刷新状态" }, { status: 400 });
+    const { run, calls } = fixture([unsigned, rejection, after]);
+    const result = await run();
+    assert.equal(result.ok, after.checkedIn);
+    if (after.reviewState) assert.match(result.message, /待管理员复核/);
+    if (!result.ok) assert.equal(result.retryable, false);
+    assert.deepEqual(calls.map(c => c.method), ["GET", "POST", "GET"]);
+  }
+});
+
 test("Ninek rechecks after a POST 403 and does not repeat an accepted claim", async () => {
   const { run, calls } = fixture([unsigned, empty403(), { token: "renewed" }, signed], credentials);
   assert.equal((await run()).result.alreadyCheckedIn, true);
