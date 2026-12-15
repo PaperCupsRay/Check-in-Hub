@@ -89,11 +89,17 @@ cp .dev.vars.example .dev.vars
 | `nodeseek` | NodeSeek（www.nodeseek.com） | Cookie | **`gha_browser` 通道**：真浏览器过 CF 挑战后，页面内 `POST /api/attendance?random=true`（收益=鸡腿） |
 | `linuxsb` | linux.sb（烧饼社区） | Cookie | **`gha_browser` 通道**：真浏览器过 CF 挑战后打开首页触发服务端自动签到；另有「抽称号」动作 |
 | `nodeloc` | NodeLoc（www.nodeloc.com，Discourse） | Cookie + CSRF | `POST /checkin`（form 编码 + `X-Checkin-Nonce`） |
+| `12zx` | 十二在线论坛（www.12zx.net） | 论坛登录 Cookie | 先查 `GET /api/users/me/points-tasks`，确认今天未签才向 `/api/users/me/checkin` 提交空请求体的 `POST` |
 | `onyxaxis` | Obsidian Arc 系自建 AI 站（ai.onyxaxis.org 等） | 会话 Cookie（`obsidian_session`）或账密登录 | `POST /api/checkin`（body `{}`，需带同源 `Origin`）；另有「领里程碑」动作 |
 | `oneimg` | OneImg / 玩图（oneimg.cc） | 邮箱密码登录，或门户会话 Bearer Token | `POST /api/backend/api/checkins {}`；`alreadyClaimed` 表示今日已领取，余额与奖励为人民币 |
 | `ninek` | Ninek 中转（ninek.eu.cc） | 账号密码或网站登录令牌 | 先 `GET /api/user/check-in`，开放且未签时再向同一路径提交空请求体的 `POST` |
 
 ### 填写建议
+
+**12ZX 论坛**
+
+- 在 [论坛成长中心](https://www.12zx.net/account/growth) 登录，使用新版油猴脚本添加或更新「12ZX 论坛」，也可以在面板中填入论坛 Cookie 并启用。地址填 `https://www.12zx.net`。
+- 原 `api.12zx.net` 中转站的登录信息不用于论坛。状态查询、登录校验和余额查询只读取成长中心，显示算力、经验与连续签到天数。
 
 **Ninek 中转**
 

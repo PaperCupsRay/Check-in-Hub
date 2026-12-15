@@ -1487,6 +1487,7 @@
       const perUnit = pickQuotaPerUnit(raw, user, type);
       const monetary = quotaHelpers.isMonetary(type);
       const msg = String(data.message || data.error || "").trim();
+      if (type === "12zx" && msg) return msg;
       // 抽奖的 message 本身就是拼好的结论（「抽奖 3 次：中奖 2 次，获得 免费额度 300×1，
       // 消耗 免费额度 264，今日 12/12」），里面必然出现「额度 + 数字」，会被下面那条
       // 噪声判据整句丢掉、只剩「抽奖成功」——所以抽奖单独放行。
@@ -1730,7 +1731,7 @@
     }
 
     async function maybeRefreshUser(ch, data, action) {
-      if (!data?.ok) return data;
+      if (!data?.ok || ch.type === "12zx") return data;
       if (!["checkin", "login", "status"].includes(action)) return data;
       const hasQuota =
         data.user?.quota != null ||
@@ -2287,13 +2288,13 @@
           if (!confirm("AnyRouter 强烈建议填写 New-Api-User（用户 ID）。未填时余额/签到可能失败，仍要继续？")) return;
         }
       }
-      // 论坛系三站（NodeSeek / linux.sb / NodeLoc）只认浏览器 Cookie，
+      // 论坛渠道通常只认浏览器 Cookie，
       // 缺 Cookie 时 me() 只能给出「无用户信息接口」的说明，测不出真假，
       // 所以在发请求前先拦下来，别让人以为测过了。
       // NodeSeek 例外：渠道里填了账密时由浏览器通道登录换 Cookie（2026-10-13 起），
       // 那时没有 Cookie 也该放行 —— 否则用户填了账密连「测试」都点不了。
       const nsCreds = ch.type === "nodeseek" && !!ch.auth?.username && !!ch.auth?.password;
-      if (["nodeseek", "linuxsb", "nodeloc"].includes(ch.type) && !ch.auth?.cookie && !nsCreds) {
+      if (["nodeseek", "linuxsb", "nodeloc", "12zx"].includes(ch.type) && !ch.auth?.cookie && !nsCreds) {
         return showToast(
           "请先填写 Cookie",
           ch.type === "nodeseek"

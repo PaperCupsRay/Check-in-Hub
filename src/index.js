@@ -1,5 +1,5 @@
 import { listAdapters, runAction, getAdapter } from "./adapters/index.js";
-import { createCredentialHelpers, applyChannelTokens } from "./channel-credentials.js";
+import { createCredentialHelpers, applyChannelTokens, authSnapshot } from "./channel-credentials.js";
 import { normalizeCookie } from "./cookies.js";
 import { createRequestBudget, withRequestPolicy } from "./request-policy.js";
 import { CHANNEL_CAPABILITIES, createRoutingHelpers, supportsBrowser, channelRunner } from "./channel-capabilities.js";
@@ -600,8 +600,22 @@ async function handleKvPutChannels(request, env) {
   try {
     const previous = await getChannels(env);
     const now = Date.now();
-    for (const channel of channels) {
+    for (const [index, channel] of channels.entries()) {
       const old = previous.find(item => item.id && item.id === channel.id);
+      // 迁移前打开的面板保存其他渠道时，不能把论坛改回已停用的 API 签到。
+      if (old?.type === "12zx" && channel.type === "newapi" && channel.baseUrl === "https://api.12zx.net" &&
+          (channel.updatedAt || 0) < old.updatedAt) {
+        channels[index] = old;
+        continue;
+      }
+      // 仅合并同一账号更新的签到结果，用户更换账号时不继承旧记录。
+      if (sameChannel(old, channel) && old.lastCheckinResult?.at > (channel.lastCheckinResult?.at || 0) &&
+          authSnapshot(old.auth) === authSnapshot(channel.auth)) {
+        channel.lastCheckinResult = old.lastCheckinResult;
+        if (old.lastCheckinAttempt?.at > (channel.lastCheckinAttempt?.at || 0)) channel.lastCheckinAttempt = old.lastCheckinAttempt;
+        if (old.lastResult?.at > (channel.lastResult?.at || 0)) channel.lastResult = old.lastResult;
+        if (old.quotaInfo?.updatedAt > (channel.quotaInfo?.updatedAt || 0)) channel.quotaInfo = old.quotaInfo;
+      }
       if (!channel.updatedAt && (old?.updatedAt || !old)) channel.updatedAt = old?.updatedAt || now;
     }
     await putChannels(env, channels);

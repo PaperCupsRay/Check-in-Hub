@@ -12,6 +12,7 @@ import { anyrouterAdapter } from "./anyrouter.js";
 import { nodeseekAdapter } from "./nodeseek.js";
 import { linuxsbAdapter } from "./linuxsb.js";
 import { nodelocAdapter } from "./nodeloc.js";
+import { forum12zxAdapter } from "./12zx.js";
 import { onyxaxisAdapter } from "./onyxaxis.js";
 import { jarvisAdapter, isJarvisHost } from "./jarvis.js";
 import { oneimgAdapter } from "./oneimg.js";
@@ -22,10 +23,11 @@ export const adapters = {
   newapi: newapiAdapter,
   agentrouter: agentrouterAdapter,
   anyrouter: anyrouterAdapter,
-  // 社区论坛三站（Cookie 鉴权）
+  // 社区论坛（Cookie 鉴权）
   nodeseek: nodeseekAdapter, // POST /api/attendance?random=true
   linuxsb: linuxsbAdapter, // 打开页面即自动签到；另有「抽称号」动作
   nodeloc: nodelocAdapter, // Discourse + discourse-checkin：POST /checkin
+  "12zx": forum12zxAdapter,
   onyxaxis: onyxaxisAdapter, // Obsidian Arc（Axis AI）：会话 Cookie 或账密登录
   oneimg: oneimgAdapter, // OneImg / 玩图：独立门户 Bearer 会话 + 人民币签到余额
   ninek: ninekAdapter,

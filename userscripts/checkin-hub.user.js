@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CheckinHub 一键添加签到站点
 // @namespace    checkin-hub
-// @version      1.5.0
+// @version      1.5.1
 // @description  将当前已登录站点添加到自己的 CheckinHub；地址与访问密码只需配置一次。
 // @match        https://*/*
 // @match        http://*/*
@@ -24,6 +24,7 @@
     sub2api: 'Sub2API', newapi: 'NewAPI / OneAPI', agentrouter: 'AgentRouter',
     anyrouter: 'AnyRouter', nodeseek: 'NodeSeek', linuxsb: 'linux.sb',
     nodeloc: 'NodeLoc', onyxaxis: 'Obsidian Arc / Axis AI',
+    '12zx': '12ZX 论坛',
   };
   const AUTH_FIELDS = {
     sub2api: ['accessToken', 'refreshToken', 'email', 'password'],
@@ -32,6 +33,7 @@
     anyrouter: ['cookie', 'userId', 'token', 'username', 'password'],
     nodeseek: ['cookie', 'username', 'password'], linuxsb: ['cookie', 'username'],
     nodeloc: ['cookie', 'csrfToken', 'username'], onyxaxis: ['cookie', 'identifier', 'password'],
+    '12zx': ['cookie'],
   };
   const LABELS = {
     accessToken: 'Access Token', refreshToken: 'Refresh Token', email: '邮箱',
@@ -171,6 +173,7 @@
 
   function detectType(cookie = '') {
     const host = location.hostname.toLowerCase();
+    if (location.origin === 'https://www.12zx.net') return '12zx';
     const domains = { 'agentrouter.org': 'agentrouter', 'anyrouter.top': 'anyrouter', 'nodeseek.com': 'nodeseek', 'linux.sb': 'linuxsb', 'nodeloc.com': 'nodeloc', 'onyxaxis.org': 'onyxaxis' };
     for (const [domain, type] of Object.entries(domains)) {
       if (host === domain || host.endsWith('.' + domain)) return type;
@@ -208,7 +211,8 @@
         resolve(null);
       }
     });
-    const urls = [baseUrl + '/', baseUrl + '/api/user/auth/refresh'];
+    const urls = baseUrl === 'https://www.12zx.net'
+      ? [baseUrl + '/api/users/me/points-tasks'] : [baseUrl + '/', baseUrl + '/api/user/auth/refresh'];
     const results = await Promise.all(urls.map(url => list(url)));
     const cookies = new Map();
     for (const list of results) for (const cookie of list || []) {
@@ -370,6 +374,9 @@
 
   function makeChannel(site) {
     const type = site.type;
+    if (type === '12zx' && (location.origin !== 'https://www.12zx.net' || normalizeUrl(site.baseUrl) !== location.origin)) {
+      throw new Error('请从 www.12zx.net 论坛页面添加 12ZX。');
+    }
     const auth = {};
     for (const key of authFieldKeys(type)) {
       const value = text(site.auth[key]);

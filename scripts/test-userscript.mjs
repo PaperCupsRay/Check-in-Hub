@@ -108,6 +108,31 @@ test('识别平台与登录存储，保守处理未知站点及伪造域名后�
   assert.equal(sub.type, 'sub2api'); assert.equal(sub.auth.refreshToken, 'refresh');
 });
 
+test('12ZX 只在论坛识别并更新现有渠道，不混用 API 站凭据', async () => {
+  const baseUrl = 'https://www.12zx.net';
+  const existing = { id: 'forum', type: '12zx', baseUrl, name: '12ZX', enabled: false, auth: {}, options: {} };
+  const env = makeEnv([existing]);
+  const paths = [];
+  const h = harness({ env, url: baseUrl + '/account/growth', title: '十二在线', gmCookies: ({ url }, done) => {
+    paths.push(url);
+    done([{ name: 'forum', value: 'fixture', httpOnly: true }], null);
+  } });
+  const incoming = h.makeChannel(await h.collectSite());
+  assert.equal(incoming.type, '12zx');
+  assert.deepEqual(paths, [baseUrl + '/api/users/me/points-tasks']);
+  assert.deepEqual(plain(incoming.auth), { cookie: 'forum=fixture' });
+  assert.equal(incoming.options.runner, 'worker');
+  assert.throws(() => h.makeChannel({ ...incoming, baseUrl: 'https://api.12zx.net' }), /论坛页面/);
+  assert.notEqual(harness({ url: 'https://api.12zx.net', title: '十二在线' }).detectType(), '12zx');
+  assert.notEqual(harness({ url: 'https://www.12zx.net.example.org', title: '十二在线' }).detectType(), '12zx');
+  const result = await h.addChannel(config, incoming, async () => ({ action: 'update', index: 0 }));
+  assert.equal(result.action, 'updated');
+  const [stored] = env.CHECKIN_KV.read('channels');
+  assert.equal(stored.id, existing.id);
+  assert.equal(stored.enabled, false);
+  assert.equal(stored.auth.cookie, 'forum=fixture');
+});
+
 test('Cookie API 读取 HttpOnly 和 refresh 路径，失败降级并标记需补填', async () => {
   const urls = [];
   const h = harness({ cookie: 'new_api_has_session=1', gmCookies: ({ url }, done) => {

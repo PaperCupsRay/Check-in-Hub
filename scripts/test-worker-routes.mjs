@@ -794,6 +794,27 @@ test("Telegram actions webhook exposes balances, extra adapter actions, lottery 
   assert.doesNotMatch(output, /private-sub-access|private-linux-cookie|private-onyx-cookie|private-raw-result|csrf-private|sub\.example|linux\.example|onyx\.example/);
 });
 
+test("旧列表保存时保留 12ZX 论坛迁移和同一账号的新签到，允许主动编辑与换号", async () => {
+  const env = makeEnv(), now = Date.now();
+  const api = { id: "zx", name: "12ZX", type: "newapi", baseUrl: "https://api.12zx.net", auth: {}, options: {}, updatedAt: now - 10000 };
+  const forum = { ...api, type: "12zx", baseUrl: "https://www.12zx.net", enabled: false, updatedAt: now - 5000 };
+  const original = { ...api, id: "jarvis", name: "Jarvis", type: "sub2api", baseUrl: "https://jarvisai.to", auth: { userId: "1" } };
+  const { applyChannelResult } = await import("../src/channel-state.js");
+  const confirmed = applyChannelResult(original, { ok: true, message: "done", result: { reward: 340 } }, { at: now - 1000 });
+  await env.CHECKIN_KV.put("channels", JSON.stringify([forum, confirmed]));
+  const save = channels => call(env, "/api/kv/channels", { method: "PUT", login: true, body: { channels } });
+  assert.equal((await save([api, { ...original, options: { retryCount: 1 } }])).status, 200);
+  const [kept, jarvis] = env.CHECKIN_KV.read("channels");
+  assert.deepEqual(kept, forum);
+  for (const key of ["lastResult", "lastCheckinAttempt", "lastCheckinResult", "quotaInfo"]) assert.deepEqual(jarvis[key], confirmed[key]);
+  assert.equal(jarvis.options.retryCount, 1);
+  assert.equal((await save([{ ...forum, enabled: true, updatedAt: now }, { ...original, auth: { userId: "2" } }])).status, 200);
+  const [updated, changed] = env.CHECKIN_KV.read("channels");
+  assert.equal(updated.enabled, true);
+  assert.equal(changed.lastCheckinResult, undefined);
+  assert.equal(changed.quotaInfo, undefined);
+});
+
 test("channel updatedAt survives KV saves, results and older clients omitting the field", async () => {
   const env = makeEnv(), now = Date.now();
   const channel = { id: "updated-fixture", name: "fixture", type: "sub2api", baseUrl: "https://fixture.test", auth: {}, options: {}, updatedAt: now - 10000 };
