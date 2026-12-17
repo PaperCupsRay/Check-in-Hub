@@ -114,13 +114,48 @@ test("recently updated is the default and sorts edits independently of recent ex
     { id: "legacy-1", name: "Z legacy", type: "newapi" }, { id: "legacy-2", name: "A legacy", type: "newapi" },
   ];
   const context = vm.createContext({ channels, filterType: "", sortBy: "updated" });
-  const getVisible = vm.runInContext(source("getVisibleChannels") + "\ngetVisibleChannels", context);
+  const getVisible = vm.runInContext(source("isChannelEnabled") + source("getVisibleChannels") + "\ngetVisibleChannels", context);
   assert.deepEqual(Array.from(getVisible(), ch => ch.id), ["new", "old", "legacy-1", "legacy-2"]);
   channels[0].updatedAt = 300;
   assert.equal(getVisible()[0].id, "old");
   context.sortBy = "recent"; assert.equal(getVisible()[0].id, "old");
   context.filterType = "sub2api"; assert.deepEqual(Array.from(getVisible(), ch => ch.id), ["new"]);
   assert.deepEqual(channels.map(ch => ch.id), ["old", "new", "legacy-1", "legacy-2"]);
+});
+
+test("disabled channels always follow active ones without changing stored order", () => {
+  const channels = [
+    { id: 1, name: "A", type: "newapi", enabled: false, updatedAt: 500, lastResult: { ok: true, at: 800 } },
+    { id: 2, name: "Y", type: "sub2api", updatedAt: 100, lastResult: { ok: false, at: 500 } },
+    { id: 3, name: "B", type: "sub2api", enabled: false, updatedAt: 900 },
+    { id: 4, name: "X", type: "sub2api", enabled: true, updatedAt: 300, lastResult: { ok: true, at: 10 } },
+  ];
+  const context = vm.createContext({ channels, filterType: "", sortBy: "updated" });
+  const visible = vm.runInContext(source("isChannelEnabled") + source("getVisibleChannels") + "\ngetVisibleChannels", context);
+  for (const [sort, ids] of Object.entries({ updated: [4,2,3,1], recent: [2,4,1,3], created: [2,4,1,3],
+    name: [4,2,1,3], type: [4,2,1,3], status: [4,2,1,3] })) {
+    context.sortBy = sort;
+    assert.deepEqual(visible().map(c => c.id), ids, sort);
+  }
+  context.filterType = "sub2api";
+  assert.deepEqual(visible().map(c => c.id), [4,2,3]);
+  channels[3].enabled = false;
+  assert.deepEqual(visible().map(c => c.id), [2,4,3]);
+  assert.deepEqual(channels.map(c => c.id), [1,2,3,4]);
+});
+
+test("long channel errors collapse without losing saved details or rendering upstream HTML", () => {
+  const detail = vm.runInNewContext(source("escapeHtml") + source("resultDetail") + "\nresultDetail");
+  const text = 'gha: 异常: Page.goto: NS_ERROR_CONNECTION_REFUSED\nCall log: <script>bad()</script> ｜ 各出口：直连 → 超时';
+  const folded = detail({ ok: false }, text);
+  assert.match(folded, /^<details class="result-detail"><summary>连接被拒绝 · 异常详情<\/summary>/);
+  assert.ok(folded.includes('NS_ERROR_CONNECTION_REFUSED\nCall log: &lt;script&gt;bad()&lt;/script&gt; ｜ 各出口：直连 → 超时'));
+  assert.doesNotMatch(folded, /<script>|<details[^>]* open/);
+  assert.match(detail({ ok: false }, '网络超时'.repeat(18)), /请求超时 · 异常详情/);
+  assert.match(detail({ ok: false }, '请重新登录'), /^<div/);
+  assert.match(detail({ ok: true }, '签到成功'.repeat(20)), /^<div/);
+  assert.match(detail({ pending: true }, '等待回传'.repeat(20)), /^<div/);
+  assert.equal(detail(null, ''), '');
 });
 
 test("keepalive reasoning and budget controls have associated labels, safe defaults and numeric bounds", () => {

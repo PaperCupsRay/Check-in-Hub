@@ -5589,6 +5589,26 @@ async def run_browser_channel(channel, safe, job_deadline, *, run=None, sleep=as
     return r
 
 
+def lizi_proxy_trial(channel, proxy_id):
+    """只在指定的单次任务中使用已启用的匿名节点，不写回代理配置。"""
+    import hashlib
+
+    if (channel.get("type") != "sub2api" or channel.get("baseUrl", "").rstrip("/") != LIZI_ORIGIN
+            or fixed_browser_proxy(channel) or ALLOW_MITM_PROXY):
+        raise ValueError("该渠道不允许临时代理测试")
+    proxy = next((p for p in fetch_proxies() if p.startswith("https://") and not split_proxy(p)[1]
+                  and hashlib.sha256(p.encode()).hexdigest() == proxy_id), None)
+    if not proxy:
+        raise ValueError("指定的代理已停用或不在代理池中")
+    host = urllib.parse.urlsplit(LIZI_ORIGIN).hostname
+    direct_fp = _peer_cert_sha256(host, 443)
+    if not direct_fp or not proxy_is_safe(proxy, host, direct_fp)[0]:
+        raise ValueError("指定节点未通过目标站 TLS 校验，已停止测试")
+    log("lizi 单次代理测试：已确认节点和目标站证书")
+    return {**channel, "auth": {"accessToken": (channel.get("auth") or {}).get("accessToken")},
+            "options": {**(channel.get("options") or {}), "proxyUrl": proxy, "retryCount": 0}}
+
+
 async def main():
     if not HUB:
         raise SystemExit("缺少 HUB_BASE_URL")
@@ -5596,7 +5616,15 @@ async def main():
     # Combined runs partition regular channels; only acknowledged API failures join them.
     only = requested_names()
     fallbacks = load_api_fallback_targets()
-    channels = select_browser_channels(all_channels, only, requested_runners(), fallbacks, requested_continuations())
+    continuations = requested_continuations()
+    channels = select_browser_channels(all_channels, only, requested_runners(), fallbacks, continuations)
+    if any("liziProxyId" in entry for entry in continuations):
+        if len(continuations) != 1 or len(channels) != 1 or only != [channels[0]["name"]]:
+            raise ValueError("单次代理测试必须匹配唯一且配置未变更的渠道")
+        trial = lizi_proxy_trial(channels[0], continuations[0]["liziProxyId"])
+        result = await run_browser_channel(trial, [], time.monotonic() + CHANNEL_BUDGET_S)
+        log(f"lizi 单次代理测试结果：{result['message']}")
+        return
     log(f"browser 通道匹配 {len(channels)} 个: {[c['name'] for c in channels]}")
 
     # 住宅代理池：GHA 机房 IP 拿不到 Turnstile token，必须借住宅出口。
