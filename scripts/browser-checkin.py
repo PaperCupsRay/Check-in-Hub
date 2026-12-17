@@ -1242,6 +1242,17 @@ async def lizi_browser_checkin(page, name, auth, proxy):
     access = re.sub(r"^Bearer\s+", "", (auth.get("accessToken") or auth.get("token") or "").strip(), flags=re.I)
     refresh = auth.get("refreshToken")
     email = auth.get("email") or auth.get("username")
+    # 只记录 SDK 脚本的网络故障。验证已启动但未通过时仍需人工处理。
+    script_network_error = False
+
+    def script_failed(request):
+        nonlocal script_network_error
+        if (request.resource_type == "script" and request.url.startswith("https://challenges.cloudflare.com/turnstile/")
+                and re.search(r"timeout|timed.out|connection.reset|name.not.resolved|unknown.host|network.changed|net_reset",
+                              request.failure or "", re.I)):
+            script_network_error = True
+
+    page.on("requestfailed", script_failed)
     try:
         _, nav_ms = nav_opts(proxy)
         await page.goto(LIZI_ORIGIN + "/checkin/", wait_until="domcontentloaded", timeout=nav_ms)
@@ -1273,6 +1284,9 @@ async def lizi_browser_checkin(page, name, auth, proxy):
         me = payload.get("me") or {}
         if payload.get("ok") is not True or me.get("ok") is not True or not isinstance(me.get("checkedIn"), bool):
             return {**result, "message": f"lizi 签到状态异常 HTTP {boot.status}"}
+        balance = (me.get("user") or {}).get("balance")
+        if balance is not None:
+            result["quotaInfo"] = {"balance": balance}
         data = me
         if not me["checkedIn"]:
             eligibility = me.get("eligibility") or {}
@@ -1282,8 +1296,10 @@ async def lizi_browser_checkin(page, name, auth, proxy):
             # 只等站点自己的验证组件就绪，不操作验证控件。需要人工交互时交还用户。
             try:
                 ready = '#turnstilePanel[hidden], #turnstilePanel input[name="cf-turnstile-response"][value]:not([value=""])'
-                await page.locator(ready).first.wait_for(state="attached", timeout=45000)
+                await page.locator(ready).first.wait_for(state="attached", timeout=TOKEN_WAIT_S * 1000)
             except Exception:
+                if script_network_error and not await page.locator("#turnstileSlot iframe").count():
+                    return {**result, "message": "lizi 验证脚本网络加载失败", "retryable": True}
                 return {**result, "message": "lizi 人机验证未完成，请打开 tokenrouter.cv/checkin/ 手动签到", "retryable": False}
             async with page.expect_response(lambda r: r.url == LIZI_ORIGIN + "/checkin/api/checkin"
                                             and r.request.method == "POST", timeout=20000) as pending:
@@ -1305,6 +1321,8 @@ async def lizi_browser_checkin(page, name, auth, proxy):
         return {**result, "ok": True, "message": message, "quotaInfo": {"lastReward": reward, "balance": balance}}
     except Exception as error:
         return {**result, "message": f"lizi 签到流程异常（{type(error).__name__}）", "retryable": True}
+    finally:
+        page.remove_listener("requestfailed", script_failed)
 
 
 async def sub2api_login_checkin(channel, proxy=None) -> dict:

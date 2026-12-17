@@ -50,6 +50,32 @@ vm.createContext(guard);vm.runInContext(`${functionSource('runViaGha')}\nthis.ru
 assert.equal((await guard.run({name:'fixture'},'gha_api','me')).ok,false);
 console.log('PASS balance queries keep read-only semantics for both Actions routes');
 
+for (const mode of ['ok','edited','timeout','failed']) {
+  const ch={id:'lizi',name:'lizi',type:'sub2api',options:{runner:'gha_browser'}};
+  const updated={...ch,quotaInfo:{balance:0},lastResult:{action:'me',execution:{id:'new'},ok:mode!=='failed',summary:'余额查询'}};
+  const writes=[];
+  let polls=0;
+  const ui={...context,channels:[ch],setTimeout:fn=>fn(),saveChannels:opts=>writes.push(opts),
+    api:async()=>({ok:false,pending:true,balanceJob:'new',message:'queued'}),
+    apiRequest:async path=>{
+      assert.equal(path,'/api/kv/channels');
+      if(mode==='edited')ui.channels[0]={...ch,name:'edited'};
+      polls++;
+      return {channels:[polls===1||mode==='timeout'?{...updated,lastResult:{...updated.lastResult,execution:{id:'old'}}}:updated]};
+    }};
+  vm.createContext(ui);
+  vm.runInContext(`${functionSource('waitForBalance')}\n${functionSource('runChannel')}\nthis.run=runChannel;`,ui);
+  const result=await ui.run(ch.id,'me');
+  if(mode==='ok'||mode==='failed') {
+    assert.equal(polls,2);assert.equal(result.ok,mode==='ok');assert.equal(ui.channels[0],updated);
+    assert.equal(writes.length,1);assert.equal(writes[0].skipKv,true);
+  } else {
+    assert.equal(writes.length,0);
+    assert.equal(mode==='timeout'?result.pending:result.ignored,true);
+  }
+}
+console.log('PASS balance polling only reads the matching result and preserves edits');
+
 const signedAt=Date.now();
 context.channels=[{id:'fixture',name:'fixture',type:'newapi',auth:{},options:{},lastResult:{ok:true,action:'checkin',at:signedAt}}];
 await context.run('fixture','me');

@@ -4,6 +4,7 @@ import { adapters } from "../src/adapters/index.js";
 import { channelFetch } from "../src/channel-transport.js";
 import { WORKER_CHECKIN_BATCH_KEY, WORKER_CHECKIN_BATCH_SIZE } from "../src/worker-checkin-batches.js";
 import { loadWorker, memoryKV } from "./test-helpers.mjs";
+import { queryLiziBalance } from "./gha-auth-test.mjs";
 
 const {
   default: worker, runSelectedCheckin, runScheduled, batchCheckinCore,
@@ -21,6 +22,55 @@ function call(env, path, { method = "GET", body, login = false, secret, raw } = 
   if (secret) headers["X-Cron-Secret"] = secret;
   return worker.fetch(new Request("https://hub.example.com" + path, { method, headers, ...(body !== undefined || raw !== undefined ? { body: raw ?? JSON.stringify(body) } : {}) }), env);
 }
+
+test("lizi 余额只分发单账号只读任务，回传保留签到结论且不发通知", async () => {
+  const env = { ...makeEnv(), TG_BOT_TOKEN: "unused", TG_CHAT_ID: "123" };
+  const channel = { id: "lizi", name: "lizi", type: "sub2api", baseUrl: "https://tokenrouter.cv",
+    auth: { accessToken: "private-access" }, options: { runner: "gha_browser", trackUsage: true },
+    lastResult: { action: "checkin", ok: true, at: Date.now() - 10000 } };
+  env.CHECKIN_KV = memoryKV({ channels: [channel] });
+  const requests = [];
+  let event;
+  globalThis.fetch = async (url, init) => {
+    requests.push(`${init.method} ${url}`);
+    if (new URL(url).hostname === "api.github.com") {
+      event = JSON.parse(init.body);
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ ok: true, user: { balance: 12.5, email: "private@example.com" } });
+  };
+  const start = async ch => (await call(env, "/api/checkin", { login: true, method: "POST", body: { action: "me", channel: ch } })).json();
+  const report = async result => (await call(env, "/api/gh/result", { method: "POST", body: { secret: env.CRON_SECRET, results: [result] } })).json();
+  assert.equal((await start({ ...channel, auth: {} })).ok, false);
+  assert.equal(requests.length, 0);
+  const task = await start(channel);
+  assert.equal(task.pending, true);
+  assert.equal(event.event_type, "auth-test");
+  assert.deepEqual(event.client_payload.runners, ["gha_api"]);
+  assert.equal(event.client_payload.task, "lizi-balance");
+  assert.deepEqual(event.client_payload.names, [channel.name]);
+  assert.doesNotMatch(JSON.stringify(event), /private-access/);
+  const context = event.client_payload.executionContext;
+  assert.equal(context.id, task.balanceJob);
+  await assert.rejects(queryLiziBalance({ ...channel, auth: {} }, context), /changed/);
+  const result = await queryLiziBalance(channel, context);
+  assert.equal(result.ok, true);
+  assert.doesNotMatch(JSON.stringify(result), /private@/);
+  assert.equal((await report(result)).merged, 1);
+  assert.equal((await report(result)).merged, 0);
+  const [saved] = env.CHECKIN_KV.read("channels");
+  assert.equal(saved.quotaInfo.balance, 12.5);
+  assert.equal(saved.lastResult.action, "me");
+  assert.equal(saved.lastResult.execution.id, task.balanceJob);
+  assert.equal(saved.lastCheckinResult.at, channel.lastResult.at);
+  assert.deepEqual(requests, ["POST https://api.github.com/repos/owner/repo/dispatches", "GET https://tokenrouter.cv/checkin/api/me"]);
+  assert.deepEqual(env.CHECKIN_KV.writes.map(w => w.key), ["channels"]);
+  await start(saved);
+  const newer = { ...result, executionContext: event.client_payload.executionContext };
+  env.CHECKIN_KV = memoryKV({ channels: [{ ...saved, auth: { accessToken: "new-account" } }] });
+  assert.equal((await report(newer)).merged, 0);
+  assert.equal(env.CHECKIN_KV.writes.length, 0);
+});
 
 test("所有管理/诊断/GitHub/TG 设置接口都在统一鉴权之后", async () => {
   const env = makeEnv();

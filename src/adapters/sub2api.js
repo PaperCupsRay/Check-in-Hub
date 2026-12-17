@@ -245,15 +245,24 @@ function failureMessage(data, fallback) {
 }
 
 // lizi 的独立签到页和主站共用 Sub2API 登录态，接口均从站点根目录起算。
-function isLizi(channel) {
+export function isLizi(channel) {
   try { return new URL(channel.baseUrl).origin === "https://tokenrouter.cv"; }
   catch { return false; }
 }
 
-function liziCheckin(adapter, channel, submit) {
+function liziAction(adapter, channel, action) {
   const accessToken = String(pickAuth(channel).accessToken).trim().replace(/^Bearer\s+/i, "");
   const active = { ...channel, baseUrl: new URL(channel.baseUrl).origin, auth: { ...channel.auth, accessToken } };
   return adapter.withAuthRetry(active, async (token, authVia) => {
+    if (action === "me") {
+      const res = await adapter.request(active, "/checkin/api/me", { token });
+      const user = res.data?.user;
+      if (!res.ok || res.data?.ok !== true || !Number.isFinite(user?.balance)) {
+        return classifyCheckinFailure(res, active, { stage: "me" });
+      }
+      return { ok: true, httpStatus: res.status, message: "ok",
+        user: { id: user.id, username: user.name || "", balance: user.balance } };
+    }
     const month = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 7);
     const boot = await adapter.request(active, `/checkin/api/boot?month=${month}`, { token });
     const me = boot.data?.me;
@@ -266,7 +275,7 @@ function liziCheckin(adapter, channel, submit) {
       todayReward: me.checkedIn ? me.entry?.amount ?? null : null, balance: me.user?.balance ?? null,
     };
     const reason = me.eligibility?.error ? "暂时无法查询签到资格" : "今日消费未达标";
-    if (!submit) return { ok: true, httpStatus: boot.status, status,
+    if (action === "status") return { ok: true, httpStatus: boot.status, status,
       message: me.checkedIn ? "今日已签到" : blocked ? reason : "今日未签到" };
     if (!me.checkedIn && blocked) return { ok: false, retryable: false, message: reason, status };
 
@@ -766,6 +775,7 @@ export const sub2apiAdapter = {
   },
 
   async me(channel) {
+    if (isLizi(channel)) return liziAction(this, channel, "me");
     return this.withAuthRetry(channel, async (token) => {
       const tz = encodeURIComponent(timezoneOf(channel));
       const res = await this.request(channel, `/api/v1/auth/me?timezone=${tz}`, { token });
@@ -789,7 +799,7 @@ export const sub2apiAdapter = {
   },
 
   async status(channel) {
-    if (isLizi(channel)) return liziCheckin(this, channel, false);
+    if (isLizi(channel)) return liziAction(this, channel, "status");
     return this.withAuthRetry(channel, async (token) => {
       const tz = encodeURIComponent(timezoneOf(channel));
       let res = await this.request(channel, `/api/v1/check-in/status?timezone=${tz}`, { token });
@@ -1127,7 +1137,7 @@ export const sub2apiAdapter = {
   },
 
   async checkin(channel) {
-    if (isLizi(channel)) return liziCheckin(this, channel, true);
+    if (isLizi(channel)) return liziAction(this, channel, "checkin");
     return this.withAuthRetry(channel, async (token, authVia) => {
       const auth = pickAuth(channel);
       // HAR observed empty JSON body {}; timezone/turnstile are optional extras

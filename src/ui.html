@@ -1807,16 +1807,39 @@
       }
     }
 
+    async function waitForBalance(original, job) {
+      showToast(`${original.name}：余额查询已排队`, job.message, "info", 5000);
+      try {
+        for (let i = 0; i < 24; i++) {
+          await new Promise(resolve => setTimeout(resolve, 5000));
+          if (!channels.includes(original)) return { ignored: true };
+          const data = await apiRequest("/api/kv/channels");
+          const index = channels.indexOf(original);
+          if (index < 0) return { ignored: true };
+          const remote = data.channels?.find(c => c.id === original.id && c.name === original.name);
+          const last = remote?.lastResult;
+          if (last?.action !== "me" || last.execution?.id !== job.balanceJob) continue;
+          channels[index] = remote;
+          saveChannels({ skipKv: true });
+          const level = last.ok ? "ok" : "err";
+          log(`${original.name} ${last.summary}`, level);
+          showToast(original.name, last.summary, level, 5000);
+          return last;
+        }
+        showToast(original.name, "余额任务尚未回传，请稍后刷新面板查看", "info", 5000);
+      } catch (e) {
+        showToast(original.name, `读取余额结果失败，请稍后刷新面板。${e.message}`, "err", 5000);
+      }
+      return job;
+    }
+
     async function runChannel(id, action) {
       const original = channels.find((c) => c.id === id);
       if (!original) return;
       // 请求期间允许用户编辑/删除/重排；返回结果不能写穿到新配置或别的渠道。
       let ch = { ...original, auth: { ...(original.auth || {}) }, options: { ...(original.options || {}) } };
-      // Actions 只承接签到；其他动作保持其原有只读/手动语义。
       const runner = routingHelpers.channelRunner(ch);
-      // 额外动作（如 linux.sb 抽称号）没有对应的 GHA 流程，会直接在 Worker 跑；
-      // 渠道配了别的通道时说明一句，免得「为什么这个动作出口不一样」变成玄学。
-      if (runner !== "worker" && action !== "checkin") {
+      if (runner !== "worker" && action !== "checkin" && action !== "me") {
         log(`${ch.name}：${actionLabel(action)} 只在 Worker 直连执行（该渠道通道为 ${runner}）`, "info");
       }
       if (action === "checkin" && runner !== "worker") {
@@ -1830,6 +1853,7 @@
           log(`${ch.name}：渠道已变更，忽略旧请求的写回结果`, "info");
           return { ...data, ignored: true };
         }
+        if (action === "me" && data.pending && data.balanceJob) return waitForBalance(original, data);
         if (data.tokens) {
           ch = mergeTokens(ch, data.tokens);
         }
@@ -2403,8 +2427,12 @@
         return;
       }
       btn.disabled = true;
+      if (act === "me") btn.textContent = "查询中…";
       try { await runChannel(id, act); }
-      finally { btn.disabled = false; }
+      finally {
+        btn.disabled = false;
+        if (act === "me") btn.textContent = "余额";
+      }
     });
 
 

@@ -45,11 +45,29 @@ class LiziBrowser(unittest.IsolatedAsyncioTestCase):
 
     async def test_lizi_verification_timeout_requires_user_and_never_posts(self):
         self.ready.side_effect = TimeoutError()
-        result = await self.run_lizi(self.response({'ok': True, 'me': {'ok': True, 'checkedIn': False}}))
+        result = await self.run_lizi(self.response({'ok': True, 'me': {'ok': True, 'checkedIn': False, 'user': {'balance': 0}}}))
+        self.assertEqual(result['quotaInfo'], {'balance': 0})
         self.assertFalse(result['ok'])
         self.assertFalse(mod.browser_retryable(result))
         self.assertIn('手动签到', result['message'])
         self.click.assert_not_awaited()
+
+    async def test_lizi_only_retries_confirmed_script_network_failure_before_widget_load(self):
+        for error, frames, retry in [('net::ERR_CONNECTION_RESET', 0, True), ('NS_ERROR_NET_TIMEOUT', 0, True),
+                                     ('net::ERR_CONNECTION_RESET', 1, False), ('net::ERR_ABORTED', 0, False)]:
+            with self.subTest(error=error, frames=frames):
+                self.page.locator.return_value.count = AsyncMock(return_value=frames)
+                def fail_wait(**kwargs):
+                    listener = self.page.on.call_args.args[1]
+                    listener(unittest.mock.Mock(resource_type='script', failure=error,
+                                                url='https://challenges.cloudflare.com/turnstile/v0/api.js'))
+                    raise TimeoutError()
+                self.ready.side_effect = fail_wait
+                self.page.goto.reset_mock()
+                result = await self.run_lizi(self.response({'ok': True, 'me': {'ok': True, 'checkedIn': False}}))
+                self.assertEqual(mod.browser_retryable(result), retry)
+                self.assertFalse(result['ok'])
+                self.click.assert_not_awaited()
 
     async def test_lizi_bad_boot_is_not_success(self):
         result = await self.run_lizi(self.response({'ok': True, 'me': {'ok': True}}))

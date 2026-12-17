@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runAction } from "../src/adapters/index.js";
 import { withChannelTransport } from "../src/channel-transport.js";
+import { probeLiziNetwork } from "./gha-auth-test.mjs";
 
 const baseUrl = "https://tokenrouter.cv";
 const boot = (checkedIn, extra = {}) => ({ ok: true, me: {
@@ -23,6 +24,52 @@ function fixture(replies, overrides = {}) {
 }
 const statusPath = "GET /checkin/api/boot";
 const config = enabled => ({ ok: true, turnstile: { enabled } });
+
+test("lizi network diagnostics only read public resources and never expose proxy details", async () => {
+  const calls = [];
+  const result = await probeLiziNetwork(async (url, init) => {
+    calls.push([url, Object.keys(init)]);
+    if (url.startsWith(baseUrl)) return Response.json({ ok: true });
+    throw new Error("curl 60 private-proxy-details");
+  });
+  assert.deepEqual(calls, [[baseUrl + "/checkin/api/config", ["signal"]],
+    ["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit", ["signal"]]]);
+  assert.deepEqual(result, { config: "ok", script: "curl 60" });
+});
+
+test("lizi balance uses the check-in profile and preserves zero without exposing private fields", async () => {
+  const { run, calls } = fixture([{ ok: true, user: { id: "42", name: "fixture", balance: 0, email: "private@example.com" } }],
+    { baseUrl: baseUrl + "/checkin/" });
+  const result = await run("me");
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.user, { id: "42", username: "fixture", balance: 0 });
+  assert.doesNotMatch(JSON.stringify(result), /private@/);
+  assert.deepEqual(calls.map(c => c.path), ["GET /checkin/api/me"]);
+  assert.equal(calls[0].auth, "Bearer fixture");
+});
+
+test("lizi balance refreshes an expired token, never claims a reward", async () => {
+  const { run, calls } = fixture([Response.json({ ok: false }, { status: 401 }),
+    { code: 0, data: { access_token: "fresh", refresh_token: "rotated" } }, boot(false).me],
+    { auth: { accessToken: "old", refreshToken: "original" } });
+  const result = await run("me");
+  assert.equal(result.user.balance, 12);
+  assert.equal(result.tokens.refreshToken, "rotated");
+  assert.equal(calls[2].auth, "Bearer fresh");
+  assert.deepEqual(calls.map(c => c.path), ["GET /checkin/api/me", "POST /api/v1/auth/refresh", "GET /checkin/api/me"]);
+});
+
+test("lizi rejects missing balances and forbidden HTML without reporting zero", async () => {
+  for (const response of [{ ok: true, user: {} }, { ok: false, user: { balance: 1 } },
+    new Response("<html>Just a moment</html>", { status: 403 })]) {
+    const { run, calls } = fixture([response]);
+    const result = await run("me");
+    assert.equal(result.ok, false);
+    assert.equal(result.user, undefined);
+    assert.equal(result.diagnostic.stage, "me");
+    assert.equal(calls.length, 1);
+  }
+});
 
 test("lizi uses the boot status and skips an already claimed reward", async () => {
   const { run, calls } = fixture([boot(false), boot(true)], { baseUrl: baseUrl + "/checkin/" });

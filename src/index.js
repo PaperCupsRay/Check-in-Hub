@@ -1,4 +1,5 @@
 import { listAdapters, runAction, getAdapter } from "./adapters/index.js";
+import { isLizi } from "./adapters/sub2api.js";
 import { createCredentialHelpers, applyChannelTokens, authSnapshot } from "./channel-credentials.js";
 import { normalizeCookie } from "./cookies.js";
 import { createRequestBudget, withRequestPolicy } from "./request-policy.js";
@@ -205,7 +206,8 @@ async function ghDispatchChannels(env, runners, names, extraPayload = {}) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        event_type: extraPayload.task === "keepalive" ? "keepalive-run" : "checkin-run",
+        event_type: extraPayload.task === "keepalive" ? "keepalive-run" :
+          extraPayload.task === "lizi-balance" ? "auth-test" : "checkin-run",
         client_payload: {
           runners,
           names,
@@ -414,6 +416,19 @@ async function handleCheckin(request, env) {
 
   try {
     getAdapter(channel.type);
+    // lizi 拒绝 Worker 出口（公开配置也返回 403）。只下发已保存账号的只读诊断任务。
+    if (action === "me" && channel.type === "sub2api" && isLizi(channel) && ghFallbackAvailable(env) && kvBound(env)) {
+      const matches = (await getChannels(env)).filter(item => item.name === channel.name);
+      const saved = matches[0];
+      if (matches.length !== 1 || saved.enabled === false || !sameChannel(saved, channel) ||
+          authSnapshot(saved.auth) !== authSnapshot(channel.auth)) {
+        return json({ ok: false, message: "请先保存并启用唯一名称的 lizi 渠道，再查询余额" }, 422);
+      }
+      const { executionContext } = await withExecutionContext(saved);
+      await ghDispatchChannels(env, ["gha_api"], [saved.name], { task: "lizi-balance", executionContext });
+      return json({ ok: false, pending: true, action, via: "gha_api", balanceJob: executionContext.id,
+        message: "GitHub Actions 正在查询余额，结果将自动更新" });
+    }
     let result, via = "worker";
     if (action === "checkin") {
       ({ result, via } = await checkinWithFallback(channel, env));
@@ -1444,6 +1459,22 @@ async function handleGhResult(request, env) {
     return json({ ok: false, error: `读取 KV 失败: ${err.message}` }, 500);
   }
   const byName = new Map(channels.map(channel => [channel.name, channel]));
+  // 只读查询独立回传，不进入签到补试、签到统计或 Telegram 推送。
+  if (results.some(r => r?.action === "me")) {
+    const result = results[0];
+    const item = byName.get(result?.name);
+    const context = safeExecutionContext(result?.executionContext);
+    if (results.length !== 1 || !context || item?.type !== "sub2api" || !isLizi(item) || item.enabled === false ||
+        (result.ok && !Number.isFinite(result.quotaInfo?.balance))) {
+      return json({ ok: false, error: "无效的余额回传" }, 400);
+    }
+    const { accepted } = await persistChannelOutcomes(env, [{ item, result, action: "me", source: "余额", crossExit: true,
+      execution: await executionResultRecord(item, result),
+      guard: latest => latest.lastResult?.execution?.id !== context.id && !(latest.lastResult?.at > context.at) &&
+        executionContextMatches(latest, context),
+    }]);
+    return json({ ok: true, merged: accepted.length });
+  }
   const outcomes = [], ordered = [];
   let stale = 0;
   for (const result of results) {
