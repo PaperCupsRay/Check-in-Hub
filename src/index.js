@@ -1459,16 +1459,19 @@ async function handleGhResult(request, env) {
     return json({ ok: false, error: `读取 KV 失败: ${err.message}` }, 500);
   }
   const byName = new Map(channels.map(channel => [channel.name, channel]));
-  // 只读查询独立回传，不进入签到补试、签到统计或 Telegram 推送。
-  if (results.some(r => r?.action === "me")) {
+  // 只读查询和已签到记录同步不触发新一轮签到、补试或 Telegram 推送。
+  if (results.some(r => r?.action === "me" || r?.action === "lizi-sync")) {
     const result = results[0];
     const item = byName.get(result?.name);
     const context = safeExecutionContext(result?.executionContext);
+    const sync = result?.action === "lizi-sync";
     if (results.length !== 1 || !context || item?.type !== "sub2api" || !isLizi(item) || item.enabled === false ||
-        (result.ok && !Number.isFinite(result.quotaInfo?.balance))) {
-      return json({ ok: false, error: "无效的余额回传" }, 400);
+        (result.ok && !Number.isFinite(result.quotaInfo?.balance)) ||
+        (sync && (result.ok !== true || !Number.isFinite(result.quotaInfo?.lastReward) || !/^[a-f0-9]{64}$/.test(result.liziProxyId)))) {
+      return json({ ok: false, error: "无效的 lizi 查询结果" }, 400);
     }
-    const { accepted } = await persistChannelOutcomes(env, [{ item, result, action: "me", source: "余额", crossExit: true,
+    const { accepted } = await persistChannelOutcomes(env, [{ item, result, action: sync ? "checkin" : "me",
+      source: sync ? "gha" : "余额", crossExit: true,
       execution: await executionResultRecord(item, result),
       guard: latest => latest.lastResult?.execution?.id !== context.id && !(latest.lastResult?.at > context.at) &&
         executionContextMatches(latest, context),
@@ -1484,6 +1487,9 @@ async function handleGhResult(request, env) {
         result.channelId != null && result.channelId !== item.id) { stale++; continue; }
     if (result.executionContext != null && !await executionContextMatches(item, result.executionContext)) { stale++; continue; }
     if ((!result.ok || resultPending(result)) && checkinSucceededToday(item)) { stale++; continue; }
+    if (result.ok && item.type === "sub2api" && isLizi(item) && item.lastCheckinResult?.liziProxyId) {
+      result.liziProxyId = item.lastCheckinResult.liziProxyId;
+    }
     const execution = await executionResultRecord(item, result);
     const retry = await scheduleDeferredRetry(env, item, result);
     const outcome = { item, result: retry ? { ...result, pending: true,

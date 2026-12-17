@@ -22,7 +22,8 @@ export function createCheckinStateHelpers() {
         .filter(record => helpers.isCheckinResult(record) && Number.isFinite(record.at))
         .sort((left, right) => right.at - left.at)[0];
       return { ...channel, lastResult,
-        ...(successful ? { lastCheckinResult: { ok: true, action: "checkin", at: successful.at } } : {}),
+        ...(successful ? { lastCheckinResult: { ok: true, action: "checkin", at: successful.at,
+          ...(successful.liziProxyId ? { liziProxyId: successful.liziProxyId } : {}) } } : {}),
         ...(attempt ? { lastCheckinAttempt: { ok: attempt.ok === true, action: "checkin", at: attempt.at,
           ...(attempt.pending || attempt.degraded ? { pending: true } : {}),
           ...(attempt.execution ? { execution: { ...attempt.execution } } : {}) } } : {}) };
@@ -40,6 +41,7 @@ export function lastResultRecord(result, { action = "checkin", source = action, 
   return { ok: !!result?.ok, pending: resultPending(result), action,
     attempts: result?.attempts ?? null, maxAttempts: result?.maxAttempts ?? null,
     summary: `${source}: ${result?.message || (result?.ok ? "ok" : "failed")}`, at,
+    ...(action === "checkin" && result.ok && /^[a-f0-9]{64}$/.test(result.liziProxyId || "") ? { liziProxyId: result.liziProxyId } : {}),
     ...(diagnostic ? { diagnostic } : {}), ...(deferredRetry ? { deferredRetry } : {}), ...(execution ? { execution } : {}) };
 }
 

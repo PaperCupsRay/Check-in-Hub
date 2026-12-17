@@ -146,7 +146,7 @@ class BrowserRetry(unittest.IsolatedAsyncioTestCase):
             mod.fetch_all_channels()
         self.assertEqual([call.args[0] for call in request.call_args_list],['/api/kv/channels?execution=checkin']*2)
 
-    async def test_lizi_trial_pins_one_verified_pool_proxy_without_persisting_it(self):
+    async def test_lizi_sync_reads_confirmed_status_and_reuses_only_the_verified_node(self):
         import hashlib
         proxy = 'https://selected.invalid:443'
         proxy_id = hashlib.sha256(proxy.encode()).hexdigest()
@@ -154,28 +154,49 @@ class BrowserRetry(unittest.IsolatedAsyncioTestCase):
         channel = {'name': 'LIZI', 'baseUrl': mod.LIZI_ORIGIN, 'type': 'sub2api', 'executionContext': snapshot,
                    'options': {'runner': 'gha_browser'}, 'auth': {'accessToken':'fixture', 'refreshToken':'private'}}
         entry = {'name':'LIZI', 'executionContext':snapshot, 'liziProxyId':proxy_id}
-        run = AsyncMock(return_value={'ok': False, 'message':'manual verification'})
+        run = AsyncMock(return_value={'ok': True, 'message':'already', 'name':'LIZI'})
+        page = unittest.mock.MagicMock()
+        profile = {'ok':True, 'checkedIn':True, 'entry':{'amount':10}, 'user':{'balance':60}}
+        page.request.get = AsyncMock(return_value=unittest.mock.Mock(ok=True, json=AsyncMock(return_value=profile)))
         with patch.object(mod, 'HUB', 'https://hub.invalid'), patch.object(mod, 'ALLOW_MITM_PROXY', False), \
              patch.object(mod, 'fetch_all_channels', return_value=[channel]), patch.object(mod, 'requested_names', return_value=['LIZI']), \
-             patch.object(mod, 'requested_continuations', return_value=[entry]), patch.object(mod, 'requested_runners', return_value=['gha_browser']), \
+             patch.object(mod, 'requested_continuations', return_value=[entry]) as requests, patch.object(mod, 'requested_runners', return_value=['gha_browser']), \
+             patch.object(mod, 'browser_page') as browser, patch('builtins.open', mock_open()), \
              patch.object(mod, 'load_api_fallback_targets', return_value=[]), patch.object(mod, 'fetch_proxies', return_value=['https://other.invalid:443',proxy]), \
              patch.object(mod, '_peer_cert_sha256', return_value='direct'), patch.object(mod, 'proxy_is_safe', return_value=(True,'')) as safety, \
              patch.object(mod, 'run_browser_channel',run), patch.object(mod, 'log'), patch.object(mod, 'report_results') as report:
+            browser.return_value.__aenter__.return_value = page
             await mod.main()
             safety.assert_called_once_with(proxy, 'tokenrouter.cv', 'direct')
-            trial = run.await_args.args[0]
-            self.assertEqual(mod.browser_attempt_plan(trial, []), [proxy])
-            self.assertEqual(trial['auth'], {'accessToken':'fixture'})
-            self.assertNotIn('proxyUrl', channel['options'])
-            self.assertIn('refreshToken', channel['auth'])
+            run.assert_not_awaited()
+            browser.assert_called_once_with(proxy)
+            page.request.get.assert_awaited_once()
+            self.assertEqual(page.request.get.await_args.args, (mod.LIZI_ORIGIN + '/checkin/api/me',))
+            page.request.post.assert_not_called()
+            result = report.call_args.args[0][0]
+            self.assertEqual(result['quotaInfo'], {'lastReward':10, 'balance':60})
+            self.assertEqual(result['liziProxyId'], proxy_id)
+            self.assertNotIn('private', str(result))
+            profile['checkedIn'] = False
+            with self.assertRaises(ValueError): await mod.main()
             safety.return_value = (False, 'mismatch')
             with self.assertRaises(ValueError): await mod.main()
             entry['liziProxyId'] = 'unknown'
             with self.assertRaises(ValueError): await mod.main()
             entry['executionContext'] = {**snapshot, 'fingerprint':'a'*64}
             with self.assertRaises(ValueError): await mod.main()
-            run.assert_awaited_once()
-            report.assert_not_called()
+            report.assert_called_once()
+            requests.return_value = []
+            channel['lastCheckinResult'] = {'ok':True,'liziProxyId':proxy_id}
+            safety.return_value = (True, '')
+            await mod.main()
+            active = run.await_args.args[0]
+            self.assertEqual(mod.browser_attempt_plan(active, []), [proxy]*3)
+            self.assertNotIn('proxyUrl', channel['options'])
+            channel['options']['proxyUrl'] = 'https://fixed.invalid:443'
+            await mod.main()
+            self.assertEqual(run.await_args.args[0]['options']['proxyUrl'], 'https://fixed.invalid:443')
+            self.assertIsNone(mod.lizi_pool_proxy([], proxy_id))
 
     async def test_combined_workflow_keeps_api_successes_out_of_the_browser_job(self):
         channels=[{'name':name,'type':'newapi','baseUrl':'https://fixture.invalid','options':{'runner':runner}} for name,runner in

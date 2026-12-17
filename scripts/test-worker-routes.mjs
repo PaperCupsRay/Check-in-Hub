@@ -5,6 +5,7 @@ import { channelFetch } from "../src/channel-transport.js";
 import { WORKER_CHECKIN_BATCH_KEY, WORKER_CHECKIN_BATCH_SIZE } from "../src/worker-checkin-batches.js";
 import { loadWorker, memoryKV } from "./test-helpers.mjs";
 import { queryLiziBalance } from "./gha-auth-test.mjs";
+import { withExecutionContext } from "../src/channel-execution.js";
 
 const {
   default: worker, runSelectedCheckin, runScheduled, batchCheckinCore,
@@ -22,6 +23,32 @@ function call(env, path, { method = "GET", body, login = false, secret, raw } = 
   if (secret) headers["X-Cron-Secret"] = secret;
   return worker.fetch(new Request("https://hub.example.com" + path, { method, headers, ...(body !== undefined || raw !== undefined ? { body: raw ?? JSON.stringify(body) } : {}) }), env);
 }
+
+test("lizi 确认已签到后同步到账金额和节点，拒绝重复回传，查余额保留节点", async () => {
+  const channel = { id: "lizi", name: "LIZI", type: "sub2api", baseUrl: "https://tokenrouter.cv", auth: {}, options: {} };
+  const env = { ...makeEnv(), CHECKIN_KV: memoryKV({ channels: [channel] }) };
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; throw Error("unexpected notification"); };
+  const report = async result => (await call(env, "/api/gh/result", { method: "POST", body: { secret: env.CRON_SECRET, results: [result] } })).json();
+  const { executionContext } = await withExecutionContext(channel);
+  const sync = { name: channel.name, action: "lizi-sync", ok: true, liziProxyId: "a".repeat(64),
+    quotaInfo: { lastReward: 10, balance: 60 }, executionContext, message: "今日已签到" };
+  assert.equal((await report({ ...sync, ok: false })).ok, false);
+  assert.equal((await report({ ...sync, liziProxyId: "invalid" })).ok, false);
+  assert.equal((await report(sync)).merged, 1);
+  assert.equal((await report(sync)).merged, 0);
+  const [saved] = env.CHECKIN_KV.read("channels");
+  assert.equal(saved.lastResult.action, "checkin");
+  assert.equal(saved.lastCheckinResult.liziProxyId, sync.liziProxyId);
+  assert.equal(saved.quotaInfo.balance, 60);
+  assert.equal(saved.quotaInfo.lastReward, 10);
+  assert.equal((await report({ name: saved.name, action: "me", ok: true, quotaInfo: { balance: 59 },
+    executionContext: (await withExecutionContext(saved)).executionContext })).merged, 1);
+  const [current] = env.CHECKIN_KV.read("channels");
+  assert.deepEqual(current.lastCheckinResult, saved.lastCheckinResult);
+  assert.deepEqual(current.options, {});
+  assert.equal(requests, 0);
+});
 
 test("lizi 余额只分发单账号只读任务，回传保留签到结论且不发通知", async () => {
   const env = { ...makeEnv(), TG_BOT_TOKEN: "unused", TG_CHAT_ID: "123" };

@@ -1237,6 +1237,13 @@ async def lizi_boot(page, access):
     return await pending.value
 
 
+async def lizi_profile(page, access):
+    response = await page.request.get(LIZI_ORIGIN + "/checkin/api/me", timeout=12000, max_redirects=0,
+                                      headers={"Authorization": "Bearer " + access})
+    data = await response.json() if response.ok else {}
+    return data if data.get("ok") is True else {}
+
+
 async def lizi_browser_checkin(page, name, auth, proxy):
     result = {"name": name, "ok": False}
     access = re.sub(r"^Bearer\s+", "", (auth.get("accessToken") or auth.get("token") or "").strip(), flags=re.I)
@@ -1312,6 +1319,12 @@ async def lizi_browser_checkin(page, name, auth, proxy):
 
         already = me["checkedIn"] or data.get("alreadyCheckedIn") is True
         reward = (data.get("entry") or {}).get("amount")
+        # 提交回执包含发奖前余额。查询失败时保留已确认的奖励，不重复提交。
+        if not me["checkedIn"]:
+            try:
+                data = await lizi_profile(page, access)
+            except Exception:
+                data = {}
         balance = (data.get("user") or {}).get("balance")
         message = "今日已签到" if already else "签到成功"
         if reward is not None:
@@ -5589,24 +5602,43 @@ async def run_browser_channel(channel, safe, job_deadline, *, run=None, sleep=as
     return r
 
 
-def lizi_proxy_trial(channel, proxy_id):
-    """只在指定的单次任务中使用已启用的匿名节点，不写回代理配置。"""
+def lizi_pool_proxy(proxies, proxy_id):
+    """从当前启用的匿名 HTTPS 节点中匹配上次成功的出口，按 lizi 域名单独校验证书。"""
     import hashlib
 
-    if (channel.get("type") != "sub2api" or channel.get("baseUrl", "").rstrip("/") != LIZI_ORIGIN
-            or fixed_browser_proxy(channel) or ALLOW_MITM_PROXY):
-        raise ValueError("该渠道不允许临时代理测试")
-    proxy = next((p for p in fetch_proxies() if p.startswith("https://") and not split_proxy(p)[1]
+    if ALLOW_MITM_PROXY:
+        return None
+    proxy = next((p for p in proxies if p.startswith("https://") and not split_proxy(p)[1]
                   and hashlib.sha256(p.encode()).hexdigest() == proxy_id), None)
     if not proxy:
-        raise ValueError("指定的代理已停用或不在代理池中")
+        return None
     host = urllib.parse.urlsplit(LIZI_ORIGIN).hostname
-    direct_fp = _peer_cert_sha256(host, 443)
-    if not direct_fp or not proxy_is_safe(proxy, host, direct_fp)[0]:
-        raise ValueError("指定节点未通过目标站 TLS 校验，已停止测试")
-    log("lizi 单次代理测试：已确认节点和目标站证书")
-    return {**channel, "auth": {"accessToken": (channel.get("auth") or {}).get("accessToken")},
-            "options": {**(channel.get("options") or {}), "proxyUrl": proxy, "retryCount": 0}}
+    try:
+        direct_fp = _peer_cert_sha256(host, 443)
+        if direct_fp and proxy_is_safe(proxy, host, direct_fp)[0]:
+            return proxy
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+async def sync_lizi_checkin(channel, proxy_id):
+    if (channel.get("type") != "sub2api" or channel.get("baseUrl", "").rstrip("/") != LIZI_ORIGIN
+            or fixed_browser_proxy(channel)):
+        raise ValueError("该渠道不允许同步 lizi 签到记录")
+    proxy = lizi_pool_proxy(fetch_proxies(), proxy_id)
+    if not proxy:
+        raise ValueError("指定节点不可用或未通过目标站 TLS 校验")
+    access = re.sub(r"^Bearer\s+", "", channel["auth"]["accessToken"].strip(), flags=re.I)
+    async with browser_page(proxy) as page:
+        data = await lizi_profile(page, access)
+    reward = (data.get("entry") or {}).get("amount")
+    balance = (data.get("user") or {}).get("balance")
+    if data.get("checkedIn") is not True or reward is None or balance is None:
+        raise ValueError("站点未确认签到及到账余额，未同步")
+    return {"name": channel["name"], "ok": True, "action": "lizi-sync", "liziProxyId": proxy_id,
+            "executionContext": channel["executionContext"], "quotaInfo": {"lastReward": reward, "balance": balance},
+            "message": f"今日已签到，奖励 ${reward}，余额 ${balance}"}
 
 
 async def main():
@@ -5620,10 +5652,9 @@ async def main():
     channels = select_browser_channels(all_channels, only, requested_runners(), fallbacks, continuations)
     if any("liziProxyId" in entry for entry in continuations):
         if len(continuations) != 1 or len(channels) != 1 or only != [channels[0]["name"]]:
-            raise ValueError("单次代理测试必须匹配唯一且配置未变更的渠道")
-        trial = lizi_proxy_trial(channels[0], continuations[0]["liziProxyId"])
-        result = await run_browser_channel(trial, [], time.monotonic() + CHANNEL_BUDGET_S)
-        log(f"lizi 单次代理测试结果：{result['message']}")
+            raise ValueError("签到记录同步必须匹配唯一且配置未变更的渠道")
+        result = await sync_lizi_checkin(channels[0], continuations[0]["liziProxyId"])
+        report_results([result])
         return
     log(f"browser 通道匹配 {len(channels)} 个: {[c['name'] for c in channels]}")
 
@@ -5699,6 +5730,13 @@ async def main():
     # 面板上那个渠道会一直停在「已触发」，比拿到一条失败记录更难排查。
     job_deadline = time.monotonic() + JOB_BUDGET_S
     for ch in channels:
+        proxy_id = (ch.get("lastCheckinResult") or {}).get("liziProxyId")
+        if (proxy_id and ch.get("type") == "sub2api" and ch["baseUrl"].rstrip("/") == LIZI_ORIGIN
+                and not (ch.get("options") or {}).get("proxyUrl")):
+            preferred = lizi_pool_proxy(proxies, proxy_id)
+            if preferred:
+                log("lizi 浏览器签到使用上次成功的代理，目标站证书已核对")
+                ch = {**ch, "options": {**(ch.get("options") or {}), "proxyUrl": preferred}}
         r = await run_browser_channel(ch, safe, job_deadline)
         log(f"  {'✅' if r['ok'] else '❌'} {r['name']}: {r['message']}")
         results.append(r)
