@@ -11,6 +11,52 @@ spec=importlib.util.spec_from_file_location('browser_checkin', pathlib.Path(__fi
 mod=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
+class LiziBrowser(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.page = unittest.mock.MagicMock(url=mod.LIZI_ORIGIN + '/checkin/')
+        self.page.goto = AsyncMock()
+        self.page.request.post = AsyncMock()
+        self.ready = self.page.locator.return_value.first.wait_for = AsyncMock()
+        self.click = self.page.locator.return_value.click = AsyncMock()
+        self.channel = {'name': 'lizi', 'type': 'sub2api', 'baseUrl': mod.LIZI_ORIGIN,
+                        'auth': {'accessToken': 'Bearer fixture', 'refreshToken': 'original'}}
+
+    def response(self, data, status=200):
+        return unittest.mock.Mock(status=status, ok=status == 200, json=AsyncMock(return_value=data))
+
+    async def run_lizi(self, *responses):
+        with patch.object(mod, 'browser_page') as browser, patch.object(mod, 'lizi_boot', side_effect=responses) as boot:
+            browser.return_value.__aenter__.return_value = self.page
+            result = await mod.sub2api_login_checkin(self.channel)
+            self.assertEqual(boot.await_args_list[0].args[1], 'fixture')
+            self.page.goto.assert_awaited_once()
+            return result
+
+    async def test_lizi_token_only_refresh_and_already_checked_in(self):
+        self.page.request.post.return_value = self.response({'code': 0, 'data': {'access_token': 'fresh', 'refresh_token': 'next'}})
+        result = await self.run_lizi(self.response({}, 401), self.response({'ok': True, 'me': {
+            'ok': True, 'checkedIn': True, 'entry': {'amount': 0.1}, 'user': {'balance': 5}}}))
+        self.assertTrue(result['ok'])
+        self.assertIn('今日已签到', result['message'])
+        self.assertEqual(result['newTokens'], {'accessToken': 'fresh', 'refreshToken': 'next'})
+        self.assertEqual(result['quotaInfo'], {'balance': 5, 'lastReward': 0.1})
+        self.assertEqual(self.page.request.post.await_args.args[0], mod.LIZI_ORIGIN + '/api/v1/auth/refresh')
+        self.click.assert_not_awaited()
+
+    async def test_lizi_verification_timeout_requires_user_and_never_posts(self):
+        self.ready.side_effect = TimeoutError()
+        result = await self.run_lizi(self.response({'ok': True, 'me': {'ok': True, 'checkedIn': False}}))
+        self.assertFalse(result['ok'])
+        self.assertFalse(mod.browser_retryable(result))
+        self.assertIn('手动签到', result['message'])
+        self.click.assert_not_awaited()
+
+    async def test_lizi_bad_boot_is_not_success(self):
+        result = await self.run_lizi(self.response({'ok': True, 'me': {'ok': True}}))
+        self.assertFalse(result['ok'])
+        self.click.assert_not_awaited()
+
+
 class BrowserRetry(unittest.IsolatedAsyncioTestCase):
     async def run_case(self, replies, *, retry=None, proxies=None, deadline=None):
         ch={'name':'fixture','type':'newapi','auth':{'token':'old'},'options':{}}

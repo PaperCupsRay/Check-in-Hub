@@ -244,6 +244,55 @@ function failureMessage(data, fallback) {
   return msg || reason || fallback;
 }
 
+// lizi 的独立签到页和主站共用 Sub2API 登录态，接口均从站点根目录起算。
+function isLizi(channel) {
+  try { return new URL(channel.baseUrl).origin === "https://tokenrouter.cv"; }
+  catch { return false; }
+}
+
+function liziCheckin(adapter, channel, submit) {
+  const accessToken = String(pickAuth(channel).accessToken).trim().replace(/^Bearer\s+/i, "");
+  const active = { ...channel, baseUrl: new URL(channel.baseUrl).origin, auth: { ...channel.auth, accessToken } };
+  return adapter.withAuthRetry(active, async (token, authVia) => {
+    const month = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 7);
+    const boot = await adapter.request(active, `/checkin/api/boot?month=${month}`, { token });
+    const me = boot.data?.me;
+    if (!boot.ok || boot.data?.ok !== true || me?.ok !== true || typeof me.checkedIn !== "boolean") {
+      return classifyCheckinFailure(boot, active, { stage: "status", preferDetail: true });
+    }
+    const blocked = me.eligibility?.enabled && !me.eligibility.eligible;
+    const status = {
+      enabled: !blocked, checkedInToday: me.checkedIn, checkInDate: me.date,
+      todayReward: me.checkedIn ? me.entry?.amount ?? null : null, balance: me.user?.balance ?? null,
+    };
+    const reason = me.eligibility?.error ? "暂时无法查询签到资格" : "今日消费未达标";
+    if (!submit) return { ok: true, httpStatus: boot.status, status,
+      message: me.checkedIn ? "今日已签到" : blocked ? reason : "今日未签到" };
+    if (!me.checkedIn && blocked) return { ok: false, retryable: false, message: reason, status };
+
+    let res = boot;
+    let data = me;
+    if (!me.checkedIn) {
+      const config = await adapter.request(active, "/checkin/api/config");
+      if (!config.ok || config.data?.ok !== true || typeof config.data.turnstile?.enabled !== "boolean") {
+        return classifyCheckinFailure(config, active, { stage: "status" });
+      }
+      if (config.data.turnstile.enabled) {
+        return { ok: false, needsBrowser: true, status, message: "lizi 签到需要在站点页面完成 Turnstile 验证" };
+      }
+      res = await adapter.request(active, "/checkin/api/checkin", { method: "POST", token });
+      data = res.data;
+      if (!res.ok || data?.ok !== true || (numOrNull(data.entry?.amount) == null && data.alreadyCheckedIn !== true)) {
+        return classifyCheckinFailure(res, active, { preferDetail: true });
+      }
+    }
+    const result = normalizeCheckin({ success: true, amount: data.entry?.amount,
+      balance: data.user?.balance, check_in_date: data.entry?.date || me.date },
+      { alreadyCheckedIn: me.checkedIn || data.alreadyCheckedIn === true });
+    return { ok: true, httpStatus: res.status, result, authVia, message: AUTH_VIA_LABEL[authVia] + result.message };
+  });
+}
+
 /* ------------------------------------------------------------------ *
  * 抽奖（林夕 k40 / 百倍 100xlabs 等同系站点）
  *
@@ -740,6 +789,7 @@ export const sub2apiAdapter = {
   },
 
   async status(channel) {
+    if (isLizi(channel)) return liziCheckin(this, channel, false);
     return this.withAuthRetry(channel, async (token) => {
       const tz = encodeURIComponent(timezoneOf(channel));
       let res = await this.request(channel, `/api/v1/check-in/status?timezone=${tz}`, { token });
@@ -1077,6 +1127,7 @@ export const sub2apiAdapter = {
   },
 
   async checkin(channel) {
+    if (isLizi(channel)) return liziCheckin(this, channel, true);
     return this.withAuthRetry(channel, async (token, authVia) => {
       const auth = pickAuth(channel);
       // HAR observed empty JSON body {}; timezone/turnstile are optional extras

@@ -1224,6 +1224,89 @@ async def auto_lottery_note(page, name, access, channel) -> str:
     return note
 
 
+LIZI_ORIGIN = "https://tokenrouter.cv"
+
+
+async def lizi_boot(page, access):
+    # 与站点福利页相同，只向同源签到页发送登录令牌，忽略页面首次匿名加载的响应。
+    async with page.expect_response(lambda r: r.url.startswith(LIZI_ORIGIN + "/checkin/api/boot?")
+                                    and r.request.headers.get("authorization") == "Bearer " + access,
+                                    timeout=15000) as pending:
+        await page.evaluate("([origin, token]) => window.postMessage({type: 'checkin:token', token}, origin)",
+                            [LIZI_ORIGIN, access])
+    return await pending.value
+
+
+async def lizi_browser_checkin(page, name, auth, proxy):
+    result = {"name": name, "ok": False}
+    access = re.sub(r"^Bearer\s+", "", (auth.get("accessToken") or auth.get("token") or "").strip(), flags=re.I)
+    refresh = auth.get("refreshToken")
+    email = auth.get("email") or auth.get("username")
+    try:
+        _, nav_ms = nav_opts(proxy)
+        await page.goto(LIZI_ORIGIN + "/checkin/", wait_until="domcontentloaded", timeout=nav_ms)
+        if page.url.split("?", 1)[0] != LIZI_ORIGIN + "/checkin/":
+            return {**result, "message": "lizi 签到页跳转异常"}
+        boot = await lizi_boot(page, access) if access else None
+        if boot is None or boot.status == 401:
+            methods = []
+            if refresh:
+                methods.append(("refresh", {"refresh_token": refresh}))
+            if email and auth.get("password"):
+                methods.append(("login", {"email": email, "password": auth["password"]}))
+            for method, body in methods:
+                response = await page.request.post(LIZI_ORIGIN + "/api/v1/auth/" + method,
+                                                   data=body, max_redirects=0, timeout=15000)
+                if not response.ok:
+                    continue
+                payload = await response.json()
+                tokens = payload.get("data") or {}
+                if payload.get("code") == 0 and tokens.get("access_token"):
+                    access = tokens["access_token"]
+                    result["newTokens"] = {"accessToken": access, "refreshToken": tokens.get("refresh_token") or refresh or ""}
+                    boot = await lizi_boot(page, access)
+                    break
+            if boot is None or boot.status == 401:
+                return {**result, "message": "lizi 凭证无效，请在主站登录后更新渠道凭证", "retryable": False}
+
+        payload = await boot.json() if boot.ok else {}
+        me = payload.get("me") or {}
+        if payload.get("ok") is not True or me.get("ok") is not True or not isinstance(me.get("checkedIn"), bool):
+            return {**result, "message": f"lizi 签到状态异常 HTTP {boot.status}"}
+        data = me
+        if not me["checkedIn"]:
+            eligibility = me.get("eligibility") or {}
+            if eligibility.get("enabled") and not eligibility.get("eligible"):
+                reason = "暂时无法查询签到资格" if eligibility.get("error") else "今日消费未达标"
+                return {**result, "message": reason, "retryable": False}
+            # 只等站点自己的验证组件就绪，不操作验证控件。需要人工交互时交还用户。
+            try:
+                ready = '#turnstilePanel[hidden], #turnstilePanel input[name="cf-turnstile-response"][value]:not([value=""])'
+                await page.locator(ready).first.wait_for(state="attached", timeout=45000)
+            except Exception:
+                return {**result, "message": "lizi 人机验证未完成，请打开 tokenrouter.cv/checkin/ 手动签到", "retryable": False}
+            async with page.expect_response(lambda r: r.url == LIZI_ORIGIN + "/checkin/api/checkin"
+                                            and r.request.method == "POST", timeout=20000) as pending:
+                await page.locator("#checkinButton").click(timeout=5000)
+            response = await pending.value
+            data = await response.json() if response.ok else {}
+            if data.get("ok") is not True or ((data.get("entry") or {}).get("amount") is None
+                                              and data.get("alreadyCheckedIn") is not True):
+                return {**result, "message": f"lizi 签到未确认 HTTP {response.status}"}
+
+        already = me["checkedIn"] or data.get("alreadyCheckedIn") is True
+        reward = (data.get("entry") or {}).get("amount")
+        balance = (data.get("user") or {}).get("balance")
+        message = "今日已签到" if already else "签到成功"
+        if reward is not None:
+            message += f"，奖励 ${reward}"
+        if balance is not None:
+            message += f"，余额 ${balance}"
+        return {**result, "ok": True, "message": message, "quotaInfo": {"lastReward": reward, "balance": balance}}
+    except Exception as error:
+        return {**result, "message": f"lizi 签到流程异常（{type(error).__name__}）", "retryable": True}
+
+
 async def sub2api_login_checkin(channel, proxy=None) -> dict:
     """sub2api 站（百倍等）：账密登录 + 页面内真实签到。
 
@@ -1241,6 +1324,10 @@ async def sub2api_login_checkin(channel, proxy=None) -> dict:
     name = channel.get("name", "unnamed")
     base = channel["baseUrl"].rstrip("/")
     auth = channel.get("auth") or {}
+    site = urllib.parse.urlsplit(base)
+    if site.scheme == "https" and site.netloc.lower() in ("tokenrouter.cv", "tokenrouter.cv:443"):
+        async with browser_page(proxy) as page:
+            return await lizi_browser_checkin(page, name, auth, proxy)
     email = auth.get("email") or auth.get("username") or ""
     password = auth.get("password") or ""
     if not (email and password):
