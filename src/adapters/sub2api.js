@@ -249,6 +249,10 @@ export function isLizi(channel) {
   try { return new URL(channel.baseUrl).origin === "https://tokenrouter.cv"; }
   catch { return false; }
 }
+export function isOpenMinds(channel) {
+  try { return new URL(channel?.baseUrl).hostname.toLowerCase() === "openminds.one"; }
+  catch { return false; }
+}
 
 function liziAction(adapter, channel, action) {
   const accessToken = String(pickAuth(channel).accessToken).trim().replace(/^Bearer\s+/i, "");
@@ -581,6 +585,21 @@ export const sub2apiAdapter = {
     });
     return readCheckinResponse(res);
   },
+  async openMindsStatus(channel, token) {
+    const res = await this.request(channel, "/claim/api/status", { token });
+    const data = res.data || {};
+    if (res.status >= 400) return classifyCheckinFailure(res, channel, { stage: "status", preferDetail: true });
+    if (typeof data.claimed_today !== "boolean") {
+      return { ok: false, httpStatus: res.status, message: "OpenMinds 签到状态响应格式不符合预期", raw: data };
+    }
+    const status = normalizeStatus({
+      ...data,
+      checked_in_today: data.claimed_today,
+      today_reward: data.claimed_amount,
+    });
+    return { ok: true, httpStatus: res.status, status, message: data.claimed_today ? "今日已签到" : "尚未签到", raw: data };
+  },
+
 
   async login(channel) {
     const auth = pickAuth(channel);
@@ -799,6 +818,9 @@ export const sub2apiAdapter = {
   },
 
   async status(channel) {
+    if (isOpenMinds(channel)) {
+      return this.withAuthRetry(channel, token => this.openMindsStatus(channel, token));
+    }
     if (isLizi(channel)) return liziAction(this, channel, "status");
     return this.withAuthRetry(channel, async (token) => {
       const tz = encodeURIComponent(timezoneOf(channel));
@@ -1137,6 +1159,34 @@ export const sub2apiAdapter = {
   },
 
   async checkin(channel) {
+    if (isOpenMinds(channel)) {
+      return this.withAuthRetry(channel, async (token, authVia) => {
+        const before = await this.openMindsStatus(channel, token);
+        if (!before.ok) return before;
+        if (!before.status.enabled) {
+          return { ok: false, httpStatus: before.httpStatus, message: "OpenMinds 签到功能当前未开放", raw: before.raw };
+        }
+        if (before.status.checkedInToday) {
+          const result = normalizeCheckin({ success: true, already_checked_in: true, amount: before.status.todayReward,
+            balance: before.status.balance });
+          return { ok: true, httpStatus: before.httpStatus, status: before.status, result,
+            message: `${AUTH_VIA_LABEL[authVia] || ""}${result.message}`, raw: before.raw, authVia: authVia || null };
+        }
+
+        const res = await this.request(channel, "/claim/api/daily", { method: "POST", token });
+        const data = res.data || {};
+        if (res.status >= 400 || !Object.hasOwn(data, "amount") || typeof data.amount !== "number" || !Number.isFinite(data.amount)) {
+          return { ok: false, httpStatus: res.status,
+            message: failureMessage(data, res.status >= 400 ? `OpenMinds 签到失败 HTTP ${res.status}` : "OpenMinds 签到响应缺少 amount"), raw: data };
+        }
+
+        const after = await this.openMindsStatus(channel, token);
+        const balance = after.ok ? after.status.balance : before.status.balance;
+        const result = normalizeCheckin({ success: true, amount: data.amount, balance_after: balance, message: data.message });
+        return { ok: true, httpStatus: res.status, status: after.ok ? after.status : { ...before.status, balance }, result,
+          message: `${AUTH_VIA_LABEL[authVia] || ""}${result.message}`, raw: data, authVia: authVia || null };
+      });
+    }
     if (isLizi(channel)) return liziAction(this, channel, "checkin");
     return this.withAuthRetry(channel, async (token, authVia) => {
       const auth = pickAuth(channel);

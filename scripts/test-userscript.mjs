@@ -106,6 +106,11 @@ test('识别平台与登录存储，保守处理未知站点及伪造域名后�
   assert.equal(harness({ title: '其他', local: { user: '{broken', token: 'random' } }).detectType(), '');
   const sub = await harness({ title: '面板', session: { user: '{"email":"test@example.com"}', access_token: 'access', refresh_token: 'refresh' } }).collectSite();
   assert.equal(sub.type, 'sub2api'); assert.equal(sub.auth.refreshToken, 'refresh');
+  const openminds = await harness({ url: 'https://openminds.one/custom/claim', title: 'OpenMinds 登录',
+    local: { auth_token: 'openminds-access', auth_user: '{"id":7,"email":"openminds@example.test"}', refresh_token: 'openminds-refresh' } }).collectSite();
+  assert.equal(openminds.type, 'sub2api'); assert.equal(openminds.auth.accessToken, 'openminds-access');
+  assert.equal(openminds.auth.refreshToken, 'openminds-refresh');
+  assert.equal(harness({ url: 'https://openminds.one.attacker.example/', title: 'OpenMinds' }).detectType(), '');
 });
 
 test('12ZX 只在论坛识别并更新现有渠道，不混用 API 站凭据', async () => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CheckinHub 一键添加签到站点
 // @namespace    checkin-hub
-// @version      1.5.1
+// @version      1.5.2
 // @description  将当前已登录站点添加到自己的 CheckinHub；地址与访问密码只需配置一次。
 // @match        https://*/*
 // @match        http://*/*
@@ -173,6 +173,7 @@
 
   function detectType(cookie = '') {
     const host = location.hostname.toLowerCase();
+    if (host === 'openminds.one') return 'sub2api';
     if (location.origin === 'https://www.12zx.net') return '12zx';
     const domains = { 'agentrouter.org': 'agentrouter', 'anyrouter.top': 'anyrouter', 'nodeseek.com': 'nodeseek', 'linux.sb': 'linuxsb', 'nodeloc.com': 'nodeloc', 'onyxaxis.org': 'onyxaxis' };
     for (const [domain, type] of Object.entries(domains)) {
