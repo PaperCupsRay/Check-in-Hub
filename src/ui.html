@@ -396,6 +396,41 @@
     .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
     .modal-head h2 { margin: 0; }
 
+    .exchange-dialog {
+      width: min(620px, calc(100vw - 24px)); max-height: 92vh; max-height: 92dvh;
+      padding: 0; color: var(--text); background: var(--panel);
+      border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow);
+    }
+    .exchange-dialog::backdrop { background: rgba(2, 6, 23, .75); backdrop-filter: blur(6px); }
+    .exchange-dialog [hidden] { display: none !important; }
+    .exchange-dialog .modal-card { width: 100%; max-height: none; border: 0; border-radius: 0; padding: 22px; }
+    .exchange-dialog button, .exchange-dialog input[type="number"] { min-height: 44px; }
+    .exchange-dialog :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .exchange-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 20px 0; }
+    .exchange-stat { padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); }
+    .exchange-stat span { display: block; color: var(--muted); font-size: .82rem; }
+    .exchange-stat strong { display: block; margin-top: 6px; font-size: 1.15rem; }
+    .exchange-amount { display: flex; gap: 10px; margin-top: 8px; }
+    .exchange-amount input { flex: 1; min-width: 0; }
+    .exchange-amount button { flex-shrink: 0; }
+    .exchange-receive { margin: 18px 0; padding: 16px; border: 1px solid var(--accent); border-radius: 12px; }
+    .exchange-receive strong { display: block; font-size: 1.6rem; margin-top: 5px; color: var(--accent2); }
+    .exchange-note { color: var(--warn); font-size: .85rem; line-height: 1.6; }
+    .exchange-auto { border-top: 1px solid var(--border); padding-top: 16px; margin-top: 20px; }
+    .exchange-auto label { margin: 0; color: var(--text); font-size: .9rem; line-height: 1.5; }
+    .exchange-auto .check-row { align-items: flex-start; }
+    .exchange-auto input { margin-top: 5px; }
+    .exchange-status { margin-top: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+    .exchange-status:empty { display: none; }
+    .exchange-status[data-level="err"] { color: var(--danger); }
+    .exchange-status[data-level="ok"] { color: var(--accent2); }
+    .exchange-orders { padding: 0; margin: 10px 0 0; list-style: none; max-height: 180px; overflow: auto; }
+    .exchange-orders li { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: .82rem; }
+    .exchange-orders small { display: block; color: var(--muted); margin-top: 4px; }
+    .exchange-actions { display: flex; gap: 10px; margin-top: 20px; }
+    .exchange-actions .primary { flex: 1; }
+    @media (max-width: 420px) { .exchange-dialog .modal-card { padding: 16px; } .exchange-stats { gap: 8px; } }
+
     /* Log drawer */
     .log-drawer {
       position: fixed; top: 0; right: 0; bottom: 0;
@@ -597,6 +632,48 @@
       </div>
     </section>
   </div>
+
+  <dialog id="exchangeModal" class="exchange-dialog" aria-labelledby="exchangeTitle" aria-describedby="exchangeChannel">
+    <section class="modal-card">
+      <div class="modal-head">
+        <h2 id="exchangeTitle">兑换公益 AI 代币</h2>
+        <button id="btnExchangeClose" class="secondary icon" type="button" aria-label="关闭兑换窗口">×</button>
+      </div>
+      <div id="exchangeChannel" class="hint"></div>
+      <div class="exchange-stats">
+        <div class="exchange-stat"><span>可用算力</span><strong id="exchangeAvailable">—</strong></div>
+        <div class="exchange-stat"><span>实时兑换比例</span><strong id="exchangeRate">—</strong></div>
+      </div>
+      <form id="exchangeForm" novalidate>
+        <label for="exchangePoints">使用算力</label>
+        <div class="exchange-amount">
+          <input id="exchangePoints" type="number" min="1" max="1000000" step="1" inputmode="numeric" placeholder="输入正整数" aria-describedby="exchangeLimit exchangeError" />
+          <button id="btnExchangeAll" class="secondary" type="button">全部兑换</button>
+        </div>
+        <div id="exchangeLimit" class="hint">正在读取官网报价…</div>
+        <div id="exchangeError" class="exchange-status" data-level="err" role="alert"></div>
+        <div class="exchange-receive"><span>预计到账</span><strong id="exchangeUnits">—</strong></div>
+        <p class="exchange-note">到账后不可撤销，不能提现或转入收费站。全部兑换按当前余额、库存和今日限额计算。</p>
+        <div id="exchangeReview" class="exchange-status" hidden></div>
+        <div id="exchangeMessage" class="exchange-status" role="status" aria-live="polite" tabindex="-1"></div>
+        <div class="exchange-actions">
+          <button id="btnExchangeBack" class="secondary" type="button" hidden>修改数量</button>
+          <button id="btnExchangeSubmit" class="primary" type="submit">核对兑换</button>
+        </div>
+      </form>
+      <div class="exchange-auto">
+        <div class="check-row"><input id="exchangeAuto" type="checkbox" aria-describedby="exchangeAutoHint" /><label for="exchangeAuto">每日签到后自动全部兑换</label></div>
+        <div class="hint" id="exchangeAutoHint">默认关闭。开启后，每日签到成功即按实时上限兑换全部可兑换算力，无需再次确认；同账号每天最多生成一笔自动兑换单。</div>
+        <div id="exchangeAutoStatus" class="hint" aria-live="polite"></div>
+      </div>
+      <details id="exchangeOrderDetails">
+        <summary>最近订单 · <span id="exchangeOrderCount">0</span></summary>
+        <p class="hint">处理中或待确认的旧单不会锁住新兑换；新兑换使用当前可用余额。这里只读刷新，不会重发旧单。</p>
+        <ul id="exchangeOrders" class="exchange-orders"></ul>
+      </details>
+      <div class="exchange-actions"><button id="btnExchangeRefresh" class="ghost" type="button">刷新余额与订单</button><a href="https://www.12zx.net/products/exchange" target="_blank" rel="noopener noreferrer" class="hint">去官网核对</a></div>
+    </section>
+  </dialog>
 
   <div class="drawer-backdrop" id="logBackdrop"></div>
   <aside class="log-drawer" id="logDrawer" aria-label="运行日志">
@@ -1843,57 +1920,201 @@
       return job;
     }
 
-    const exchangeBusy = new Set();
-    async function exchange12zx(id) {
-      let original = channels.find(ch => ch.id === id);
-      if (original?.type !== "12zx" || exchangeBusy.has(id)) return;
-      exchangeBusy.add(id);
+    const exchangeState = { original: null, quote: null, draft: null, busy: false, loading: false, opener: null };
+
+    function readExchangeOrders(id) {
+      const orders = JSON.parse(localStorage.getItem(`checkin-hub:12zx-exchange-orders:${id}`) || "[]");
+      if (!Array.isArray(orders)) throw new Error("本地兑换记录损坏，请先到官网核对");
+      const legacy = JSON.parse(localStorage.getItem(`checkin-hub:12zx-exchange:${id}`) || "null");
+      if (legacy && !orders.some(item => item.requestId === legacy.requestId)) orders.push({ ...legacy, status: "unconfirmed" });
+      return orders;
+    }
+
+    function writeExchangeOrders(id, orders) {
+      let terminal = 0;
+      const kept = orders.filter(item => !["applied", "refunded"].includes(item.status) || terminal++ < 20);
+      localStorage.setItem(`checkin-hub:12zx-exchange-orders:${id}`, JSON.stringify(kept));
+      localStorage.removeItem(`checkin-hub:12zx-exchange:${id}`);
+      return kept;
+    }
+
+    function exchangeNotice(message = "", level = "info") {
+      $("exchangeMessage").textContent = message;
+      $("exchangeMessage").dataset.level = level;
+    }
+
+    function updateExchangeAmount() {
+      const { quote, draft, busy, loading } = exchangeState;
+      const raw = $("exchangePoints").value.trim();
+      const points = Number(raw);
+      const valid = !!quote?.canExchange && /^[1-9]\d*$/.test(raw) && Number.isSafeInteger(points) && points <= quote.maxPoints;
+      $("exchangeError").textContent = raw && quote && !valid ? quote.reason || `请输入 1–${quote.maxPoints} 的整数` : "";
+      $("exchangePoints").setAttribute("aria-invalid", raw && quote && !valid ? "true" : "false");
+      $("exchangeUnits").textContent = valid ? `${(points * quote.rate).toLocaleString("zh-CN")} 个代币` : "—";
+      $("exchangePoints").disabled = busy || loading || !!draft;
+      $("btnExchangeAll").disabled = busy || loading || !!draft || !quote?.canExchange;
+      $("btnExchangeSubmit").disabled = busy || loading || !valid;
+      $("btnExchangeSubmit").textContent = busy ? "正在提交，请稍候…" : draft ? "确认兑换" : "核对兑换";
+      $("btnExchangeBack").hidden = !draft;
+      $("btnExchangeBack").disabled = busy;
+      $("btnExchangeRefresh").disabled = busy || loading;
+      $("btnExchangeClose").disabled = busy;
+      $("exchangeAuto").disabled = busy || loading;
+      $("exchangeReview").hidden = !draft;
+      return valid ? points : null;
+    }
+
+    function resetExchangeReview() {
+      exchangeState.draft = null;
+      updateExchangeAmount();
+    }
+
+    function fillExchangeAll() {
+      if (!exchangeState.quote?.canExchange || exchangeState.busy || exchangeState.loading) return;
+      exchangeState.draft = null;
+      $("exchangePoints").value = String(exchangeState.quote.maxPoints);
+      updateExchangeAmount();
+    }
+
+    function renderExchangeOrders(orders, userId) {
+      const current = orders.filter(item => item.expectedUserId === userId);
+      const labels = { applied: "已到账", refunded: "已退款", pending: "处理中", rejected: "需核对", unconfirmed: "待确认" };
+      $("exchangeOrderCount").textContent = current.length;
+      $("exchangeOrders").innerHTML = current.length ? current.map(item => `<li><span>${escapeHtml(String(item.points))} 算力 → ${escapeHtml(String(item.units))} 代币<small>订单 …${escapeHtml(String(item.requestId).slice(-8))}</small></span><span>${labels[item.status] || "待核对"}</span></li>`).join("") : '<li>暂无兑换订单</li>';
+    }
+
+    async function loadExchangeQuote(keepMessage = false) {
+      const original = exchangeState.original;
+      if (!original || exchangeState.busy || exchangeState.loading) return;
+      exchangeState.loading = true;
+      exchangeState.quote = null;
+      exchangeState.draft = null;
+      if (!keepMessage) exchangeNotice("正在读取官网余额、报价与订单…");
+      updateExchangeAmount();
       try {
-        if (!navigator.locks?.request) return showToast("当前浏览器不支持安全兑换", "请使用新版浏览器或前往官网兑换", "warn");
-        return await navigator.locks.request(`checkin-hub:12zx-exchange:${id}`, { mode: "exclusive", ifAvailable: true }, async lock => {
-          if (!lock) return showToast("其他页面正在处理兑换", "请等待原页面完成后再核对订单", "warn");
-          showToast("正在读取兑换报价", "仅查询余额和比例，尚未消耗算力", "info");
-          const info = await api("exchangeInfo", original);
-          if (!channels.includes(original)) return;
-          if (info.tokens) {
-            const index = channels.indexOf(original);
-            channels[index] = original = mergeTokens(original, info.tokens);
-            saveChannels();
+        const info = await api("exchangeInfo", original);
+        if (exchangeState.original !== original || !channels.includes(original)) return;
+        if (!info.ok || !info.result?.exchange) throw new Error(info.message || "读取兑换报价失败");
+        let current = original;
+        if (info.tokens) {
+          current = mergeTokens(original, info.tokens);
+          channels[channels.indexOf(original)] = current;
+          exchangeState.original = current;
+          saveChannels();
+        }
+        const quote = info.result.exchange;
+        const orders = readExchangeOrders(current.id);
+        for (const receipt of quote.orders || []) {
+          const previous = orders.find(item => item.expectedUserId === quote.expectedUserId && item.requestId === receipt.requestId);
+          if (!previous) orders.unshift({ ...receipt, expectedUserId: quote.expectedUserId });
+          else if (previous.id === receipt.id && previous.points === receipt.points && previous.units === receipt.units) previous.status = receipt.status;
+        }
+        const saved = writeExchangeOrders(current.id, orders);
+        exchangeState.quote = quote;
+        $("exchangeAvailable").textContent = `${quote.available.toLocaleString("zh-CN")} 算力`;
+        $("exchangeRate").textContent = `1 : ${quote.rate.toLocaleString("zh-CN")}`;
+        $("exchangeLimit").textContent = quote.canExchange ? `本次最多 ${quote.maxPoints.toLocaleString("zh-CN")} 算力` : quote.reason;
+        $("exchangePoints").max = quote.maxPoints;
+        renderExchangeOrders(saved, quote.expectedUserId);
+        if (!keepMessage) exchangeNotice(quote.pending ? "官网有订单处理中；你仍可按当前可用余额发起新单，最终以官网校验为准。" : "");
+      } catch (error) {
+        if (exchangeState.original === original || channels.includes(exchangeState.original)) exchangeNotice(error.message || "读取失败，请重试", "err");
+      } finally {
+        exchangeState.loading = false;
+        updateExchangeAmount();
+      }
+    }
+
+    function exchange12zx(id) {
+      if (exchangeState.busy || exchangeState.loading) return;
+      const original = channels.find(ch => ch.id === id);
+      if (original?.type !== "12zx") return;
+      Object.assign(exchangeState, { original, quote: null, draft: null, opener: document.activeElement });
+      $("exchangeChannel").textContent = original.name;
+      $("exchangePoints").value = "";
+      $("exchangeAvailable").textContent = "—";
+      $("exchangeRate").textContent = "—";
+      $("exchangeOrders").innerHTML = "";
+      $("exchangeOrderCount").textContent = "0";
+      $("exchangeAuto").checked = isFlagOn(original.options?.autoExchange);
+      $("exchangeAutoStatus").textContent = "";
+      $("exchangeModal").showModal();
+      return loadExchangeQuote();
+    }
+
+    function closeExchangeModal() {
+      if (exchangeState.busy) return;
+      $("exchangeModal").close();
+      const opener = exchangeState.opener;
+      exchangeState.original = null;
+      exchangeState.quote = null;
+      exchangeState.draft = null;
+      if (opener?.isConnected) opener.focus();
+      else $("btnAddChannel").focus();
+    }
+
+    function setExchangeAuto(enabled) {
+      const original = exchangeState.original;
+      const index = channels.indexOf(original);
+      if (index < 0 || exchangeState.busy) return;
+      const options = { ...(original.options || {}) };
+      if (enabled) options.autoExchange = "true";
+      else delete options.autoExchange;
+      channels[index] = exchangeState.original = { ...original, options, updatedAt: Date.now() };
+      resetExchangeReview();
+      saveChannels({ immediateKv: true });
+      $("exchangeAutoStatus").textContent = kvState.bound ? "设置已更新，将自动同步到服务器；不会立即触发兑换。" : "设置仅保存在本地，需连接服务器并保存渠道后才会参与每日自动兑换。";
+    }
+
+    async function submitExchange() {
+      const { original, quote } = exchangeState;
+      if (exchangeState.busy || exchangeState.loading || !original || !quote) return;
+      if (!channels.includes(original)) return exchangeNotice("渠道配置已变化，请关闭后重新打开兑换窗口。", "err");
+      const points = updateExchangeAmount();
+      if (!points) return;
+      if (!exchangeState.draft) {
+        exchangeState.draft = { id: "public-ai", expectedUserId: quote.expectedUserId, points,
+          units: points * quote.rate, requestId: crypto.randomUUID() };
+        const pending = readExchangeOrders(original.id).filter(item => item.expectedUserId === quote.expectedUserId && !["applied", "refunded"].includes(item.status)).length;
+        $("exchangeReview").textContent = `请确认：使用 ${points} 算力，兑换 ${points * quote.rate} 个公益 AI 代币。${pending ? `另有 ${pending} 笔旧单待核对，本次为新的兑换订单，不会重发旧单。` : ""}`;
+        exchangeNotice("核对无误后点击「确认兑换」，或返回修改数量。");
+        updateExchangeAmount();
+        $("btnExchangeSubmit").focus();
+        return;
+      }
+      if (!navigator.locks?.request) return exchangeNotice("当前浏览器不支持安全兑换，请使用新版浏览器或前往官网。", "err");
+      const order = exchangeState.draft;
+      exchangeState.busy = true;
+      updateExchangeAmount();
+      let submitted = false;
+      try {
+        await navigator.locks.request(`checkin-hub:12zx-exchange:${original.id}`, { mode: "exclusive", ifAvailable: true }, async lock => {
+          if (!lock) return exchangeNotice("其他页面正在提交兑换，请稍后刷新余额再试。", "err");
+          if (!channels.includes(original)) return exchangeNotice("渠道配置已变化，未提交兑换。", "err");
+          const records = readExchangeOrders(original.id);
+          // 先持久保存本次订单；旧单仅展示，不会被当成本次订单重发。
+          writeExchangeOrders(original.id, [{ ...order, status: "unconfirmed" }, ...records]);
+          submitted = true;
+          const data = await runChannel(original.id, "exchange", { order });
+          const receipt = data?.result?.exchange;
+          if (receipt?.requestId === order.requestId && receipt.points === order.points && receipt.units === order.units) {
+            const saved = readExchangeOrders(original.id);
+            const item = saved.find(item => item.requestId === order.requestId && item.expectedUserId === order.expectedUserId);
+            if (item) item.status = receipt.status;
+            writeExchangeOrders(original.id, saved);
           }
-          const quote = info.result?.exchange;
-          if (!info.ok || !quote) return showToast("无法兑换", info.message || "读取报价失败", "warn");
-          const key = `checkin-hub:12zx-exchange:${id}`;
-          const stored = localStorage.getItem(key);
-          let order = stored ? JSON.parse(stored) : null;
-          if (order && order.expectedUserId !== quote.expectedUserId) {
-            return showToast("存在其他账号的待确认订单", "请先到官网核对原单，不会生成新订单", "warn");
-          }
-          if (!order) {
-            if (!quote.canExchange) return showToast("暂不可兑换", quote.reason || info.message, "warn");
-            const raw = prompt(`${original.name} · 兑换公益 AI 代币\n1 算力 = ${quote.rate} 个代币\n可用 ${quote.available} 算力，本次最多 ${quote.maxPoints} 算力。\n请输入要使用的算力（正整数，不会自动全部兑换）：`, "");
-            if (raw === null) return;
-            const points = Number(raw.trim());
-            if (!/^[1-9]\d*$/.test(raw.trim()) || !Number.isSafeInteger(points) || points > quote.maxPoints) {
-              return showToast("兑换数量不正确", `请输入 1–${quote.maxPoints} 的整数`, "warn");
-            }
-            order = { id: "public-ai", expectedUserId: quote.expectedUserId, points,
-              units: points * quote.rate, requestId: crypto.randomUUID() };
-          }
-          const warning = stored ? "上次兑换尚未确认，将核对同一订单，不会新建订单。" : "到账后不可撤销，不能提现或转入收费站。";
-          if (!confirm(`${original.name}\n${warning}\n使用 ${order.points} 算力，兑换 ${order.units} 个公益 AI 代币。\n订单号：${order.requestId}\n是否继续？`)) return;
-          if (!channels.includes(original)) return;
-          if (localStorage.getItem(key) !== stored) return showToast("订单已在其他页面变化", "请重新打开兑换入口核对", "warn");
-          // 跨标签页持锁，并先保存原单；拒绝或丢失响应不能证明原单未扣款。
-          localStorage.setItem(key, JSON.stringify(order));
-          const data = await runChannel(id, "exchange", { order });
-          const result = data?.result?.exchange;
-          if (!data?.ignored && result?.requestId === order.requestId && ["applied", "refunded"].includes(result.status) &&
-              JSON.parse(localStorage.getItem(key) || "null")?.requestId === order.requestId) localStorage.removeItem(key);
-          return data;
+          exchangeNotice(data?.ignored ? "渠道已变化，请到官网核对本次订单。" : data?.message || "结果未确认，请刷新订单或到官网核对。", data?.ok ? "ok" : "err");
+          if (!data?.ignored) exchangeState.original = channels.find(ch => ch.id === original.id) || null;
+          else exchangeState.quote = null;
         });
-      } catch {
-        showToast("兑换未确认", "请核对官网兑换记录。已保存的原单会保留，请勿在其他页面重复兑换。", "err", 8000);
-      } finally { exchangeBusy.delete(id); }
+      } catch (error) {
+        exchangeNotice(submitted ? "兑换结果未确认，原单已保留；请刷新订单核对，勿把同一笔兑换重复提交。" : `未提交兑换：${error.message || "无法保存本地订单"}`, "err");
+      } finally {
+        exchangeState.busy = false;
+        if (submitted) { exchangeState.draft = null; $("exchangePoints").value = ""; }
+        updateExchangeAmount();
+      }
+      if (submitted && channels.includes(exchangeState.original)) await loadExchangeQuote(true);
     }
 
     async function runChannel(id, action, extra = {}) {
@@ -2320,6 +2541,15 @@
     $("btnCloseModal").addEventListener("click", closeChannelModal);
     $("btnCancelModal").addEventListener("click", closeChannelModal);
     $("modalBackdrop").addEventListener("click", closeChannelModal);
+
+    $("btnExchangeClose").addEventListener("click", closeExchangeModal);
+    $("exchangeModal").addEventListener("cancel", ev => { ev.preventDefault(); closeExchangeModal(); });
+    $("exchangeForm").addEventListener("submit", ev => { ev.preventDefault(); submitExchange().catch(error => exchangeNotice(error.message, "err")); });
+    $("exchangePoints").addEventListener("input", resetExchangeReview);
+    $("btnExchangeAll").addEventListener("click", fillExchangeAll);
+    $("btnExchangeBack").addEventListener("click", resetExchangeReview);
+    $("btnExchangeRefresh").addEventListener("click", () => loadExchangeQuote());
+    $("exchangeAuto").addEventListener("change", ev => setExchangeAuto(ev.target.checked));
 
     /* 抽奖弹窗 */
     $("btnCloseLottery").addEventListener("click", closeLotteryModal);

@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import fs from 'node:fs';
-import vm from 'node:vm';
 import { listAdapters, runAction } from '../src/adapters/index.js';
 import { withChannelTransport } from '../src/channel-transport.js';
 import { extractQuotaInfo } from '../src/quota.js';
@@ -130,8 +128,10 @@ test('12ZX quote is read-only, uses live limits and does not leak unrelated orde
   const { calls, run } = fixture([quote({ private: 'unrelated', orders: [{ requestId: 'private-other' }] })]);
   const result = await run('exchangeInfo');
   assert.equal(result.ok, true);
-  assert.deepEqual(result.result.exchange, { expectedUserId: 'fixture-user', available: 100, rate: 10,
-    maxPoints: 100, canExchange: true, reason: '' });
+  assert.equal(result.result.exchange.expectedUserId, 'fixture-user');
+  assert.equal(result.result.exchange.maxPoints, 100);
+  assert.equal(result.result.exchange.canExchange, true);
+  assert.equal(result.result.exchange.orders.length, 0);
   assert.equal(calls[0].url, origin + '/api/user/exchange?page=1');
   assert.equal(calls[0].method, 'GET');
   assert.doesNotMatch(JSON.stringify(result), /private-other|unrelated|forum=fixture/);
@@ -171,7 +171,7 @@ test('12ZX rejects invalid, stale, unaffordable, unbound and changed-account exc
   for (const before of [quote({ account: { userId: 'different', available: 100, level: 1 } }),
     quote({ account: { userId: 'fixture-user', available: 1, level: 1 } }),
     ...[{ rate: 20 }, { maxPoints: 10 }, { enabled: false }, { online: false }, { linked: false },
-      { pending: true }, { minLevel: 2 }, { rate: 0 }, { maxPoints: '100' }].map(p=>quote({offers:[{...offer,...p}]})),
+      { minLevel: 2 }, { rate: 0 }, { maxPoints: '100' }].map(p=>quote({offers:[{...offer,...p}]})),
     {}, new Response('login'), new Response(null, { status: 401 })]) {
     const { calls, run } = fixture([before]);
     assert.equal((await run('exchange', { order })).ok, false);
@@ -209,103 +209,7 @@ test('12ZX timeout, server failure or mismatched receipts are unconfirmed, never
   }
   const {run}=fixture([quote(),Response.json({error:'invalid quote'},{status:409})]);
   assert.equal((await run('exchange',{order})).result.exchange.status,'rejected');
-  const normal=fixture([signed],{...site,options:{autoExchange:true}});
+  const normal=fixture([signed],{...site,options:{autoExchange:false}});
   assert.equal((await normal.run()).ok,true);
   assert.equal(normal.calls[0].url,origin+'/api/users/me/points-tasks');
-});
-
-function exchangeLocks() {
-  const held = new Set();
-  return { async request(key, options, callback) {
-    assert.equal(options.mode, 'exclusive');
-    assert.equal(options.ifAvailable, true);
-    if (held.has(key)) return callback(null);
-    held.add(key);
-    try { return await callback({ name: key }); }
-    finally { held.delete(key); }
-  } };
-}
-
-function exchangeUI({ input = '20', confirmed = true, storage = new Map(), state = 'applied', locks = exchangeLocks() } = {}) {
-  const html=fs.readFileSync(new URL('../src/ui.html',import.meta.url),'utf8');
-  const start=html.indexOf('    async function exchange12zx(');
-  assert.ok(start>=0);
-  const source=html.slice(start,html.indexOf('\n    }',start)+6);
-  const calls=[],messages=[];let prompts=0,confirmations=0;
-  const ui={channels:[{...site,id:'fixture',name:'12ZX'}],exchangeBusy:new Set(),crypto,navigator:{locks},
-    localStorage:{getItem:key=>storage.get(key)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
-    showToast:(...args)=>messages.push(args),saveChannels(){},mergeTokens:(ch,t)=>({...ch,auth:{...ch.auth,...t}}),
-    prompt:()=>{prompts++;return input},confirm:()=>{confirmations++;return confirmed},
-    api:async(action)=>{assert.equal(action,'exchangeInfo');return {ok:true,result:{exchange:{expectedUserId:order.expectedUserId,available:100,rate:10,maxPoints:100,canExchange:true}}}},
-    runChannel:async(id,action,extra)=>{assert.equal(action,'exchange');assert.equal(storage.size,1,'store before sending');calls.push(extra.order);return {ok:state==='applied',result:{exchange:{...extra.order,status:state}}}},
-  };
-  vm.createContext(ui);vm.runInContext(source+';this.run=exchange12zx;',ui);
-  return {ui,calls,messages,storage,counts:()=>({prompts,confirmations})};
-}
-
-test('12ZX panel requires valid amount and explicit confirmation; cancellation never exchanges', async () => {
-  for (const input of [null,'','0','-1','1.5','1e2','101']) {
-    const h=exchangeUI({input});await h.ui.run('fixture');
-    assert.equal(h.calls.length,0);assert.equal(h.storage.size,0);
-  }
-  const cancelled=exchangeUI({confirmed:false});await cancelled.ui.run('fixture');
-  assert.equal(cancelled.calls.length,0);assert.equal(cancelled.storage.size,0);
-  const done=exchangeUI();await done.ui.run('fixture');
-  assert.equal(done.calls[0].points,20);assert.equal(done.calls[0].units,200);
-  assert.equal(done.storage.size,0);assert.deepEqual(done.counts(),{prompts:1,confirmations:1});
-});
-
-test('12ZX panel retains ambiguous orders and reuses the same UUID, blocks duplicate clicks and changed accounts', async () => {
-  const h=exchangeUI({state:'unconfirmed'});await h.ui.run('fixture');
-  assert.equal(h.storage.size,1);const first=JSON.parse([...h.storage.values()][0]);
-  await h.ui.run('fixture');assert.equal(h.calls[1].requestId,first.requestId);assert.equal(h.counts().prompts,1);
-  h.ui.api=async()=>({ok:true,result:{exchange:{expectedUserId:'different'}}});
-  await h.ui.run('fixture');assert.equal(h.calls.length,2);assert.equal(h.storage.size,1);
-  const busy=exchangeUI();let resolve;
-  busy.ui.api=()=>new Promise(r=>{resolve=r});const running=busy.ui.run('fixture');await busy.ui.run('fixture');
-  resolve({ok:false,message:'unavailable'});await running;assert.equal(busy.calls.length,0);assert.equal(busy.ui.exchangeBusy.size,0);
-  const changed=exchangeUI();changed.ui.api=async()=>{changed.ui.channels=[];return {ok:true,result:{exchange:{}}}};
-  await changed.ui.run('fixture');assert.equal(changed.calls.length,0);
-  const blocked=exchangeUI();blocked.ui.localStorage.setItem=()=>{throw Error('storage unavailable')};
-  await blocked.ui.run('fixture');assert.equal(blocked.calls.length,0);
-});
-
-test('12ZX panel never discards pending or rejected orders and only clears matching terminal receipts', async () => {
-  for (const state of ['pending', 'rejected', 'unconfirmed']) {
-    const h = exchangeUI({state});
-    await h.ui.run('fixture');
-    const first = h.calls[0].requestId;
-    assert.equal(h.storage.size, 1);
-    await h.ui.run('fixture');
-    assert.equal(h.calls[1].requestId, first);
-    assert.equal(h.counts().prompts, 1);
-  }
-  const refunded = exchangeUI({state:'refunded'});
-  await refunded.ui.run('fixture');
-  assert.equal(refunded.storage.size, 0);
-});
-
-test('12ZX panel locks exchanges across tabs and fails closed when Web Locks are unavailable', async () => {
-  const storage = new Map(), locks = exchangeLocks();
-  const first = exchangeUI({storage, locks, state:'unconfirmed'});
-  const second = exchangeUI({storage, locks, state:'unconfirmed'});
-  const quoteApi = first.ui.api;
-  let release;
-  const wait = new Promise(resolve => { release = resolve; });
-  first.ui.api = async () => { await wait; return quoteApi('exchangeInfo'); };
-  const running = first.ui.run('fixture');
-  await second.ui.run('fixture');
-  assert.equal(second.calls.length, 0);
-  assert.equal(second.counts().prompts, 0);
-  assert.match(second.messages.at(-1)[0], /其他页面/);
-  release(); await running;
-  assert.equal(first.calls.length, 1);
-  await second.ui.run('fixture');
-  assert.equal(second.calls[0].requestId, first.calls[0].requestId);
-  assert.equal(second.counts().prompts, 0);
-  const unsupported = exchangeUI({locks:null});
-  await unsupported.ui.run('fixture');
-  assert.equal(unsupported.calls.length, 0);
-  assert.equal(unsupported.storage.size, 0);
-  assert.match(unsupported.messages.at(-1)[0], /不支持安全兑换/);
 });

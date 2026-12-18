@@ -1,7 +1,7 @@
 import { CHANNEL_CAPABILITIES } from "../channel-capabilities.js";
 import { withRequestPolicy } from "../request-policy.js";
 import { requireChannelTransport } from "../channel-transport.js";
-import { runCheckinWithRetry } from "../checkin-retry.js";
+import { applyCheckinTokens, runCheckinWithRetry } from "../checkin-retry.js";
 import { withCheckinDiagnostic } from "../checkin-errors.js";
 import { usageHelpers, withRecentUsage } from "../usage.js";
 import { keepaliveHelpers } from "../keepalive.js";
@@ -100,14 +100,20 @@ export async function runAction(type, action, channel, extra = {}, retryOptions 
   const adapter = type === "sub2api" && jarvisAction && isJarvisHost(channel?.baseUrl) ? jarvisAdapter : getAdapter(type);
   requireChannelTransport(channel);
   channel = withRequestPolicy(channel);
-  if (typeof adapter[action] !== "function") {
+  if (action === "afterCheckin" || typeof adapter[action] !== "function") {
     const err = new Error(`渠道 ${type} 不支持动作 ${action}`);
     err.status = 400;
     throw err;
   }
-  const result = action === "checkin"
+  let result = action === "checkin"
     ? await runCheckinWithRetry(adapter, channel, extra, retryOptions)
     : withCheckinDiagnostic(await adapter[action](channel, extra), action);
+  // Enrichment is outside the retry loop, including success recovered by a status query.
+  if (action === "checkin" && result?.ok === true && !result.pending && !result.degraded &&
+      typeof adapter.afterCheckin === "function") {
+    try { result = await adapter.afterCheckin(applyCheckinTokens(channel, result.tokens), result, extra); }
+    catch { /* An optional after-success action must never fail or repeat a check-in. */ }
+  }
   return action === "usage" || type === "sub2api" && jarvisAction && isJarvisHost(channel?.baseUrl)
     ? result : withRecentUsage(adapter, channel, result, action);
 }

@@ -73,23 +73,41 @@ async function run(channel, claim = false) {
 
 const exchangePath = "/api/user/exchange";
 const positiveAmount = value => Number.isSafeInteger(value) && value > 0 && value <= 1000000;
+const requestIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const validRequestId = value => typeof value === "string" && value.length === 36 && requestIdPattern.test(value);
+const sameRequestId = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const validOrder = order => order?.id === "public-ai" && Object.keys(order).length === 5 && positiveAmount(order.points) && positiveAmount(order.units) &&
-  typeof order.expectedUserId === "string" && order.expectedUserId.length > 0 && order.expectedUserId.length <= 128 &&
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(order.requestId);
+  typeof order.expectedUserId === "string" && order.expectedUserId.length > 0 && order.expectedUserId.length <= 128 && validRequestId(order.requestId);
+const validReceipt = value => value?.id === "public-ai" && validRequestId(value.requestId) &&
+  positiveAmount(value.points) && positiveAmount(value.units) && ["applied", "pending", "refunded"].includes(value.status);
+function receipt(value) {
+  return validReceipt(value) ? { id: "public-ai", requestId: value.requestId,
+    points: value.points, units: value.units, status: value.status } : null;
+}
+
+async function dailyRequestId(expectedUserId, day) {
+  // Account + Beijing day only: quote/rate/balance/channel/executor changes MUST NOT create a new order.
+  const input = JSON.stringify(["checkin-hub:12zx:auto-exchange:v1", expectedUserId, day]);
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input))).slice(0, 16);
+  bytes[6] = (bytes[6] & 15) | 0x50;
+  bytes[8] = (bytes[8] & 63) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 function exchangeOutcome(order, status) {
   const message = {
     applied: `已用 ${order.points} 算力兑换 ${order.units} 个公益 AI 代币，已到账`,
-    pending: "兑换订单处理中，请稍后核对原单，勿重复兑换",
+    pending: "兑换订单处理中，可刷新核对；请勿将同一笔兑换重复提交",
     refunded: "兑换未完成，官网已退回算力",
     rejected: "兑换被拒绝，未确认到账；原订单号会保留，请到官网核对原单",
-    unconfirmed: "暂时无法确认兑换结果，请核对官网订单；再次操作将核对原单，不会自动新建订单",
+    unconfirmed: "暂时无法确认兑换结果，原单会保留；请刷新订单或到官网核对，勿将同一笔兑换重复提交",
   }[status];
   return { ok: status === "applied", retryable: false, message,
     result: { exchange: { ...order, status } } };
 }
 
-async function exchange(channel, order) {
+async function exchange(channel, order, autoDay) {
   if (![ORIGIN, GROWTH].includes(String(channel.baseUrl).replace(/\/+$/, ""))) return failure(`请填写 ${ORIGIN}`);
   let cookie = normalizeCookie(channel.auth?.cookie);
   if (!cookie) return failure(cookieHint);
@@ -112,31 +130,53 @@ async function exchange(channel, order) {
   catch (error) { return classifyCheckinException(error, channel, { stage: "status" }); }
   if (!pre.ok) return { ...failure(pre.status === 401 ? cookieHint : `读取兑换报价失败（HTTP ${pre.status}）`), tokens };
   const { account, offers, orders } = pre.data || {};
-  const offer = Array.isArray(offers) && offers.find(item => item?.id === "public-ai");
   if (!account || typeof account.userId !== "string" || !account.userId.length || account.userId.length > 128 ||
       !Number.isSafeInteger(account.available) || account.available < 0 || !Number.isSafeInteger(account.level) || account.level < 1 ||
-      !offer || !positiveAmount(offer.rate) || !Number.isSafeInteger(offer.maxPoints) || offer.maxPoints < 0 ||
-      !Number.isSafeInteger(offer.minLevel) || offer.minLevel < 1 || !Array.isArray(orders) ||
+      !Array.isArray(orders)) return { ...failure("官网兑换报价不完整，未提交兑换"), tokens };
+  if (order && account.userId !== order.expectedUserId) return { ...failure("登录账号已变化，请到官网核对原单"), tokens };
+  let requestId;
+  if (autoDay) {
+    try { requestId = await dailyRequestId(account.userId, autoDay); }
+    catch { return { ...failure("无法生成每日固定订单号，未提交兑换"), tokens }; }
+    const previous = orders.find(item => sameRequestId(item?.requestId, requestId));
+    if (previous) {
+      const original = receipt(previous);
+      if (!original) return { ...failure("原单信息不一致，请到官网核对订单"), tokens,
+        result: { exchange: { id: "public-ai", expectedUserId: account.userId, requestId, status: "unconfirmed" } } };
+      order = { id: "public-ai", expectedUserId: account.userId, requestId, points: original.points, units: original.units };
+    }
+  }
+  const matches = value => value?.id === order.id && sameRequestId(value.requestId, order.requestId) &&
+    value.points === order.points && value.units === order.units;
+  const previous = order ? orders.filter(item => sameRequestId(item?.requestId, order.requestId)) : [];
+  if (previous.length) {
+    if (previous.some(item => !validReceipt(item) || !matches(item) || item.status !== previous[0].status)) {
+      return { ...exchangeOutcome(order, "unconfirmed"), message: "原单信息不一致，请到官网核对订单", tokens };
+    }
+    // Recovery is read-only, even after the live balance/rate/availability has changed.
+    return { ...exchangeOutcome(order, previous[0].status), tokens, ...(autoDay ? { reused: true } : {}) };
+  }
+  const offer = Array.isArray(offers) && offers.find(item => item?.id === "public-ai");
+  if (!offer || !positiveAmount(offer.rate) || !Number.isSafeInteger(offer.maxPoints) || offer.maxPoints < 0 ||
+      !Number.isSafeInteger(offer.minLevel) || offer.minLevel < 1 ||
       ["enabled", "online", "linked", "pending"].some(key => typeof offer[key] !== "boolean")) {
     return { ...failure("官网兑换报价不完整，未提交兑换"), tokens };
   }
-  if (order && account.userId !== order.expectedUserId) return { ...failure("登录账号已变化，请到官网核对原单"), tokens };
-  const previous = order && orders.find(item => item?.requestId === order.requestId);
-  const matches = value => value?.id === order.id && value.requestId === order.requestId &&
-    value.points === order.points && value.units === order.units;
-  if (previous) {
-    if (!matches(previous) || !["applied", "pending", "refunded"].includes(previous.status)) {
-      return { ...failure("原单信息不一致，请到官网核对订单"), tokens };
-    }
-    return { ...exchangeOutcome(order, previous.status), tokens };
-  }
   const maxPoints = Math.min(offer.maxPoints, account.available, Math.floor(1000000 / offer.rate));
   const reason = !offer.enabled || !offer.online ? "公益 AI 兑换暂不可用" : !offer.linked ? "请先在官网授权绑定公益 AI 站账号" :
-    offer.pending ? "已有兑换订单处理中，请先到官网核对" : account.level < offer.minLevel ? `兑换需达到 Lv.${offer.minLevel}` :
+    account.level < offer.minLevel ? `兑换需达到 Lv.${offer.minLevel}` :
     maxPoints < 1 ? "可用算力、库存或今日兑换额度不足" : "";
-  if (!order) return { ok: true, tokens, message: reason || `1 算力 = ${offer.rate} 个公益 AI 代币，本次最多 ${maxPoints} 算力`,
+  const pending = offer.pending || orders.some(item => validReceipt(item) && item.status === "pending");
+  const warning = pending ? "已有兑换订单处理中，请核对原单；新订单是否可提交由官网决定" : "";
+  if (!order && !autoDay) return { ok: true, tokens,
+    message: [reason || `1 算力 = ${offer.rate} 个公益 AI 代币，本次最多 ${maxPoints} 算力`, warning].filter(Boolean).join("；"),
     result: { exchange: { expectedUserId: account.userId, available: account.available, rate: offer.rate, maxPoints,
-      canExchange: !reason, reason } } };
+      canExchange: !reason, reason, pending, warning, orders: orders.filter(validReceipt).slice(0, 20).map(receipt) } } };
+  if (autoDay && !order) {
+    if (reason) return { ...failure(reason), tokens,
+      result: { exchange: { id: "public-ai", expectedUserId: account.userId, requestId, status: "skipped" } } };
+    order = { id: "public-ai", expectedUserId: account.userId, requestId, points: maxPoints, units: maxPoints * offer.rate };
+  }
   if (reason) return { ...failure(reason), tokens };
   if (order.points > maxPoints || order.units !== order.points * offer.rate) {
     return { ...exchangeOutcome(order, "rejected"), message: "报价或可兑换数量已变化，未提交本次兑换；请到官网核对原单", tokens };
@@ -157,11 +197,29 @@ async function exchange(channel, order) {
   return { ...exchangeOutcome(order, "unconfirmed"), tokens };
 }
 
+async function afterCheckin(channel, checkedIn) {
+  if (![true, "true"].includes(channel.options?.autoExchange) || checkedIn?.ok !== true || checkedIn.pending || checkedIn.degraded) return checkedIn;
+  let outcome;
+  try {
+    const day = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+    outcome = await exchange(channel, undefined, day);
+  } catch {
+    outcome = failure("自动兑换暂时失败，请到官网核对原单；不会改用新订单号");
+  }
+  const autoExchange = { ...outcome.result?.exchange, ok: outcome.ok === true,
+    status: outcome.result?.exchange?.status || "failed", message: outcome.message,
+    ...(outcome.reused ? { reused: true } : {}) };
+  return { ...checkedIn, message: `${checkedIn.message || "签到成功"} · 自动兑换：${outcome.message}`,
+    result: { ...checkedIn.result, autoExchange },
+    ...(outcome.tokens ? { tokens: { ...checkedIn.tokens, ...outcome.tokens } } : {}) };
+}
+
 export const forum12zxAdapter = {
   id: "12zx", name: "12ZX 论坛", description: "十二在线 · 成长中心签到，领取算力与经验",
   fields: [
     { key: "baseUrl", label: "论坛地址", placeholder: ORIGIN, required: true },
     { key: "auth.cookie", label: "12ZX 论坛登录 Cookie（www.12zx.net，含 HttpOnly 项）", type: "password", required: true },
+    { key: "options.autoExchange", type: "checkbox", label: "每日签到成功后自动按官网实时上限兑换全部可用算力为公益 AI 代币（默认关闭；无人值守消耗算力，兑换不可撤销）" },
   ],
   actions: [{ action: "exchange", label: "兑换公益代币", title: "手动输入算力数量并确认，按官网最新比例兑换", panelOnly: true }],
   exchangeInfo: channel => exchange(channel),
@@ -169,5 +227,6 @@ export const forum12zxAdapter = {
   login: channel => run(channel),
   me: channel => run(channel),
   status: channel => run(channel),
+  afterCheckin,
   checkin: channel => run(channel, true),
 };

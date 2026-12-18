@@ -946,3 +946,40 @@ test("saving legacy channels does not invent a recent edit ahead of an actually 
   assert.equal(response.status, 200);
   const saved = env.CHECKIN_KV.read("channels"); assert.equal(saved[0].updatedAt, undefined); assert.equal(saved[1].updatedAt, edited.updatedAt);
 });
+
+test('12ZX single, batch and scheduled check-ins honor opt-in auto exchange and daily upstream dedupe', async () => {
+  for (const source of ['single', 'batch', 'cron']) {
+    for (const enabled of [false, true]) {
+      const channel = { id:'zx-auto', name:'12ZX', type:'12zx', baseUrl:'https://www.12zx.net', enabled:true,
+        auth:{cookie:'forum=fixture'}, options:{runner:'worker',autoExchange:enabled,retryCount:0} };
+      const env=makeEnv();env.CHECKIN_KV=memoryKV({channels:[channel],proxies:[]});
+      const receipts=[];let posts=0;
+      globalThis.fetch=async(url,init={})=>{
+        const u=new URL(url);assert.equal(u.origin,'https://www.12zx.net','no unrelated requests or notifications');
+        if(u.pathname==='/api/users/me/points-tasks')return Response.json({checkin:{checked_in_today:true},points:{available:100}});
+        assert.equal(u.pathname,'/api/user/exchange');
+        if(init.method==='POST'){
+          posts++;const body=JSON.parse(init.body);
+          assert.equal(body.points,100);assert.equal(body.units,1000);
+          assert.equal(body.expectedUserId,'route-user');
+          receipts.push({...body,status:'pending'});return Response.json(receipts.at(-1));
+        }
+        return Response.json({account:{userId:'route-user',available:posts?0:100,level:1},orders:receipts,
+          offers:[{id:'public-ai',rate:10,maxPoints:posts?0:100,minLevel:1,enabled:true,online:true,linked:true,pending:posts>0}]});
+      };
+      for(let attempt=0;attempt<2;attempt++){
+        if(source==='cron')assert.equal((await runScheduled(env)).ok,true);
+        else{
+          const response=await call(env,source==='batch'?'/api/batch':'/api/checkin',{
+            method:'POST',login:true,body:source==='batch'?{channels:[channel]}:{channel}});
+          const data=await response.json();assert.equal(data.ok,true);
+          const result=source==='batch'?data.results[0]:data;
+          if(enabled)assert.equal(result.result.autoExchange.status,'pending');
+          else assert.equal(result.result.autoExchange,undefined);
+        }
+      }
+      assert.equal(posts,enabled?1:0,`${source}: ${enabled}`);
+      if(source==='cron')assert.equal(env.CHECKIN_KV.read('channels')[0].lastResult.ok,true);
+    }
+  }
+});

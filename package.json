@@ -1,6 +1,6 @@
 {
   "name": "checkin-hub",
-  "version": "1.1.22",
+  "version": "1.1.23",
   "private": true,
   "description": "Multi-channel auto check-in hub for Sub2API / NewAPI sites, deployable on Cloudflare Workers",
   "scripts": {
@@ -12,7 +12,7 @@
     "test:keepalive": "node scripts/test-keepalive.mjs && node scripts/test-keepalive-stream.mjs && node scripts/test-keepalive-proxy-stream.mjs",
     "test:agentrouter": "node scripts/test-agentrouter.mjs",
     "test:errors": "node scripts/test-checkin-errors.mjs && node scripts/test-deferred-retry.mjs",
-    "test:newapi": "node scripts/test-newapi-modern.mjs && node scripts/test-newapi-ui-failure.mjs && node scripts/test-newapi-direct-first.mjs && python scripts/test-newapi-direct-first.py && node scripts/test-12zx.mjs",
+    "test:newapi": "node scripts/test-newapi-modern.mjs && node scripts/test-newapi-ui-failure.mjs && node scripts/test-newapi-direct-first.mjs && python scripts/test-newapi-direct-first.py && node scripts/test-12zx.mjs && node scripts/test-12zx-ui.mjs && node scripts/test-12zx-auto.mjs",
     "test:forum": "node scripts/test-forum-adapters.mjs",
     "test:onyxaxis": "node scripts/test-onyxaxis.mjs",
     "test:oneimg": "node scripts/test-oneimg.mjs",
