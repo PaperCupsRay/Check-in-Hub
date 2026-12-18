@@ -409,6 +409,8 @@ async function handleCheckin(request, env) {
     "claim",
     "lottery",
     "lotteryInfo",
+    "exchangeInfo",
+    "exchange",
   ]);
   if (!allowed.has(action)) {
     return json({ ok: false, error: `unsupported action: ${action}` }, 400);
@@ -433,8 +435,8 @@ async function handleCheckin(request, env) {
     if (action === "checkin") {
       ({ result, via } = await checkinWithFallback(channel, env));
     } else {
-      // count 只有抽奖用得上（面板上「抽奖」按钮旁边的数字框）；其余动作忽略
-      result = await runAction(channel.type, action, channel, body.count != null ? { count: body.count } : {});
+      const extra = action === "exchange" ? { order: body.order } : body.count != null ? { count: body.count } : {};
+      result = await runAction(channel.type, action, channel, extra);
     }
     // 签到推送 TG（余额/状态查询不打扰）。降级分发（via=gfa_*）的真实结果
     // 由 GHA 回传时推送，此处只在 worker 直连出结果时推送，避免重复。
@@ -1126,7 +1128,7 @@ function telegramChannelActions(adapter) {
     if (typeof adapter[action] === "function") options.push({ action, label: action === "me" ? "余额" : "状态" });
   }
   for (const declared of Array.isArray(adapter.actions) ? adapter.actions : []) {
-    if (!declared || typeof declared.action !== "string" || typeof adapter[declared.action] !== "function") continue;
+    if (!declared || declared.panelOnly || typeof declared.action !== "string" || typeof adapter[declared.action] !== "function") continue;
     options.push({
       action: declared.action,
       label: String(declared.label || declared.action).slice(0, 32),
@@ -1192,7 +1194,7 @@ async function runTelegramChannelAction(env, target, action, extra = {}) {
   const declared = (Array.isArray(adapter.actions) ? adapter.actions : []).find((item) => item?.action === action);
   const readOnlyLotteryInfo = action === "lotteryInfo" && typeof adapter.lotteryInfo === "function" &&
     (Array.isArray(adapter.actions) ? adapter.actions : []).some((item) => item?.action === "lottery");
-  if (action === "checkin" || !(action === "me" || action === "status" || declared || readOnlyLotteryInfo) || typeof adapter[action] !== "function") {
+  if (declared?.panelOnly || action === "checkin" || !(action === "me" || action === "status" || declared || readOnlyLotteryInfo) || typeof adapter[action] !== "function") {
     return { ok: false, action, message: "该渠道不再支持此操作" };
   }
 

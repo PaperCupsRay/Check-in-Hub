@@ -24,6 +24,33 @@ function call(env, path, { method = "GET", body, login = false, secret, raw } = 
   return worker.fetch(new Request("https://hub.example.com" + path, { method, headers, ...(body !== undefined || raw !== undefined ? { body: raw ?? JSON.stringify(body) } : {}) }), env);
 }
 
+test("12ZX exchange is authenticated, carries the confirmed order and never runs from Telegram", async () => {
+  const channel = { id: 'zx', name: '12ZX', type: '12zx', baseUrl: 'https://www.12zx.net', enabled: true,
+    auth: { cookie: 'forum=fixture' }, options: {} };
+  const env = makeEnv();env.CHECKIN_KV=memoryKV({channels:[channel]});
+  const order={id:'public-ai',points:20,units:200,expectedUserId:'fixture-user',requestId:'54bd6c04-72b1-4a28-af7b-33238b9e7040'};
+  const calls=[];
+  globalThis.fetch=async(url,init)=>{
+    calls.push([String(url),init.method]);
+    assert.ok(String(url).startsWith('https://www.12zx.net/api/user/exchange'));
+    if(init.method==='POST'){assert.deepEqual(JSON.parse(init.body),order);return Response.json({...order,status:'applied'})}
+    return Response.json({account:{userId:'fixture-user',available:100,level:1},orders:[],
+      offers:[{id:'public-ai',rate:10,maxPoints:100,minLevel:1,enabled:true,online:true,linked:true,pending:false}]});
+  };
+  const body={action:'exchange',channel,order};
+  assert.equal((await call(env,'/api/checkin',{method:'POST',body})).status,401);
+  assert.equal(calls.length,0);
+  const menu=await getTelegramChannelActionOptions(env,{id:channel.id});
+  assert.equal(menu.actions.some(a=>a.action==='exchange'),false);
+  assert.equal((await runTelegramChannelAction(env,{id:channel.id},'exchange',{order})).ok,false);
+  assert.equal(calls.length,0);
+  const quote=await call(env,'/api/checkin',{method:'POST',login:true,body:{channel,action:'exchangeInfo'}});
+  assert.equal((await quote.json()).ok,true);assert.equal(calls.length,1);
+  const result=await call(env,'/api/checkin',{method:'POST',login:true,body});
+  assert.equal(result.status,200);assert.equal((await result.json()).result.exchange.status,'applied');
+  assert.deepEqual(calls.map(c=>c[1]),['GET','GET','POST']);
+});
+
 test("lizi 确认已签到后同步到账金额和节点，拒绝重复回传，查余额保留节点", async () => {
   const channel = { id: "lizi", name: "LIZI", type: "sub2api", baseUrl: "https://tokenrouter.cv", auth: {}, options: {} };
   const env = { ...makeEnv(), CHECKIN_KV: memoryKV({ channels: [channel] }) };

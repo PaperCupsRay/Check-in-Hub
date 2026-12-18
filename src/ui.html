@@ -1843,7 +1843,60 @@
       return job;
     }
 
-    async function runChannel(id, action) {
+    const exchangeBusy = new Set();
+    async function exchange12zx(id) {
+      let original = channels.find(ch => ch.id === id);
+      if (original?.type !== "12zx" || exchangeBusy.has(id)) return;
+      exchangeBusy.add(id);
+      try {
+        if (!navigator.locks?.request) return showToast("当前浏览器不支持安全兑换", "请使用新版浏览器或前往官网兑换", "warn");
+        return await navigator.locks.request(`checkin-hub:12zx-exchange:${id}`, { mode: "exclusive", ifAvailable: true }, async lock => {
+          if (!lock) return showToast("其他页面正在处理兑换", "请等待原页面完成后再核对订单", "warn");
+          showToast("正在读取兑换报价", "仅查询余额和比例，尚未消耗算力", "info");
+          const info = await api("exchangeInfo", original);
+          if (!channels.includes(original)) return;
+          if (info.tokens) {
+            const index = channels.indexOf(original);
+            channels[index] = original = mergeTokens(original, info.tokens);
+            saveChannels();
+          }
+          const quote = info.result?.exchange;
+          if (!info.ok || !quote) return showToast("无法兑换", info.message || "读取报价失败", "warn");
+          const key = `checkin-hub:12zx-exchange:${id}`;
+          const stored = localStorage.getItem(key);
+          let order = stored ? JSON.parse(stored) : null;
+          if (order && order.expectedUserId !== quote.expectedUserId) {
+            return showToast("存在其他账号的待确认订单", "请先到官网核对原单，不会生成新订单", "warn");
+          }
+          if (!order) {
+            if (!quote.canExchange) return showToast("暂不可兑换", quote.reason || info.message, "warn");
+            const raw = prompt(`${original.name} · 兑换公益 AI 代币\n1 算力 = ${quote.rate} 个代币\n可用 ${quote.available} 算力，本次最多 ${quote.maxPoints} 算力。\n请输入要使用的算力（正整数，不会自动全部兑换）：`, "");
+            if (raw === null) return;
+            const points = Number(raw.trim());
+            if (!/^[1-9]\d*$/.test(raw.trim()) || !Number.isSafeInteger(points) || points > quote.maxPoints) {
+              return showToast("兑换数量不正确", `请输入 1–${quote.maxPoints} 的整数`, "warn");
+            }
+            order = { id: "public-ai", expectedUserId: quote.expectedUserId, points,
+              units: points * quote.rate, requestId: crypto.randomUUID() };
+          }
+          const warning = stored ? "上次兑换尚未确认，将核对同一订单，不会新建订单。" : "到账后不可撤销，不能提现或转入收费站。";
+          if (!confirm(`${original.name}\n${warning}\n使用 ${order.points} 算力，兑换 ${order.units} 个公益 AI 代币。\n订单号：${order.requestId}\n是否继续？`)) return;
+          if (!channels.includes(original)) return;
+          if (localStorage.getItem(key) !== stored) return showToast("订单已在其他页面变化", "请重新打开兑换入口核对", "warn");
+          // 跨标签页持锁，并先保存原单；拒绝或丢失响应不能证明原单未扣款。
+          localStorage.setItem(key, JSON.stringify(order));
+          const data = await runChannel(id, "exchange", { order });
+          const result = data?.result?.exchange;
+          if (!data?.ignored && result?.requestId === order.requestId && ["applied", "refunded"].includes(result.status) &&
+              JSON.parse(localStorage.getItem(key) || "null")?.requestId === order.requestId) localStorage.removeItem(key);
+          return data;
+        });
+      } catch {
+        showToast("兑换未确认", "请核对官网兑换记录。已保存的原单会保留，请勿在其他页面重复兑换。", "err", 8000);
+      } finally { exchangeBusy.delete(id); }
+    }
+
+    async function runChannel(id, action, extra = {}) {
       const original = channels.find((c) => c.id === id);
       if (!original) return;
       // 请求期间允许用户编辑/删除/重排；返回结果不能写穿到新配置或别的渠道。
@@ -1858,7 +1911,7 @@
       log(`${ch.name} → ${actionLabel(action)} ...`, "info");
       showToast(`${ch.name}：${actionLabel(action)}中`, "完整过程可点 Log 查看", "info", 2200);
       try {
-        let data = await api(action, ch);
+        let data = await api(action, ch, extra);
         if (!channels.includes(original)) {
           log(`${ch.name}：渠道已变更，忽略旧请求的写回结果`, "info");
           return { ...data, ignored: true };
@@ -2439,6 +2492,10 @@
         return;
       }
       btn.disabled = true;
+      if (act === "exchange") {
+        try { await exchange12zx(id); } finally { btn.disabled = false; }
+        return;
+      }
       if (act === "me") btn.textContent = "查询中…";
       try { await runChannel(id, act); }
       finally {
