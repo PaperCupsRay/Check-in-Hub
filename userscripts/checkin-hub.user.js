@@ -1,18 +1,19 @@
 // ==UserScript==
 // @name         CheckinHub 一键添加签到站点
 // @namespace    checkin-hub
-// @version      1.5.2
+// @version      1.6.0
 // @description  将当前已登录站点添加到自己的 CheckinHub；地址与访问密码只需配置一次。
 // @match        https://*/*
 // @match        http://*/*
 // @noframes
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_addValueChangeListener
 // @grant        GM_xmlhttpRequest
 // @grant        GM_cookie
+// @grant        unsafeWindow
 // @connect      *
 // ==/UserScript==
 
@@ -24,7 +25,7 @@
     sub2api: 'Sub2API', newapi: 'NewAPI / OneAPI', agentrouter: 'AgentRouter',
     anyrouter: 'AnyRouter', nodeseek: 'NodeSeek', linuxsb: 'linux.sb',
     nodeloc: 'NodeLoc', onyxaxis: 'Obsidian Arc / Axis AI',
-    '12zx': '12ZX 论坛',
+    '12zx': '12ZX 论坛', recordedhttp: '自动录制 HTTP API',
   };
   const AUTH_FIELDS = {
     sub2api: ['accessToken', 'refreshToken', 'email', 'password'],
@@ -33,7 +34,7 @@
     anyrouter: ['cookie', 'userId', 'token', 'username', 'password'],
     nodeseek: ['cookie', 'username', 'password'], linuxsb: ['cookie', 'username'],
     nodeloc: ['cookie', 'csrfToken', 'username'], onyxaxis: ['cookie', 'identifier', 'password'],
-    '12zx': ['cookie'],
+    '12zx': ['cookie'], recordedhttp: ['accessToken', 'cookie'],
   };
   const LABELS = {
     accessToken: 'Access Token', refreshToken: 'Refresh Token', email: '邮箱',
@@ -52,7 +53,325 @@
   let toastTimer;
   let siteEnabled = false;
   let siteRenderVersion = 0;
+  const observedRequests = [];
+  const observedAuth = { requestHeaders: {}, recordedSecrets: {}, email: '', username: '' };
+  let clickIntent = '';
+  let clickIntentUntil = 0;
+  const recordedSecretNames = new Set();
+  let secretSequence = 0;
+  let pendingXhrs = new WeakMap();
 
+  function secretKey(name) {
+    return String(name || '').replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 48) || 'value';
+  }
+
+  function isSecretName(name) {
+    return /token|auth|cookie|csrf|xsrf|session|api.?key/i.test(String(name || ''));
+  }
+
+  function isForbiddenName(name) {
+    return /password|passwd|passphrase|turnstile|captcha|recaptcha|otp|verification.?code|agreement|terms|(?:^|_)tos(?:$|_)/i.test(String(name || ''));
+  }
+
+  function rememberSecret(secrets, name, value) {
+    if (value == null || typeof value === 'object') return '';
+    const base = secretKey(name);
+    let key = base;
+    while (recordedSecretNames.has(key)) key = `${base}_${++secretSequence}`;
+    recordedSecretNames.add(key);
+    secrets.push([key, String(value)]);
+    return key;
+  }
+
+  function storeSecrets(secrets) {
+    for (const [key, value] of secrets || []) {
+      if (/^email(?:_\d+)?$/i.test(key)) observedAuth.email = value;
+      else if (/^(?:username|user_name)(?:_\d+)?$/i.test(key)) observedAuth.username = value;
+      observedAuth.recordedSecrets[key] = value;
+    }
+  }
+
+  function hasForbiddenField(value) {
+    if (Array.isArray(value)) return value.some(hasForbiddenField);
+    if (!value || typeof value !== 'object') return false;
+    return Object.entries(value).some(([key, child]) => isForbiddenName(key) || hasForbiddenField(child));
+  }
+
+  function cleanBodyValue(value, secrets) {
+    if (Array.isArray(value)) return value.map(item => cleanBodyValue(item, secrets));
+    if (!value || typeof value !== 'object') return value;
+    const result = {};
+    for (const [key, child] of Object.entries(value)) {
+      if (child != null && typeof child === 'object') result[key] = cleanBodyValue(child, secrets);
+      else if (isSecretName(key) || /^(?:email|username|user_name)$/i.test(key)) {
+        const secret = rememberSecret(secrets, key, child);
+        result[key] = child == null ? child : `{{secret:${secret}}}`;
+      } else result[key] = child;
+    }
+    return result;
+  }
+
+  function cleanFormBody(raw, secrets) {
+    const params = new URLSearchParams(raw), clean = {};
+    for (const key of params.keys()) if (isForbiddenName(key)) return null;
+    for (const [key, value] of params) {
+      let safe = value;
+      if (isSecretName(key) || /^(?:email|username|user_name)$/i.test(key)) {
+        const secret = rememberSecret(secrets, key, value);
+        safe = `{{secret:${secret}}}`;
+      }
+      if (Object.hasOwn(clean, key)) clean[key] = Array.isArray(clean[key]) ? [...clean[key], safe] : [clean[key], safe];
+      else clean[key] = safe;
+    }
+    return clean;
+  }
+
+  function cleanRequestBody(body, contentType = '') {
+    if (body == null || body === '') return { body: undefined, unsafe: false, secrets: [] };
+    let raw = body;
+    if (typeof raw !== 'string') {
+      if (typeof URLSearchParams !== 'undefined' && raw instanceof URLSearchParams) raw = raw.toString();
+      else return { body: undefined, unsafe: true, secrets: [] };
+    }
+    const mime = String(contentType).split(';')[0].trim().toLowerCase();
+    const secrets = [];
+    if (mime === 'application/x-www-form-urlencoded') {
+      const clean = cleanFormBody(raw, secrets);
+      return clean === null ? { body: undefined, unsafe: true, secrets: [] }
+        : { body: clean, contentType: mime, unsafe: false, secrets };
+    }
+    if (mime && mime !== 'application/json' && !mime.endsWith('+json')) return { body: undefined, unsafe: true, secrets: [] };
+    try {
+      const parsed = JSON.parse(raw);
+      if (hasForbiddenField(parsed)) return { body: undefined, unsafe: true, secrets: [] };
+      return { body: cleanBodyValue(parsed, secrets), contentType: mime || 'application/json', unsafe: false, secrets };
+    } catch {
+      if (mime) return { body: undefined, unsafe: true, secrets: [] };
+      const clean = cleanFormBody(raw, secrets);
+      return clean === null ? { body: undefined, unsafe: true, secrets: [] }
+        : { body: clean, contentType: 'application/x-www-form-urlencoded', unsafe: false, secrets };
+    }
+  }
+
+  function cleanRequestUrl(raw) {
+    let url;
+    try { url = new URL(String(raw), location.href); } catch { return null; }
+    if (url.origin !== location.origin || !/(?:\/api\/|check.?in|claim|attendance|balance|quota|user|account|status)/i.test(url.pathname)) return null;
+    if (/\/(?:login|log.?in|sign.?in|sign.?up|register|password|reset|refresh|logout|log.?out)(?:\/|$)/i.test(url.pathname)) return null;
+    const entries = [...url.searchParams];
+    if (entries.some(([key]) => isForbiddenName(key))) return null;
+    const secrets = [], query = [];
+    for (const [key, value] of entries) {
+      if (isSecretName(key) || /^(?:email|username|user_name)$/i.test(key)) {
+        const secret = rememberSecret(secrets, `query_${key}`, value);
+        query.push(`${encodeURIComponent(key)}={{secret:${secret}}}`);
+      } else query.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+    }
+    return { path: `${url.pathname}${query.length ? `?${query.join('&')}` : ''}`, secrets };
+  }
+
+  function readRequestHeaders(input, init, page) {
+    const found = {};
+    try {
+      const HeadersCtor = page.Headers || Headers;
+      const fromRequest = input && typeof input === 'object' && input.headers ? new HeadersCtor(input.headers) : new HeadersCtor();
+      const fromInit = init?.headers ? new HeadersCtor(init.headers) : null;
+      for (const [name, value] of fromRequest.entries()) found[name.toLowerCase()] = value;
+      if (fromInit) for (const [name, value] of fromInit.entries()) found[name.toLowerCase()] = value;
+    } catch { /* Ignore non-standard header containers. */ }
+    return found;
+  }
+
+  const BLOCKED_RECORDED_HEADERS = /^(?:host|content-length|connection|origin|referer|user-agent|cookie|authorization|proxy-.*|sec-.*)$/i;
+
+  function buildRequestMeta(input, init, page) {
+    if (!siteEnabled) return null;
+    const rawUrl = typeof input === 'string' ? input : input?.url || input?.href;
+    const cleanedUrl = cleanRequestUrl(rawUrl);
+    if (!cleanedUrl) return null;
+    const headers = readRequestHeaders(input, init, page);
+    if (Object.keys(headers).some(isForbiddenName)) return null;
+    return {
+      method: String(init?.method || input?.method || 'GET').toUpperCase(), path: cleanedUrl.path,
+      urlSecrets: cleanedUrl.secrets, headers, intent: Date.now() < clickIntentUntil ? clickIntent : '', sameOrigin: true,
+    };
+  }
+
+  function finalizeRequestMeta(meta, rawBody, extraHeaders = {}) {
+    if (!meta || !siteEnabled) return null;
+    const headers = { ...meta.headers, ...extraHeaders };
+    if (Object.keys(headers).some(isForbiddenName)) return null;
+    const contentType = headers['content-type'] || '';
+    const cleaned = cleanRequestBody(rawBody, contentType);
+    if (cleaned.unsafe) return null;
+    meta.body = cleaned.body;
+    meta.contentType = cleaned.contentType || contentType || '';
+    meta.headers = {};
+    const secrets = [...meta.urlSecrets, ...cleaned.secrets];
+    for (const [name, value] of Object.entries(headers)) {
+      if (name === 'authorization' && /^Bearer\s+/i.test(value)) observedAuth.accessToken = value.replace(/^Bearer\s+/i, '').trim();
+      else if (name === 'cookie') observedAuth.cookie = value;
+      else if (isSecretName(name)) observedAuth.requestHeaders[name] = value;
+      if (isSecretName(name) && name !== 'cookie') {
+        const secret = rememberSecret(secrets, `header_${name}`, value);
+        meta.headers[name] = `{{secret:${secret}}}`;
+      } else if (!BLOCKED_RECORDED_HEADERS.test(name)) meta.headers[name] = value;
+    }
+    delete meta.urlSecrets;
+    storeSecrets(secrets);
+    return meta;
+  }
+
+  function responseFields(value, prefix = '', depth = 0, out = []) {
+    if (depth > 5 || out.length >= 80) return out;
+    if (Array.isArray(value)) {
+      if (value.length) responseFields(value[0], `${prefix}[]`, depth + 1, out);
+    } else if (value && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value)) responseFields(child, prefix ? `${prefix}.${key}` : key, depth + 1, out);
+    } else out.push({ path: prefix, type: value === null ? 'null' : typeof value });
+    return out;
+  }
+
+  function storeObservedRequest(meta, status, payload) {
+    if (!siteEnabled || !meta || !meta.sameOrigin || status < 200 || status >= 500) return;
+    if (meta.method !== 'GET' && (!['POST', 'PUT'].includes(meta.method) || meta.intent !== 'checkin')) return;
+    const fields = responseFields(payload);
+    const record = { method: meta.method, path: meta.path, body: meta.body, contentType: meta.contentType,
+      headers: meta.headers, intent: meta.intent, status, fields, sameOrigin: true };
+    const key = `${record.method} ${record.path} ${record.intent}`;
+    const old = observedRequests.findIndex(item => `${item.method} ${item.path} ${item.intent}` === key);
+    if (old >= 0) observedRequests.splice(old, 1);
+    observedRequests.push(record);
+    if (observedRequests.length > 120) observedRequests.shift();
+  }
+
+  async function observeResponse(meta, response) {
+    if (!siteEnabled || !meta || !response || typeof response.clone !== 'function') return;
+    if (!/json/i.test(response.headers?.get?.('content-type') || '')) return;
+    try {
+      const copy = response.clone(), reader = copy.body?.getReader?.();
+      let text = '';
+      if (reader) {
+        const decoder = new TextDecoder();
+        let bytes = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+          if (bytes > 524288 || !siteEnabled) { reader.cancel().catch(() => {}); return; }
+          text += decoder.decode(value, { stream: true });
+        }
+        text += decoder.decode();
+      } else text = await copy.text();
+      if (text.length <= 524288) storeObservedRequest(meta, response.status, JSON.parse(text));
+    } catch { /* Recording must never break the site's request. */ }
+  }
+
+  function clickLabel(event) {
+    let node = event.target;
+    for (let depth = 0; node && depth < 6; depth++, node = node.parentElement) {
+      const text = String(node.innerText || node.textContent || node.getAttribute?.('aria-label') || node.title || '').trim().slice(0, 120);
+      if (!text) continue;
+      if (/登录|注册|log\s*in|sign\s*up|register/i.test(text)) return '';
+      if (/签到|打卡|签入|claim|check.?in|sign.?in|daily.?reward/i.test(text)) return 'checkin';
+      if (/余额|钱包|账户|balance|wallet|account/i.test(text)) return 'balance';
+    }
+    return '';
+  }
+
+  function installRequestRecorder() {
+    let page;
+    try { page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window; } catch { page = window; }
+    try {
+      if (page.fetch && !page.fetch.__checkinHubRecorder) {
+        const originalFetch = page.fetch;
+        const wrappedFetch = function(input, init) {
+          let preparation = Promise.resolve(null);
+          try {
+            const base = buildRequestMeta(input, init, page);
+            if (base && init?.body === undefined && input && typeof input.clone === 'function' && input.body) {
+              preparation = input.clone().text().then(body => finalizeRequestMeta(base, body, {})).catch(() => null);
+            } else preparation = Promise.resolve(finalizeRequestMeta(base, init?.body, {}));
+          } catch { /* Recording must never change the site's request. */ }
+          const result = originalFetch.apply(this, arguments);
+          if (result && typeof result.then === 'function') result.then(response => preparation.then(meta => observeResponse(meta, response)).catch(() => {}), () => {});
+          return result;
+        };
+        Object.defineProperty(wrappedFetch, '__checkinHubRecorder', { value: true });
+        page.fetch = wrappedFetch;
+      }
+    } catch { /* Page fetch may be non-writable; continue with XHR. */ }
+    try {
+      const XHR = page.XMLHttpRequest;
+      if (XHR?.prototype && !XHR.prototype.__checkinHubRecorder) {
+        const proto = XHR.prototype, originalOpen = proto.open, originalHeader = proto.setRequestHeader, originalSend = proto.send;
+        proto.open = function(method, url, ...rest) {
+          let base;
+          try { base = buildRequestMeta(String(url), { method }, page); } catch { base = null; }
+          if (base) pendingXhrs.set(this, { base, headers: {} });
+          else pendingXhrs.delete(this);
+          return originalOpen.call(this, method, url, ...rest);
+        };
+        proto.setRequestHeader = function(name, value) {
+          const pending = siteEnabled ? pendingXhrs.get(this) : null;
+          if (pending) pending.headers[String(name).toLowerCase()] = String(value);
+          return originalHeader.call(this, name, value);
+        };
+        proto.send = function(body) {
+          const pending = pendingXhrs.get(this);
+          pendingXhrs.delete(this);
+          let meta;
+          try { meta = finalizeRequestMeta(pending?.base, body, pending?.headers || {}); } catch { meta = null; }
+          if (meta) this.addEventListener('load', () => {
+            try {
+              const type = this.getResponseHeader('content-type') || '';
+              if (!siteEnabled || !/json/i.test(type)) return;
+              if (this.responseType !== 'json' && this.responseText.length > 524288) return;
+              const payload = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
+              storeObservedRequest(meta, this.status, payload);
+            } catch { /* Ignore unreadable responses. */ }
+          }, { once: true });
+          return originalSend.call(this, body);
+        };
+        Object.defineProperty(proto, '__checkinHubRecorder', { value: true });
+      }
+    } catch { /* Some page-world XHR prototypes are protected. */ }
+    try {
+      document.addEventListener('click', event => {
+        const intent = clickLabel(event);
+        if (intent) { clickIntent = intent; clickIntentUntil = Date.now() + 8000; }
+      }, true);
+    } catch { /* Some CSP/sandbox combinations disallow event hooks. */ }
+  }
+
+  function routeFromRecord(record, fields = {}) {
+    return { method: record.method, path: record.path, ...(record.body !== undefined ? { body: record.body } : {}),
+      ...(record.contentType ? { contentType: record.contentType } : {}),
+      ...(Object.keys(record.headers || {}).length ? { headers: record.headers } : {}), fields };
+  }
+
+  function inferredRecordedApi() {
+    const records = observedRequests.filter(item => item.sameOrigin);
+    const hasField = (record, names, type) => record.fields.find(field => names.some(name => name.test(field.path)) && (!type || field.type === type));
+    const checkedNames = [/checked.?in.?today/i, /claimed.?today/i, /is.?checked.?in/i, /signed.?in.?today/i, /is.?signed.?in/i];
+    const statusRecord = [...records].reverse().find(record => record.method === 'GET' && hasField(record, checkedNames, 'boolean'));
+    const checkinRecord = [...records].reverse().find(record => ['POST', 'PUT'].includes(record.method) && record.intent === 'checkin' &&
+      /check.?in|claim|attendance|daily.?sign/i.test(record.path) && !/login|sign.?in|register|password|refresh/i.test(record.path));
+    const balanceRecord = [...records].reverse().find(record => record.method === 'GET' && hasField(record, [/balance|quota/i], 'number'));
+    if (!statusRecord || !checkinRecord) return null;
+    const checkedIn = hasField(statusRecord, checkedNames, 'boolean');
+    const statusBalance = hasField(statusRecord, [/balance|quota/i], 'number');
+    const checkinReward = hasField(checkinRecord, [/amount|reward|quota.?awarded/i], 'number');
+    const balance = balanceRecord?.fields.find(field => /balance|quota/i.test(field.path) && field.type === 'number');
+    return {
+      status: routeFromRecord(statusRecord, { checkedIn: checkedIn.path, ...(statusBalance ? { balance: statusBalance.path } : {}) }),
+      checkin: routeFromRecord(checkinRecord, checkinReward ? { reward: checkinReward.path } : {}),
+      ...(balance ? { balance: routeFromRecord(balanceRecord, { balance: balance.path }) } : statusBalance
+        ? { balance: routeFromRecord(statusRecord, { balance: statusBalance.path }) } : {}),
+    };
+  }
+
+  installRequestRecorder();
   function isSiteEnabled() {
     return siteEnabled;
   }
@@ -62,6 +381,12 @@
     const wasEnabled = siteEnabled;
     siteEnabled = enabled === true;
     if (!siteEnabled) {
+      observedRequests.length = 0;
+      pendingXhrs = new WeakMap();
+      recordedSecretNames.clear(); secretSequence = 0;
+      for (const key of Object.keys(observedAuth)) delete observedAuth[key];
+      Object.assign(observedAuth, { requestHeaders: {}, recordedSecrets: {}, email: '', username: '' });
+      clickIntent = ''; clickIntentUntil = 0;
       if (ui) { ui.launcher.hidden = true; ui.toast.hidden = true; }
       if (wasEnabled && activeDialog) activeDialog.close();
       return;
@@ -196,10 +521,23 @@
     return '';
   }
 
-  async function readCookies(baseUrl = location.origin) {
+  function mergeCookies(...values) {
+    const cookies = new Map();
+    for (const value of values) for (const part of String(value || '').split(';')) {
+      const separator = part.indexOf('=');
+      if (separator <= 0) continue;
+      const name = part.slice(0, separator).trim(), content = part.slice(separator + 1).trim();
+      if (name && !/[;\r\n]/.test(name + content)) cookies.set(name, content);
+    }
+    return [...cookies].map(([name, value]) => `${name}=${value}`).join('; ');
+  }
+
+  async function readCookies(baseUrl = location.origin, extraPaths = []) {
     let visible = '';
     try { visible = document.cookie || ''; } catch { /* unavailable */ }
-    if (typeof GM_cookie === 'undefined' || typeof GM_cookie.list !== 'function') return { value: visible, complete: false };
+    if (typeof GM_cookie === 'undefined' || typeof GM_cookie.list !== 'function') {
+      return { value: mergeCookies(visible, observedAuth.cookie), complete: false };
+    }
     const list = url => new Promise(resolve => {
       const timer = setTimeout(() => resolve(null), 3000);
       try {
@@ -212,20 +550,26 @@
         resolve(null);
       }
     });
-    const urls = baseUrl === 'https://www.12zx.net'
-      ? [baseUrl + '/api/users/me/points-tasks'] : [baseUrl + '/', baseUrl + '/api/user/auth/refresh'];
-    const results = await Promise.all(urls.map(url => list(url)));
-    const cookies = new Map();
-    for (const list of results) for (const cookie of list || []) {
-      if (cookie.name && !/[;\r\n]/.test(cookie.name + cookie.value)) cookies.set(cookie.name, cookie.value);
+    const paths = baseUrl === 'https://www.12zx.net' ? ['/api/users/me/points-tasks'] : ['/', '/api/user/auth/refresh'];
+    for (const path of extraPaths.slice(0, 20)) {
+      try {
+        const url = new URL(String(path).split('?')[0], baseUrl);
+        if (url.origin === new URL(baseUrl).origin) paths.push(url.pathname);
+      } catch { /* Ignore malformed recorded paths. */ }
     }
-    const value = [...cookies].map(([name, value]) => `${name}=${value}`).join('; ');
-    return { value: value || visible, complete: results.every(result => result !== null) };
+    const urls = [...new Set(paths.map(path => new URL(path, baseUrl).href))];
+    const results = await Promise.all(urls.map(url => list(url)));
+    const complete = results.every(result => result !== null);
+    const cookieValues = results.flatMap(result => result || []).filter(cookie => cookie.name && !/[;\r\n]/.test(cookie.name + cookie.value))
+      .map(cookie => `${cookie.name}=${cookie.value}`);
+    return { value: complete ? mergeCookies(...cookieValues) : mergeCookies(visible, ...cookieValues, observedAuth.cookie), complete };
   }
 
   async function collectSite() {
-    const cookie = await readCookies();
-    const type = detectType(cookie.value);
+    const recordedApi = inferredRecordedApi();
+    const cookie = await readCookies(location.origin, Object.values(recordedApi || {}).map(route => route.path));
+    const detectedType = detectType(cookie.value);
+    const type = detectedType || (recordedApi ? 'recordedhttp' : '');
     const family = NEW_API_TYPES.has(type) ? newApiStoredSession(cookie.value, type) : null;
     const subSession = type === 'sub2api' ? sub2apiSession() : null;
     const user = subSession?.user || userRecord(stored('user'));
@@ -233,11 +577,14 @@
     return {
       type, name: (document.title.trim() || location.hostname).slice(0, 100),
       baseUrl: location.origin, cookieComplete: cookie.complete, modern: !!family?.modern, warning: family?.warning || '',
+      recordedApi,
       auth: {
         cookie: cookie.value, userId: subSession ? text(user.id) : text(user.id, stored('userId')),
         username: text(user.username), email: text(user.email), identifier: text(user.username, user.email),
-        accessToken, refreshToken: subSession ? subSession.refreshToken : text(stored('refresh_token'), stored('refreshToken')),
+        accessToken: type === 'recordedhttp' || !type ? text(observedAuth.accessToken) : accessToken,
+        refreshToken: subSession ? subSession.refreshToken : text(stored('refresh_token'), stored('refreshToken')),
         token: text(accessToken, user.token, stored('token')), password: '', csrfToken: '',
+        requestHeaders: { ...observedAuth.requestHeaders }, recordedSecrets: { ...observedAuth.recordedSecrets },
         ...(family ? { accessToken: '', refreshToken: '', token: '', userId: '', username: '', email: '', identifier: '', ...family.auth } : {}),
       },
     };
@@ -353,6 +700,7 @@
     if (!Object.hasOwn(TYPES, type)) return '未识别站点类型，请手动选择。';
     const cookie = String(auth.cookie || '');
     const hasCookie = name => new RegExp(`(?:^|;\\s*)${name}=[^;\\s]+`).test(cookie);
+    if (type === 'recordedhttp') return '';
     if (type === 'sub2api') return auth.accessToken || auth.refreshToken || (auth.email && auth.password) ? '' : '请填写 Access Token、Refresh Token 或邮箱和密码。';
     if (type === 'agentrouter') return auth.username && auth.password ? '' : 'AgentRouter 签到需要重新登录，请填写用户名和密码。';
     if (type === 'newapi' || type === 'anyrouter') {
@@ -378,10 +726,25 @@
     if (type === '12zx' && (location.origin !== 'https://www.12zx.net' || normalizeUrl(site.baseUrl) !== location.origin)) {
       throw new Error('请从 www.12zx.net 论坛页面添加 12ZX。');
     }
+    const recordedApi = type === 'recordedhttp' ? (site.recordedApi || inferredRecordedApi()) : null;
+    if (type === 'recordedhttp') currentSiteUrl(site.baseUrl);
+    if (type === 'recordedhttp' && (!recordedApi?.status || recordedApi.status.method !== 'GET' ||
+      !recordedApi.checkin || !['POST', 'PUT'].includes(recordedApi.checkin.method) ||
+      !recordedApi.status.path?.startsWith('/') || !recordedApi.checkin.path?.startsWith('/'))) {
+      throw new Error('未录制到安全的签到 API。请在本站点击一次原生签到按钮，确认请求完成后重新添加；不会猜测接口。');
+    }
     const auth = {};
     for (const key of authFieldKeys(type)) {
       const value = text(site.auth[key]);
       if (value) auth[key] = key === 'password' ? value : value.trim();
+    }
+    if (type === 'recordedhttp') {
+      const headers = site.auth?.requestHeaders || {};
+      auth.requestHeaders = Object.fromEntries(Object.entries(headers).filter(([name, value]) =>
+        /^[a-z0-9-]{1,64}$/i.test(name) && !isForbiddenName(name) && name.toLowerCase() !== 'cookie' && typeof value === 'string'));
+      const secrets = site.auth?.recordedSecrets || {};
+      auth.recordedSecrets = Object.fromEntries(Object.entries(secrets).filter(([name, value]) =>
+        /^[a-z0-9_.-]{1,64}$/i.test(name) && !isForbiddenName(name) && typeof value === 'string'));
     }
     const problem = credentialProblem(type, auth);
     if (problem) throw new Error(problem);
@@ -390,7 +753,8 @@
       : 'userscript-' + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
     return {
       id, name: site.name.trim(), type, baseUrl: normalizeUrl(site.baseUrl), enabled: true, auth,
-      options: { timezone: 'Asia/Shanghai', runner: ['nodeseek', 'linuxsb'].includes(type) ? 'gha_browser' : 'worker' },
+      options: { timezone: 'Asia/Shanghai', runner: ['nodeseek', 'linuxsb'].includes(type) ? 'gha_browser' : 'worker',
+        ...(recordedApi ? { recordedApi: JSON.parse(JSON.stringify(recordedApi)) } : {}) },
     };
   }
 
@@ -483,7 +847,8 @@
       if (patch.token || patch.accessToken) auth.token = auth.accessToken = patch.token || patch.accessToken;
       if (patch.userId || patch.newApiUser) auth.userId = auth.newApiUser = patch.userId || patch.newApiUser;
     }
-    return { ...existing, auth };
+    return { ...existing, auth, ...(incoming.type === 'recordedhttp' && incoming.options?.recordedApi
+      ? { options: { ...existing.options, recordedApi: incoming.options.recordedApi } } : {}) };
   }
 
   function uniqueChannelName(channel, channels) {
@@ -526,7 +891,8 @@
       const previous = channels[decision.index];
       saved = mergedAccount(previous, channel);
       const authValues = auth => JSON.stringify(Object.entries(auth || {}).sort(([a], [b]) => a.localeCompare(b)));
-      if (authValues(previous.auth) === authValues(saved.auth)) return { action: 'unchanged', name: previous.name };
+      if (authValues(previous.auth) === authValues(saved.auth) &&
+        JSON.stringify(previous.options?.recordedApi) === JSON.stringify(saved.options?.recordedApi)) return { action: 'unchanged', name: previous.name };
       channels = channels.map((item, index) => index === decision.index ? saved : item);
     } else {
       saved = { ...mergedAccount(channel, channel), name: uniqueChannelName(channel, channels) };
@@ -752,12 +1118,13 @@
     typeLabel.append(type);
     const authBox = element('div');
     const credentialHint = element('p');
+    const recordingHint = element('p');
     const importForm = element('button', '读取当前登录表单（含 Chrome 自动填充）', { type: 'button' });
     const importHint = element('p', '仅读取本页已填好的登录账号密码，替换本次草稿的 Token / Cookie / 账号标识，避免混用账号。Google 密码库不能直接读取；导入后还需点击添加才会保存。');
     const readAccount = element('button', '核对当前账号（只读）', { type: 'button' });
     const readSession = element('button', '读取新版会话（续期）', { type: 'button' });
     const sessionHint = element('p', '新版 NewAPI 的令牌只在内存中，续期会轮换 Cookie。此按钮会更新本站会话并导入最新 Cookie、账号和短期令牌。浏览器与签到服务共用该会话可能互相使 Cookie 失效，建议使用独立浏览器会话导入，之后不要继续在该会话中浏览或退出登录。');
-    view.content.append(typeLabel, credentialHint, readAccount, readSession, sessionHint, importForm, importHint, authBox);
+    view.content.append(typeLabel, credentialHint, recordingHint, readAccount, readSession, sessionHint, importForm, importHint, authBox);
     let inputs = {};
     let reading = false;
     let importedSession = null;
@@ -769,9 +1136,25 @@
       credentialHint.textContent = type.value === 'sub2api'
         ? '自动读取登录 Token、邮箱和用户 ID（含 OmniAi）。已有 Access Token 或 Refresh Token 时可不填密码；账号密码用于后续登录续期。'
         : '未读取到完整 Cookie 时，可从开发者工具 Application → Cookies 补充。账号密码可手填，或点击下方按钮读取当前登录表单。';
-      importForm.hidden = importHint.hidden = !(AUTH_FIELDS[type.value] || []).includes('password');
-      readAccount.hidden = !NEW_API_TYPES.has(type.value);
-      readSession.hidden = sessionHint.hidden = type.value !== 'newapi';
+      recordingHint.hidden = type.value !== 'recordedhttp';
+      if (type.value === 'recordedhttp') {
+        const api = site.recordedApi || inferredRecordedApi();
+        const routes = api ? [api.status && `状态 ${api.status.method} ${api.status.path}`,
+          api.checkin && `签到 ${api.checkin.method} ${api.checkin.path}`, api.balance && `余额 ${api.balance.method} ${api.balance.path}`].filter(Boolean).join('；') : '';
+        const credentialNames = [site.auth.accessToken ? 'Bearer token' : '', site.auth.cookie ? 'Cookie' : '',
+          ...Object.keys(site.auth.requestHeaders || {}), ...Object.keys(site.auth.recordedSecrets || {}).map(key => `请求字段 ${key}`)].filter(Boolean);
+        credentialHint.textContent = '只使用本站同源、实际观测到的 JSON 请求；录制型渠道不会自动密码登录。';
+        recordingHint.textContent = routes
+          ? `已录制：${routes}。自动携带认证字段：${credentialNames.join('、') || '未发现（站点可能无需认证）'}。本页仅显示字段名，不显示凭据值。`
+          : '尚无完整录制。返回站点后点击一次原生签到按钮，等请求完成，再重新添加；不会猜测或试探未知写接口。';
+        if (!site.cookieComplete) recordingHint.textContent += ' Cookie 权限受限：HttpOnly 项可能缺失，请允许油猴读取本站 Cookie 后重新添加。';
+        importForm.hidden = importHint.hidden = readAccount.hidden = readSession.hidden = sessionHint.hidden = true;
+      } else {
+        importForm.hidden = importHint.hidden = !(AUTH_FIELDS[type.value] || []).includes('password');
+        readAccount.hidden = !NEW_API_TYPES.has(type.value);
+        readSession.hidden = sessionHint.hidden = type.value !== 'newapi';
+      }
+      if (!type.value && !site.recordedApi) credentialHint.textContent = '未识别站点类型。若这是自建站，请先在本站点击一次原生签到按钮，等请求完成后重新打开添加；也可以在此手动选择已有适配器。';
       if (NEW_API_TYPES.has(type.value)) credentialHint.textContent = site.warning || '读取 user.id / uid 和登录 Cookie；令牌为空不代表未登录。可点击“核对当前账号”获取服务器资料；新版请使用“读取新版会话”。';
       for (const key of AUTH_FIELDS[type.value] || []) inputs[key] = field(authBox, LABELS[key], site.auth[key] || '', SECRET_FIELDS.has(key) ? 'password' : 'text');
       const extraKeys = authFieldKeys(type.value).filter(key => !AUTH_FIELDS[type.value].includes(key));
@@ -791,6 +1174,12 @@
         importedSession = null;
         site.auth = snapshot.auth;
         site.warning = snapshot.warning || '';
+      } else if (type.value === 'recordedhttp') {
+        inputs = {};
+        importedSession = null;
+        site.recordedApi = inferredRecordedApi();
+        site.auth = { ...site.auth, accessToken: observedAuth.accessToken || '',
+          requestHeaders: { ...observedAuth.requestHeaders }, recordedSecrets: { ...observedAuth.recordedSecrets } };
       }
       renderAuth();
     });
@@ -877,9 +1266,9 @@
       notify('正在读取当前站点登录信息…', true);
       const site = await collectSite();
       if (!await isSiteEnabled()) return;
-      const needsCookie = !['sub2api', 'agentrouter'].includes(site.type);
-      // Without the privileged cookie API, make partial-cookie limitations visible before saving.
-      const needsReview = review || site.warning || credentialProblem(site.type, site.auth) || (needsCookie && !site.cookieComplete);
+      const needsCookie = !['sub2api', 'agentrouter', 'recordedhttp'].includes(site.type);
+      // Recorded API routes and credentials are reviewed once before they are saved.
+      const needsReview = review || site.warning || site.type === 'recordedhttp' || credentialProblem(site.type, site.auth) || (needsCookie && !site.cookieComplete);
       ensureUi().toast.hidden = true;
       const channel = needsReview ? await reviewSite(site, config) : makeChannel(site);
       if (!channel || !await isSiteEnabled()) return;
@@ -896,6 +1285,12 @@
     finally { busy = false; if (launcher) launcher.disabled = false; }
   }
 
+  GM_registerMenuCommand('录制本站签到（自动携带凭据）', async () => {
+    if (busy) return;
+    await setSiteEnabled(true);
+    if (activeDialog) activeDialog.close();
+    notify('录制已开启：请打开本站签到页并点击原生签到，完成后选择“一键添加当前站点”。Token、Cookie、CSRF 会自动带入；关闭本页功能可清除录制。', true);
+  });
   GM_registerMenuCommand('一键添加当前站点', () => startAdd(false));
   GM_registerMenuCommand('检查 / 编辑后添加', () => startAdd(true));
   GM_registerMenuCommand('关闭本页功能', () => setSiteEnabled(false).catch(() => notify('关闭失败，请刷新页面。')));

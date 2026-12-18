@@ -7,6 +7,7 @@ export const CHANNEL_CAPABILITIES = Object.freeze({
   "12zx": capability(false),
   oneimg: capability(false), // CNY is shown in adapter messages; never apply the USD quota formatter.
   ninek: capability(false, 1),
+  recordedhttp: capability(false, 1), // Recorded JSON APIs expose currency units directly unless configured otherwise.
 });
 export const EXECUTION_RUNNERS = Object.freeze(["worker", "gha_api", "gha_browser"]);
 export function createRoutingHelpers(capabilities) {

@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { test } from 'node:test';
 import { loadWorker, memoryKV } from './test-helpers.mjs';
+import { runAction } from '../src/adapters/index.js';
+import { withChannelTransport } from '../src/channel-transport.js';
 
 const source = readFileSync(new URL('../userscripts/checkin-hub.user.js', import.meta.url), 'utf8');
 const { default: worker } = await loadWorker();
@@ -26,14 +28,34 @@ class Node {
   remove() { this.isConnected = false; if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(node => node !== this); }
 }
 function descendants(node) { return [node, ...node.children.flatMap(descendants), ...(node.root ? descendants(node.root) : [])]; }
-function harness({ storage = new Map(), local = {}, session = {}, url = 'https://site.example/console', title = 'Sub2API', cookie = '', gmCookies, env, respond, httpCrypto = false, siteFetch, locks, valueListeners } = {}) {
-  const menus = new Map(), requests = [], document = new Node('document');
+function harness({ storage = new Map(), local = {}, session = {}, url = 'https://site.example/console', title = 'Sub2API', cookie = '', gmCookies, env, respond, httpCrypto = false, siteFetch, pageFetch, xhrRespond, locks, valueListeners } = {}) {
+  const menus = new Map(), requests = [], xhrRequests = [], document = new Node('document');
   document.title = title; document.cookie = cookie; document.querySelector = () => null; document.querySelectorAll = () => [];
   document.documentElement = new Node('html'); document.createElement = tag => new Node(tag);
+  class PageXHR {
+    constructor() { this.headers = {}; this.events = {}; this.status = 200; this.responseType = ''; }
+    open(method, target) { this.method = method; this.url = target; }
+    setRequestHeader(name, value) { this.headers[name.toLowerCase()] = String(value); }
+    addEventListener(name, callback) { (this.events[name] ||= []).push(callback); }
+    getResponseHeader(name) { return name.toLowerCase() === 'content-type' ? 'application/json' : null; }
+    send(body) {
+      this.body = body;
+      xhrRequests.push(this);
+      const reply = xhrRespond ? xhrRespond(this) : { data: {} };
+      this.status = reply.status ?? 200;
+      this.response = reply.data;
+      this.responseText = JSON.stringify(reply.data ?? {});
+      for (const callback of this.events.load || []) callback.call(this);
+    }
+  }
+  const pageWindow = {
+    localStorage: { getItem: key => local[key] ?? null }, sessionStorage: { getItem: key => session[key] ?? null },
+    Headers, fetch: pageFetch || (() => assert.fail('不应隐式调用 page-world fetch')), XMLHttpRequest: PageXHR,
+  };
   const context = vm.createContext({
-    URL, Uint32Array, crypto: httpCrypto ? { getRandomValues: array => crypto.getRandomValues(array) } : crypto,
+    URL, URLSearchParams, Headers, TextDecoder, Uint32Array, crypto: httpCrypto ? { getRandomValues: array => crypto.getRandomValues(array) } : crypto,
     AbortController, navigator: { locks }, fetch: siteFetch || (() => assert.fail('不应隐式请求当前站点')),
-    window: { localStorage: { getItem: key => local[key] ?? null }, sessionStorage: { getItem: key => session[key] ?? null } },
+    window: pageWindow, unsafeWindow: pageWindow,
     location: new URL(url), document,
     getComputedStyle: input => ({ visibility: 'visible', display: 'block', opacity: '1', ...input.style }),
     setTimeout: (callback, delay) => { const timer = setTimeout(callback, delay); timer.unref(); return timer; }, clearTimeout,
@@ -58,9 +80,9 @@ function harness({ storage = new Map(), local = {}, session = {}, url = 'https:/
       })().catch(options.onerror);
     },
   });
-  const exported = 'globalThis.api = { loadConfig, saveConfig, normalizeUrl, detectType, collectSite, credentialProblem, makeChannel, requestJson, addChannel, configure, startAdd, compareAccounts, chooseAccountAction, reviewSite, readLoginForm, formCredentials, readCurrentAccount, readModernSession, isSiteEnabled, setSiteEnabled };';
+  const exported = 'globalThis.api = { loadConfig, saveConfig, normalizeUrl, detectType, collectSite, credentialProblem, makeChannel, requestJson, addChannel, configure, startAdd, compareAccounts, chooseAccountAction, reviewSite, readLoginForm, formCredentials, readCurrentAccount, readModernSession, isSiteEnabled, setSiteEnabled, inferredRecordedApi, observedRequests, observedAuth };';
   vm.runInContext(source.replace("  GM_registerMenuCommand('一键添加当前站点'", exported + "\n  GM_registerMenuCommand('一键添加当前站点'"), context);
-  return { ...context.api, context, document, storage, menus, requests, nodes: () => descendants(document.documentElement) };
+  return { ...context.api, context, document, storage, menus, requests, xhrRequests, nodes: () => descendants(document.documentElement) };
 }
 const makeEnv = (channels = [], password = config.password) => ({ ACCESS_PASSWORD: password, CHECKIN_KV: memoryKV({ channels }) });
 
@@ -809,4 +831,238 @@ test('等待远端列表期间停用，阻止随后的 PUT 且保留原渠道', 
   await h.menus.get('关闭本页功能')(); deliverList(); await adding;
   assert.deepEqual(h.requests.map(request => request.method), ['POST', 'GET']);
   assert.equal(launcherOf(h).hidden, true);
+});
+
+function nativeClick(h, text = '每日签到') {
+  const target = { textContent: text };
+  for (const callback of h.document.events.click || []) callback({ target });
+}
+
+test('fetch 录制自动携带 token/Cookie/CSRF 与表单请求体，并经确认保存 recordedhttp', async () => {
+  const env = makeEnv();
+  const h = harness({ env, title: '我的自建面板', url: 'https://custom.example/dashboard',
+    pageFetch: async input => {
+      const path = new URL(typeof input === 'string' ? input : input.url, 'https://custom.example').pathname;
+      if (path.endsWith('/status')) return Response.json({ data: { claimed_today: false, balance: 12 } });
+      if (path.endsWith('/daily-claim')) return Response.json({ success: true, data: { reward: 2 } });
+      if (path.endsWith('/balance')) return Response.json({ data: { balance: 12 } });
+      return Response.json({ ok: true });
+    } });
+  await h.menus.get('录制本站签到（自动携带凭据）')();
+  const page = h.context.unsafeWindow;
+  const authHeaders = { Authorization: 'Bearer fixture-access', Cookie: 'session=fixture-cookie', 'X-CSRF-Token': 'fixture-header-csrf' };
+  await page.fetch('/api/claim/status', { headers: authHeaders });
+  await tick();
+  nativeClick(h);
+  await page.fetch('/api/daily-claim', { method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'csrf_token=fixture-form-csrf&mode=daily' });
+  await tick();
+  await page.fetch('/api/user/balance', { headers: authHeaders });
+  await tick();
+
+  const collected = await h.collectSite();
+  assert.equal(collected.type, 'recordedhttp');
+  assert.equal(collected.auth.accessToken, 'fixture-access');
+  assert.equal(collected.auth.cookie, 'session=fixture-cookie');
+  assert.equal(collected.auth.requestHeaders['x-csrf-token'], 'fixture-header-csrf');
+  assert.equal(collected.auth.recordedSecrets.csrf_token, 'fixture-form-csrf');
+  assert.equal(collected.recordedApi.status.method, 'GET');
+  assert.equal(collected.recordedApi.checkin.method, 'POST');
+  assert.equal(collected.recordedApi.checkin.contentType, 'application/x-www-form-urlencoded');
+  assert.equal(collected.recordedApi.checkin.body.csrf_token, '{{secret:csrf_token}}');
+  assert.equal(collected.recordedApi.checkin.fields.reward, 'data.reward');
+  assert.equal(collected.recordedApi.balance.fields.balance, 'data.balance');
+  assert.doesNotMatch(JSON.stringify(collected.recordedApi), /fixture-access|fixture-cookie|fixture-header-csrf|fixture-form-csrf/);
+
+  const reviewing = h.reviewSite(collected, config);
+  const hint = h.nodes().find(node => node.textContent.includes('已录制：'));
+  assert.match(hint.textContent, /GET \/api\/claim\/status/);
+  assert.match(hint.textContent, /x-csrf-token/);
+  assert.doesNotMatch(hint.textContent, /fixture-access|fixture-cookie|fixture-header-csrf|fixture-form-csrf/);
+  await h.nodes().find(node => node.tag === 'form').dispatch('submit');
+  const channel = await reviewing;
+  assert.equal(channel.type, 'recordedhttp');
+  assert.equal(channel.auth.recordedSecrets.csrf_token, 'fixture-form-csrf');
+  assert.equal(channel.options.recordedApi.checkin.body.csrf_token, '{{secret:csrf_token}}');
+  assert.equal((await h.addChannel(config, channel)).action, 'added');
+  const saved = env.CHECKIN_KV.read('channels')[0];
+  assert.equal(saved.auth.accessToken, 'fixture-access');
+  assert.equal(saved.auth.cookie, 'session=fixture-cookie');
+  assert.equal(saved.options.recordedApi.checkin.contentType, 'application/x-www-form-urlencoded');
+});
+
+test('XHR 录制同源 GET/签到请求；不录制登录、密码、Turnstile 或未知写路径', async () => {
+  const h = harness({ title: '自建站', url: 'https://xhr.example/', pageFetch: async () => Response.json({ ok: true }), xhrRespond: request => {
+    if (request.url.endsWith('/status')) return { data: { claimed_today: false } };
+    if (request.url.endsWith('/daily/claim')) return { data: { success: true, reward: 1 } };
+    return { data: { ok: true } };
+  } });
+  await h.menus.get('录制本站签到（自动携带凭据）')();
+  const XHR = h.context.unsafeWindow.XMLHttpRequest;
+  const status = new XHR(); status.open('GET', '/api/checkin/status');
+  status.setRequestHeader('Authorization', 'Bearer xhr-fixture-token'); status.setRequestHeader('X-CSRF-Token', 'xhr-fixture-csrf'); status.send();
+  nativeClick(h);
+  const checkin = new XHR(); checkin.open('POST', '/api/daily/claim');
+  checkin.setRequestHeader('Content-Type', 'application/json'); checkin.send('{"session_token":"xhr-body-token"}');
+  await tick();
+  let collected = await h.collectSite();
+  assert.equal(collected.type, 'recordedhttp');
+  assert.equal(collected.auth.accessToken, 'xhr-fixture-token');
+  assert.equal(collected.auth.requestHeaders['x-csrf-token'], 'xhr-fixture-csrf');
+  assert.equal(collected.auth.recordedSecrets.session_token, 'xhr-body-token');
+  assert.equal(collected.recordedApi.checkin.body.session_token, '{{secret:session_token}}');
+  assert.equal(collected.recordedApi.checkin.contentType, 'application/json');
+
+  const previous = h.observedRequests.length;
+  await h.context.unsafeWindow.fetch('/api/auth/login', { method: 'POST', headers: { Authorization: 'Bearer login-must-not-copy' },
+    body: JSON.stringify({ password: 'fixture-password', token: 'fixture-login-token' }) });
+  await tick();
+  assert.equal(h.observedRequests.length, previous, 'login/refresh endpoints are excluded');
+
+  nativeClick(h);
+  await h.context.unsafeWindow.fetch('/api/checkin/claim', { method: 'POST', headers: { Authorization: 'Bearer unsafe-body-token', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: 'should-not-capture', password: 'fixture-password', turnstileToken: 'fixture-turnstile' }) });
+  await tick();
+  collected = await h.collectSite();
+  assert.equal(collected.auth.recordedSecrets.should_not_capture, undefined);
+  assert.doesNotMatch(JSON.stringify(collected.auth) + JSON.stringify(collected.recordedApi), /fixture-password|fixture-turnstile|login-must-not-copy|unsafe-body-token/);
+
+  const unknown = harness({ title: '未知站', url: 'https://unknown.example/', pageFetch: async () => Response.json({ ok: true }) });
+  await unknown.menus.get('录制本站签到（自动携带凭据）')();
+  nativeClick(unknown);
+  await unknown.context.unsafeWindow.fetch('/api/task/submit', { method: 'POST', body: '{}' });
+  await tick();
+  assert.equal(unknown.inferredRecordedApi(), null, 'an observed but semantically unknown write is never configured as check-in');
+  assert.throws(() => unknown.makeChannel({ type: 'recordedhttp', name: '未知站', baseUrl: 'https://unknown.example', auth: {}, recordedApi: null }), /未录制到安全/);
+});
+
+test('录制默认关闭，HttpOnly Cookie 按实录路径读取，关闭即清空且不保存网页/跨域凭据', async () => {
+  const paths = [];
+  const h = harness({ title: '自建站', cookie: 'visible=value', pageFetch: async () => Response.json({ claimed_today: false, balance: 1 }),
+    gmCookies: ({ url }, done) => { paths.push(new URL(url).pathname); done([{ name: 'visible', value: 'value' },
+      ...(url.includes('/claim/') ? [{ name: 'private', value: 'http-only-fixture', httpOnly: true }] : [])], null); } });
+  const page = h.context.unsafeWindow;
+  await page.fetch('/api/claim/status', { headers: { Authorization: 'Bearer disabled-fixture' } });
+  await tick();
+  assert.equal(h.observedRequests.length, 0); assert.equal(h.observedAuth.accessToken, undefined);
+  await h.menus.get('录制本站签到（自动携带凭据）')();
+  await page.fetch('/api/claim/status'); await tick();
+  nativeClick(h);
+  await page.fetch('/api/claim/daily', { method: 'POST' }); await tick();
+  await page.fetch('https://elsewhere.example/api/status', { headers: { Authorization: 'Bearer cross-origin-fixture' } }); await tick();
+  const collected = await h.collectSite();
+  assert.equal(collected.type, 'recordedhttp');
+  assert.match(collected.auth.cookie, /private=http-only-fixture/);
+  assert.ok(paths.includes('/api/claim/status') && paths.includes('/api/claim/daily'));
+  assert.equal(collected.auth.accessToken, '');
+  assert.equal(h.storage.size, 0); assert.equal(h.requests.length, 0);
+  await h.menus.get('关闭本页功能')();
+  assert.equal(h.observedRequests.length, 0); assert.equal(Object.keys(h.observedAuth.recordedSecrets).length, 0);
+  assert.equal(h.inferredRecordedApi(), null);
+});
+
+test('fetch(Request) 读取原始 JSON body，嵌套密码/验证码/协议字段整条排除', async () => {
+  const calls = [];
+  const h = harness({ title: '自建站', pageFetch: async (input, init) => {
+    calls.push({ method: input?.method || init?.method || 'GET' });
+    return Response.json({ claimed_today: false, balance: 1, success: true });
+  } });
+  await h.setSiteEnabled(true);
+  const page = h.context.unsafeWindow;
+  await page.fetch('/api/claim/status'); await tick();
+  nativeClick(h);
+  await page.fetch(new Request('https://site.example/api/claim/daily', { method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer request-fixture' }, body: '{"session_token":"body-fixture","mode":"daily"}' }));
+  await tick(); await tick();
+  const api = h.inferredRecordedApi();
+  assert.equal(api.checkin.method, 'PUT'); assert.equal(api.checkin.body.mode, 'daily');
+  assert.equal(api.checkin.body.session_token, '{{secret:session_token}}');
+  const count = h.observedRequests.length;
+  for (const key of ['password', 'captcha', 'otp', 'accept_terms', 'terms', 'tos']) {
+    await page.fetch(new Request('https://site.example/api/claim/unsafe', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer must-not-save' },
+      body: JSON.stringify({ nested: { [key]: 'must-not-save', token: 'must-not-save' } }) }));
+    await tick(); await tick();
+  }
+  assert.equal(h.observedRequests.length, count);
+  assert.equal(h.observedAuth.accessToken, 'request-fixture');
+  assert.doesNotMatch(JSON.stringify(h.observedAuth), /must-not-save/);
+  assert.equal(calls.length, 8, '录制不另发请求，也不吞掉页面的原请求');
+});
+
+test('重新录制同账号更新模板，保留执行配置和历史，相同配置不重复保存', async () => {
+  const env = makeEnv(); const h = harness({ env });
+  const recordedApi = { status: { method: 'GET', path: '/api/claim/status', fields: { checkedIn: 'claimed_today' } },
+    checkin: { method: 'POST', path: '/api/claim/daily' } };
+  const original = h.makeChannel({ ...site, type: 'recordedhttp', recordedApi, auth: { accessToken: 'recorded-fixture', userId: '7' } });
+  original.options = { ...original.options, runner: 'gha_api', proxyUrl: 'http://fixture.example', retryCount: 1 };
+  original.lastResult = { ok: true }; original.enabled = false;
+  env.CHECKIN_KV.data.set('channels', JSON.stringify([original]));
+  const incoming = h.makeChannel({ ...site, type: 'recordedhttp', recordedApi: { ...recordedApi,
+    checkin: { method: 'PUT', path: '/api/claim/daily-v2', body: { mode: 'daily' }, contentType: 'application/json' } }, auth: original.auth });
+  assert.equal((await h.addChannel(config, incoming, noChoice)).action, 'updated');
+  const updated = env.CHECKIN_KV.read('channels')[0];
+  assert.equal(updated.id, original.id); assert.equal(updated.enabled, false);
+  assert.equal(updated.options.proxyUrl, original.options.proxyUrl); assert.equal(updated.options.runner, 'gha_api');
+  assert.equal(updated.options.recordedApi.checkin.path, '/api/claim/daily-v2');
+  assert.deepEqual(updated.lastResult, original.lastResult);
+  assert.equal((await h.addChannel(config, incoming, noChoice)).action, 'unchanged');
+});
+
+test('同名 query/header 凭据按请求隔离，支持 fetch(URL) 与嵌套认证对象的完整重放', async () => {
+  const h = harness({ title: '自建站', pageFetch: async input => Response.json(String(input).includes('/status')
+    ? { claimed_today: false, balance: 1 } : { success: true, amount: 2 }) });
+  await h.setSiteEnabled(true);
+  const page = h.context.unsafeWindow;
+  await page.fetch(new URL('https://site.example/api/claim/status?token=fixture-status'), { headers: { Authorization: 'Bearer fixture-status-auth' } });
+  await tick(); await tick();
+  nativeClick(h);
+  await page.fetch(new URL('https://site.example/api/claim/daily?token=fixture-checkin'), { method: 'POST',
+    headers: { Authorization: 'Bearer fixture-checkin-auth', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ auth: { token: 'fixture-nested-auth' }, session: { token: 'fixture-nested-session' } }) });
+  await tick(); await tick();
+  const collected = await h.collectSite();
+  assert.equal(collected.type, 'recordedhttp');
+  assert.doesNotMatch(JSON.stringify(collected.recordedApi), /fixture-status|fixture-checkin|fixture-nested/);
+  assert.equal(typeof collected.recordedApi.checkin.body.auth, 'object');
+  const channel = h.makeChannel(collected);
+  let written = false;
+  const running = withChannelTransport(channel, async (url, init) => {
+    const path = new URL(url), headers = new Headers(init.headers);
+    if (init.method === 'POST') {
+      assert.equal(path.searchParams.get('token'), 'fixture-checkin');
+      assert.equal(headers.get('authorization'), 'Bearer fixture-checkin-auth');
+      assert.deepEqual(JSON.parse(init.body), { auth: { token: 'fixture-nested-auth' }, session: { token: 'fixture-nested-session' } });
+      written = true;
+      return Response.json({ success: true, amount: 2 });
+    }
+    assert.equal(path.searchParams.get('token'), 'fixture-status');
+    assert.equal(headers.get('authorization'), 'Bearer fixture-status-auth');
+    return Response.json({ claimed_today: written, balance: 3 });
+  });
+  const result = await runAction('recordedhttp', 'checkin', running);
+  assert.equal(result.ok, true); assert.equal(written, true);
+});
+
+test('关闭及排除请求不克隆响应、不暂存 XHR 请求头；专用 Sub2API 会话不被录制 token 混用', async () => {
+  let clones = 0;
+  const h = harness({ local: { auth_token: 'canonical-access', auth_user: '{"id":7,"email":"canonical@example.test"}', refresh_token: 'canonical-refresh' },
+    pageFetch: async () => ({ status: 200, headers: new Headers({ 'Content-Type': 'application/json' }), clone() {
+      clones++; return { text: async () => '{"claimed_today":false}' };
+    } }) });
+  const page = h.context.unsafeWindow;
+  await page.fetch('/api/user/status', { headers: { Authorization: 'Bearer must-not-copy' } }); await tick();
+  const disabledLogin = new page.XMLHttpRequest(); disabledLogin.open('POST', '/api/auth/login');
+  disabledLogin.setRequestHeader('Authorization', 'Bearer must-not-copy'); disabledLogin.send('{}');
+  assert.equal(Object.keys(disabledLogin).some(key => key.startsWith('__checkinHub')), false);
+  assert.equal(h.observedAuth.accessToken, undefined); assert.equal(clones, 0);
+  await h.setSiteEnabled(true);
+  await page.fetch('/api/auth/login');
+  await page.fetch('https://other.example/api/status'); await tick();
+  assert.equal(clones, 0);
+  await page.fetch('/api/user/status', { headers: { Authorization: 'Bearer unrelated-observed' } }); await tick();
+  const collected = await h.collectSite();
+  assert.equal(collected.type, 'sub2api');
+  assert.equal(collected.auth.accessToken, 'canonical-access'); assert.equal(collected.auth.refreshToken, 'canonical-refresh');
+  assert.equal(collected.auth.email, 'canonical@example.test'); assert.equal(collected.auth.userId, '7');
 });

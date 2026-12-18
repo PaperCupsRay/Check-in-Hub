@@ -17,6 +17,7 @@ import { onyxaxisAdapter } from "./onyxaxis.js";
 import { jarvisAdapter, isJarvisHost } from "./jarvis.js";
 import { oneimgAdapter } from "./oneimg.js";
 import { ninekAdapter } from "./ninek.js";
+import { recordedHttpAdapter } from "./recordedhttp.js";
 
 export const adapters = {
   sub2api: sub2apiAdapter,
@@ -31,6 +32,7 @@ export const adapters = {
   onyxaxis: onyxaxisAdapter, // Obsidian Arc（Axis AI）：会话 Cookie 或账密登录
   oneimg: oneimgAdapter, // OneImg / 玩图：独立门户 Bearer 会话 + 人民币签到余额
   ninek: ninekAdapter,
+  recordedhttp: recordedHttpAdapter,
 };
 
 export function listAdapters() {
