@@ -814,6 +814,8 @@
     // 抽奖弹窗的运行态（见 openLotteryModal）：一次只开一个弹窗，
     // running 用来挡住「抽到一半又点一次开始」，stop 是「停止」按钮的旗标。
     const lotteryState = { channelId: null, running: false, stop: false, done: 0, total: 0, maxDraws: 0, costType: "", costAmount: null };
+    let channelModalCopyId = null;
+    let channelCopyDraft = null;
 
     const $ = (id) => document.getElementById(id);
     const logEl = $("log");
@@ -970,10 +972,37 @@
       setTimeout(close, timeout);
     }
 
-    function openChannelModal(ch = null) {
+    function copyChannelName(name) {
+      const base = `${String(name || "渠道").trim() || "渠道"} - 副本`;
+      const names = new Set(channels.map((channel) => String(channel.name || "")));
+      if (!names.has(base)) return base;
+      let index = 2;
+      while (names.has(`${base} ${index}`)) index += 1;
+      return `${base} ${index}`;
+    }
+
+    function duplicateChannel(ch) {
+      const copy = {
+        ...ch,
+        id: uid(),
+        name: copyChannelName(ch.name),
+        auth: { ...(ch.auth || {}) },
+        options: { ...(ch.options || {}) },
+        updatedAt: Date.now(),
+      };
+      for (const key of ["lastResult", "lastCheckinResult", "lastCheckinAttempt", "quotaInfo", "usageInfo", "keepaliveInfo"]) {
+        delete copy[key];
+      }
+      channelCopyDraft = copy;
+      log(`准备复制渠道：${ch.name} → ${copy.name}`, "info");
+      openChannelModal(copy, { copy: true });
+    }
+
+    function openChannelModal(ch = null, options = {}) {
+      channelModalCopyId = options.copy ? ch?.id || null : null;
       if (ch) {
         fillForm(ch);
-        $("modalTitle").textContent = "编辑渠道";
+        $("modalTitle").textContent = options.copy ? "复制渠道" : "编辑渠道";
       } else {
         resetForm();
         $("modalTitle").textContent = "新增渠道";
@@ -984,10 +1013,13 @@
     }
 
     function closeChannelModal() {
+      channelModalCopyId = null;
+      channelCopyDraft = null;
       concealSecrets($("channelModal"));
       $("modalBackdrop").classList.remove("show");
       $("channelModal").classList.remove("show");
     }
+
 
     function openLogDrawer() {
       $("logBackdrop").classList.add("show");
@@ -1778,6 +1810,7 @@
               ${extraButtons(ch.type, ch.id)}
               <button data-act="me" class="secondary">余额</button>
               ${keepaliveHelpers.supports(ch.type) ? `<button data-act="keepaliveTest" class="secondary" title="使用已保存的 API Key、模型与消息立即调用一次，可能产生费用" aria-busy="${keepaliveTests.has(ch.id)}" ${keepaliveTests.has(ch.id) ? "disabled" : ""}>${keepaliveTests.has(ch.id) ? "测试中…" : "测试保活"}</button>` : ""}
+              <button data-act="copy" class="secondary" title="复制渠道配置并新建账号">复制</button>
               <button data-act="log" class="secondary" title="查看该渠道最近一次结果与日志">日志</button>
               <button data-act="edit" class="secondary" title="编辑 / 状态 / 登录校验">编辑</button>
               <button data-act="delete" class="danger" title="删除渠道">删除</button>
@@ -2658,24 +2691,39 @@
       if (idx >= 0) {
         const prev = channels[idx];
         const nameChanged = (prev.name || "").trim() !== (ch.name || "").trim();
-        // 编辑时若改了显示名称，视为基于当前表单新增渠道，不覆盖原渠道
-        if (nameChanged) {
+        if (channelCopyDraft && channelModalCopyId === ch.id) {
+          channels[idx] = mergeChannelEdit(prev, ch);
+          log(`已添加复制渠道：${ch.name}`, "ok");
+          showToast("已添加复制渠道", ch.name, "ok");
+        } else if (nameChanged) {
           const created = { ...mergeChannelEdit(prev, ch), id: uid() };
           delete created.lastResult;
           channels.unshift(created);
           log(`显示名称已变更，已添加为新渠道：${created.name}（保留原渠道：${prev.name}）`, "ok");
           showToast("已添加为新渠道", created.name, "ok");
         } else {
-          // 同名则更新，并保留 lastResult / 表单未渲染的字段
           channels[idx] = mergeChannelEdit(prev, ch);
           log(`已更新渠道：${ch.name}`, "ok");
           showToast("已更新渠道", ch.name, "ok");
         }
+      } else if (channelCopyDraft && channelModalCopyId === ch.id) {
+        const created = mergeChannelEdit(channelCopyDraft, ch);
+        created.id = channelCopyDraft.id;
+        delete created.lastResult;
+        delete created.lastCheckinResult;
+        delete created.lastCheckinAttempt;
+        delete created.quotaInfo;
+        delete created.usageInfo;
+        delete created.keepaliveInfo;
+        channels.unshift(created);
+        log(`已添加复制渠道：${created.name}`, "ok");
+        showToast("已添加复制渠道", created.name, "ok");
       } else {
         channels.unshift(ch);
         log(`已添加渠道：${ch.name}`, "ok");
         showToast("已添加渠道", ch.name, "ok");
       }
+      channelCopyDraft = null;
       saveChannels();
       resetForm();
       closeChannelModal();
@@ -2689,6 +2737,11 @@
       const act = btn.dataset.act;
       if (!id) return;
       if (act === "keepaliveTest") { await testKeepalive(id); return; }
+      if (act === "copy") {
+        const ch = channels.find((c) => c.id === id);
+        if (ch) duplicateChannel(ch);
+        return;
+      }
       if (act === "edit") {
         const ch = channels.find((c) => c.id === id);
         if (ch) openChannelModal(ch);
