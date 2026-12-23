@@ -206,7 +206,7 @@ export async function reportWithBrowserFallback(results, runners, {
   writeFallback([]);
   if (!results.length) return [];
   const fallback = results.filter((r) => r.runner === "gha_api" && !r.ok && !r.apiOnly &&
-    supportsBrowser(r.type) && !isPermanentCheckinFailure(r));
+    supportsBrowser(r.type, r.baseUrl) && !isPermanentCheckinFailure(r));
   const needBrowser = [...new Set(fallback.map((r) => r.name))];
   const nameSet = new Set(needBrowser);
   const browserInRun = runners.includes("gha_browser");

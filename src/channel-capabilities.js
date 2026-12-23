@@ -12,13 +12,21 @@ export const CHANNEL_CAPABILITIES = Object.freeze({
 export const EXECUTION_RUNNERS = Object.freeze(["worker", "gha_api", "gha_browser"]);
 export function createRoutingHelpers(capabilities) {
   const helpers = {
-    supportsBrowser(type) { return capabilities[type]?.browser === true; },
+    supportsBrowser(type, baseUrl) {
+      // The generic browser flow posts /api/v1/check-in, not the perks/claim APIs.
+      if (type === "sub2api" && baseUrl) {
+        try { return !["jarvisai.to", "openminds.one"].includes(new URL(baseUrl).hostname); }
+        catch { return false; }
+      }
+      return capabilities[type]?.browser === true;
+    },
     configuredRunner(channel) {
       return ["worker", "gha_api", "gha_browser"].includes(channel?.options?.runner) ? channel.options.runner : "worker";
     },
     channelRunner(channel) {
       const runner = helpers.configuredRunner(channel);
-      if (String(channel?.options?.proxyUrl || "").trim()) return runner === "gha_browser" && helpers.supportsBrowser(channel.type) ? runner : "gha_api";
+      if (runner === "gha_browser" && helpers.supportsBrowser(channel.type, channel.baseUrl)) return runner;
+      if (String(channel?.options?.proxyUrl || "").trim() || runner === "gha_browser" && channel.type === "sub2api") return "gha_api";
       return runner;
     },
     executionRunner(channel, runners, named = false) {

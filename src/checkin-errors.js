@@ -22,6 +22,36 @@ export function safeCheckinDiagnostic(value) {
   };
 }
 
+/** Also embedded in the panel so older browser reports can be explained without rewriting KV. */
+export function checkinFailureHint(result, message = result?.message) {
+  if (!result || result.ok || result.pending || result.degraded) return "";
+  const code = result.diagnostic?.code;
+  if (code && code !== "UPSTREAM_ERROR" && code !== "NETWORK_ERROR") return "";
+  // Browser reports append prior attempts. Diagnose the final outcome, not a previous exit.
+  const text = String(message || "").split("｜ 各出口：", 1)[0];
+  if (!code && /turnstile|captcha|人机验证|验证组件|验证脚本|just a moment|cf[-_]chl|挑战页|job 时间预算|分发请求/i.test(text)) return "";
+  const status = result.diagnostic?.httpStatus ?? result.httpStatus ?? Number(/\bHTTP\s*[:：]?\s*(\d{3})\b/i.exec(text)?.[1]);
+  if (status >= 500 && status < 600) {
+    if (/USER NOT FOUND|会话已失效|账号已停用|余额不足|资格不足/i.test(text)) return "";
+    const reason = {
+      521: "源站拒绝连接，可能已停机", 522: "连接源站超时", 523: "无法连接源站",
+      524: "源站响应超时", 525: "与源站的 TLS 握手失败", 526: "源站 TLS 证书无效",
+    }[status] || "源站或网关可能暂时不可用";
+    return `${reason}，请稍后重试`;
+  }
+  if (/connection[_ ]refused|ECONNREFUSED|拒绝连接/i.test(text)) return "连接被拒绝，源站或网络可能不可用，请稍后重试";
+  if (code === "NETWORK_ERROR" || /Page\.goto: Timeout|ERR_(?:NAME_NOT_RESOLVED|CONNECTION_(?:RESET|TIMED_OUT))|NS_ERROR_(?:UNKNOWN_HOST|NET_TIMEOUT)|ETIMEDOUT|ECONNRESET|ENOTFOUND|fetch failed|请求超时|网络超时/i.test(text)) {
+    return "源站或网络可能暂时不可用，请稍后重试";
+  }
+  return "";
+}
+
+export function withCheckinFailureHint(result) {
+  const hint = checkinFailureHint(result);
+  if (!hint || String(result.message).includes(hint)) return result;
+  return { ...result, message: `${hint} · ${result.message || result.error || "签到失败"}` };
+}
+
 /** Call only on a failed operation, after the adapter's own credential recovery. */
 export function classifyCheckinFailure(res, channel, { stage = "checkin", deferRetry = false, preferDetail = false } = {}) {
   const data = res?.data || {};
@@ -30,7 +60,9 @@ export function classifyCheckinFailure(res, channel, { stage = "checkin", deferR
   if (typeof data.reason === "string" && data.reason && !detail.includes(data.reason)) detail += `（${data.reason}）`;
   const body = typeof data.raw === "string" ? data.raw : "";
   const challenge = `${body} ${detail} ${typeof data.code === "string" ? data.code : ""}`;
-  const provider = /cf-chl|cloudflare|just a moment|\berror\s+code:\s*1003\b/i.test(challenge) ? "cloudflare"
+  const cfChallenge = res?.headers?.get?.("cf-mitigated") === "challenge" ||
+    /cf[-_]chl|cf-browser-verification|just a moment|cdn-cgi\/challenge|challenge-platform|enable javascript and cookies|\berror\s+code:\s*1003\b/i.test(challenge);
+  const provider = cfChallenge || /cloudflare/i.test(challenge) ? "cloudflare"
     : /acw_sc__v2|acw_tc|aliyun.*waf/i.test(challenge) ? "aliyun-acw" : null;
   const status = res?.status ?? null;
   const businessCode = String(data.code ?? "");
@@ -40,9 +72,9 @@ export function classifyCheckinFailure(res, channel, { stage = "checkin", deferR
   if (/too many subrequests|subrequests by single worker invocation|Worker 子请求预算已用尽/i.test(detail)) code = "WORKER_BUDGET_EXCEEDED";
   else if (res?.executionError) code = "EXECUTION_ERROR";
   else if (res?.networkError) code = "NETWORK_ERROR";
-  else if (provider || /captcha|turnstile|人机验证|人机校验|waf.*challenge/i.test(challenge)) code = "WAF_CHALLENGE";
-  else if (status === 429 || /^(?:429|RATE_LIMITED|TOO_MANY_REQUESTS)$/i.test(businessCode) || /too many|rate.?limit|频繁|限流|稍后再试/i.test(detail)) code = "RATE_LIMITED";
+  else if (cfChallenge || provider === "aliyun-acw" || (provider && status < 500) || /captcha|turnstile|人机验证|人机校验|waf.*challenge/i.test(challenge)) code = "WAF_CHALLENGE";
   else if (status >= 500) code = "UPSTREAM_ERROR";
+  else if (status === 429 || /^(?:429|RATE_LIMITED|TOO_MANY_REQUESTS)$/i.test(businessCode) || /too many|rate.?limit|频繁|限流|稍后再试/i.test(detail)) code = "RATE_LIMITED";
   else if (status === 404) code = "ENDPOINT_NOT_FOUND";
   else if (status === 401 || /^(?:401|(?:AUTH_)?(?:UNAUTHORIZED|SESSION_REVOKED|SESSION_EXPIRED|TOKEN_EXPIRED|INVALID_TOKEN|INVALID_CREDENTIALS|INVALID_PASSWORD)|PASSWORD_(?:ERROR|INCORRECT)|ACCOUNT_(?:DISABLED|BANNED|NOT_FOUND)|USER_(?:DISABLED|NOT_FOUND)|REFRESH_TOKEN_INVALID)$/i.test(businessCode) ||
     /密码.*(?:错误|不正确)|(?:用户|账号|账户).*(?:不存在|禁用|封禁)|invalid.*(?:password|credential)|incorrect.*(?:password|credential)|unauthorized|two.?factor|二次验证|两步验证/i.test(detail)) code = "AUTH_REJECTED";
@@ -58,11 +90,11 @@ export function classifyCheckinFailure(res, channel, { stage = "checkin", deferR
   const prefix = { login: "登录", session: "会话验证", refresh: "刷新凭证", checkin: "签到", status: "查询签到状态", me: "查询用户" }[stage] || "请求";
   const retryable = RETRYABLE_CODES.has(code);
   const safeDetail = safeCheckinMessage(detail, channel);
-  return {
+  return withCheckinFailureHint({
     ok: false, httpStatus: diagnostic.httpStatus, retryable, deferRetry: retryable && deferRetry, diagnostic,
-    message: preferDetail && safeDetail ? safeDetail : `${prefix}${labels[code]}${status ? ` · HTTP ${diagnostic.httpStatus}` : ""} · ${diagnostic.responseKind}/${diagnostic.contentType}${safeDetail ? ` · ${safeDetail}` : ""}`,
+    message: preferDetail && safeDetail && code !== "UPSTREAM_ERROR" ? safeDetail : `${prefix}${labels[code]}${status ? ` · HTTP ${diagnostic.httpStatus}` : ""} · ${diagnostic.responseKind}/${diagnostic.contentType}${safeDetail ? ` · ${safeDetail}` : ""}`,
     raw: { code },
-  };
+  });
 }
 
 export function classifyCheckinException(error, channel, options) {
@@ -85,7 +117,7 @@ export function withCheckinDiagnostic(result, stage = "checkin") {
     status: result.httpStatus, data,
     networkError: /fetch failed|network\s+(?:error|failure)|timed?\s*out|timeout|ECONNRESET|ECONNREFUSED|ENOTFOUND/i.test(String(message)),
   }, {}, { stage }).diagnostic;
-  return { ...result, diagnostic };
+  return withCheckinFailureHint({ ...result, diagnostic });
 }
 
 /** Explicit opt-in only; browser handoffs and permanent failures never enter the delayed queue. */

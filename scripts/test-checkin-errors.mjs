@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test, afterEach } from "node:test";
 import { readCheckinResponse, classifyCheckinFailure, classifyCheckinException, safeCheckinDiagnostic,
-  isDeferredCheckinFailure } from "../src/checkin-errors.js";
+  isDeferredCheckinFailure, checkinFailureHint, withCheckinFailureHint } from "../src/checkin-errors.js";
 import { runAction, adapters } from "../src/adapters/index.js";
 import { runCheckinWithRetry } from "../src/checkin-retry.js";
 import { sub2apiAdapter } from "../src/adapters/sub2api.js";
@@ -44,6 +44,47 @@ test("the same classification applies across login, refresh and check-in stages"
   const endpoint = await parse(Response.json({}, { status: 404 }));
   assert.equal(endpoint.diagnostic.code, "ENDPOINT_NOT_FOUND");
   assert.equal(endpoint.deferRetry, false);
+});
+
+test("Cloudflare origin failures keep the status; maintenance HTML is not a verification challenge", async () => {
+  for (const [status, reason] of [[502, /源站或网关/], [503, /源站或网关/], [504, /源站或网关/],
+    [521, /源站拒绝/], [522, /连接源站超时/], [523, /无法连接源站/], [524, /源站响应超时/], [525, /TLS 握手/], [526, /证书无效/]]) {
+    const result = await parse(new Response("<html>Host error | Cloudflare Ray ID: private-id</html>", { status }));
+    assert.equal(result.diagnostic.code, "UPSTREAM_ERROR");
+    assert.match(result.message, reason);
+    assert.ok(result.message.includes(`HTTP ${status}`));
+    assert.ok(!result.message.includes("private-id"));
+    assert.equal(withCheckinFailureHint(result), result);
+  }
+  const busy = await parse(Response.json({ message: "维护中，请稍后再试" }, { status: 503 }), { preferDetail: true });
+  assert.equal(busy.diagnostic.code, "UPSTREAM_ERROR");
+  assert.match(busy.message, /源站.*HTTP 503.*维护中/);
+  for (const response of [new Response("<html>Just a moment...</html>", { status: 503 }),
+    new Response("", { status: 503, headers: { "cf-mitigated": "challenge" } })]) {
+    const result = await parse(response);
+    assert.equal(result.diagnostic.code, "WAF_CHALLENGE");
+    assert.doesNotMatch(result.message, /源站/);
+  }
+});
+
+test("legacy adapters don't turn a 503 error page into a credential or WAF failure", async () => {
+  globalThis.fetch = async () => new Response("<html>Cloudflare | Host error</html>", { status: 503 });
+  for (const [type, action] of [["newapi", "checkin"], ["anyrouter", "me"], ["nodeloc", "me"]]) {
+    const result = await runAction(type, action, { ...channel(), type, auth: { cookie: "session=fixture", userId: "42" }, options: { retryCount: 0 } });
+    assert.equal(result.diagnostic.code, "UPSTREAM_ERROR", type);
+    assert.match(result.message, /源站/, type);
+    assert.doesNotMatch(result.message, /人机验证|Cookie 无效|WAF 拦截/, type);
+  }
+});
+
+test("browser failures distinguish the final connection error from unrelated timeouts and earlier attempts", () => {
+  const hint = message => checkinFailureHint({ ok: false, message });
+  assert.match(hint("Page.goto: NS_ERROR_CONNECTION_REFUSED ｜ 各出口：直连 → HTTP 526"), /连接被拒绝.*可能/);
+  assert.match(hint("Page.goto: Timeout 45000ms exceeded"), /源站或网络可能/);
+  for (const message of ["等待验证组件加载超时", "GitHub Actions 分发请求超时", "今日消费未达标 ｜ 各出口：HTTP 502",
+    "会话已失效 HTTP 500 USER NOT FOUND", "HTTP 404", "HTTP 429", "HTTP 403", "HTTP 401"]) assert.equal(hint(message), "");
+  assert.equal(checkinFailureHint({ ok: true, message: "HTTP 500" }), "");
+  assert.equal(checkinFailureHint({ pending: true, message: "HTTP 502" }), "");
 });
 
 test("bad credentials are permanent, including msg-only failures with truthy data", async () => {

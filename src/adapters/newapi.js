@@ -232,10 +232,10 @@ function responseTextHint(data) {
 function looksLikeHtmlChallenge(data, status) {
   const raw = responseTextHint(data);
   // Only treat as CF challenge when body looks like interstitials / HTML, not bare 403 JSON APIs
-  if (/just a moment|cf-browser-verification|attention required|cdn-cgi\/challenge|enable javascript and cookies/i.test(raw)) {
+  if (/just a moment|cf[-_]chl|cf-browser-verification|attention required|cdn-cgi\/challenge|enable javascript and cookies/i.test(raw)) {
     return true;
   }
-  if (/<!doctype html|<html[\s>]|cloudflare/i.test(raw) && (status === 403 || status === 503 || status === 429)) {
+  if (/<!doctype html|<html[\s>]|cloudflare/i.test(raw) && (status === 403 || status === 429)) {
     return true;
   }
   return false;

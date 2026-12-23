@@ -13,7 +13,7 @@ export { KeepaliveCoordinator } from "./keepalive-runner.js";
 import { createCheckinStateHelpers, persistChannelOutcomes, reportResult, saveRunResult, resultPending, sameChannel } from "./channel-state.js";
 import { isPermanentCheckinFailure } from "./checkin-retry.js";
 import { hasFixedProxy } from "./channel-transport.js";
-import { safeCheckinDiagnostic } from "./checkin-errors.js";
+import { checkinFailureHint, safeCheckinDiagnostic, withCheckinFailureHint } from "./checkin-errors.js";
 import { DEFERRED_RETRY_CRON, checkinSucceededToday, scheduleDeferredRetry, deferredRetryNote, runDeferredRetries } from "./deferred-retry.js";
 import { channelCheckinTime, planChannelSchedule } from "./channel-schedule.js";
 import {
@@ -66,6 +66,7 @@ const appUiHtml = uiHtml.replaceAll("__CHECKIN_HUB_VERSION__", appVersion)
     const credentialHelpers = (${createCredentialHelpers.toString()})();
     const routingHelpers = (${createRoutingHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)});
     const checkinStateHelpers = (${createCheckinStateHelpers.toString()})();
+    const checkinFailureHint = (${checkinFailureHint.toString()});
     const normalizeCookieValue = (${normalizeCookie.toString()});
   `);
 
@@ -318,7 +319,7 @@ async function batchCheckinCore(items, env, { budget = null } = {}) {
     // 需要浏览器才能过的失败（登录接口要 Turnstile / WAF）直接进浏览器通道：这类失败
     // 换出口没用，而 gha_api 与 Worker 跑的是同一份纯 HTTP 适配器，分发过去只会再失败
     // 一次。2026-09-24「林夕」实测：worker 与 gha_api 双失败，浏览器通道根本没被触发。
-    const browserOnly = !!result.needsBrowser && supportsBrowser(channel.type);
+    const browserOnly = !!result.needsBrowser && supportsBrowser(channel.type, channel.baseUrl);
     const permanent = !browserOnly && (isPermanentCheckinFailure(result) || PERMANENT_FAIL_RE.test(String(result.message || "")));
     const deferToGha = result.deferToGha === true;
     if (!result.ok && canFallback && (deferToGha || !permanent)) {
@@ -1482,7 +1483,8 @@ async function handleGhResult(request, env) {
   }
   const outcomes = [], ordered = [];
   let stale = 0;
-  for (const result of results) {
+  for (const entry of results) {
+    const result = withCheckinFailureHint(entry);
     const item = result && typeof result === "object" && !Array.isArray(result) ? byName.get(result.name) : null;
     if (!item) { stale++; continue; }
     if (item.enabled === false || result.type != null && result.type !== item.type || result.baseUrl != null && result.baseUrl !== item.baseUrl ||

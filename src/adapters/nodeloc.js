@@ -1,6 +1,8 @@
 import { readHttpResponse as readJson, joinUrl } from "../http-response.js";
 import { normalizeCookie, mergeCookie } from "../cookies.js";
 import { channelFetch } from "../channel-transport.js";
+import { classifyCheckinFailure } from "../checkin-errors.js";
+import { looksLikeCfChallenge } from "./forum.js";
 /**
  * NodeLoc（https://www.nodeloc.com）签到适配器
  *
@@ -42,18 +44,6 @@ function pickAuth(channel) {
     cookie: normalizeCookie(auth.cookie || auth.session || ""),
     csrf: String(auth.csrfToken || auth.csrf || "").trim(),
   };
-}
-
-function looksLikeCfChallenge(data, status) {
-  const raw = typeof data?.raw === "string" ? data.raw : "";
-  if (
-    /just a moment|cf-browser-verification|attention required|cdn-cgi\/challenge|challenge-platform/i.test(
-      raw
-    )
-  ) {
-    return true;
-  }
-  return /<!doctype html|<html[\s>]/i.test(raw) && (status === 403 || status === 429 || status === 503);
 }
 
 const ALREADY_RE = /已经?签到|重复签到|重复领取|already/i;
@@ -177,6 +167,7 @@ export const nodelocAdapter = {
         raw: data,
       };
     }
+    if (res.status >= 500) return classifyCheckinFailure(res, channel, { stage: "me" });
     const user = data.current_user || null;
     if (!user) {
       return {
@@ -282,6 +273,8 @@ export const nodelocAdapter = {
         tokens,
       };
     }
+
+    if (res.status >= 500 && !res.parsed) return { ...classifyCheckinFailure(res, channel), tokens };
 
     // HAR 实测成功体：{"success":true,"points":10,"user_date":"2026-10-01","timezone":"Asia/Shanghai"}
     // points 是站点积分，不是钱：放 rewardPoints，别让面板按美元显示。

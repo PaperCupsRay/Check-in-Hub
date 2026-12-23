@@ -783,10 +783,11 @@
             <select id="filterType"><option value="">全部类型</option></select>
           </div>
           <div>
-            <label>排序</label>
+            <label for="sortBy">排序</label>
             <select id="sortBy">
               <option value="updated" selected>最近更新</option>
               <option value="recent">最近运行优先</option>
+              <option value="failed">最近失败优先</option>
               <option value="created">添加顺序</option>
               <option value="name">名称 A-Z</option>
               <option value="type">类型</option>
@@ -1699,18 +1700,21 @@
       const byUpdated = (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0);
       const byRecent = (a, b) => (b.lastResult?.at || 0) - (a.lastResult?.at || 0) || byName(a, b);
       const byStatus = (a, b) => Number(!!b.lastResult?.ok) - Number(!!a.lastResult?.ok) || byRecent(a, b);
-      const compare = { updated: byUpdated, name: byName, type: byType, status: byStatus, recent: byRecent }[sortBy];
+      const byFailed = (a, b) => checkinStateHelpers.failedCheckinAt(b) - checkinStateHelpers.failedCheckinAt(a) || byRecent(a, b);
+      const compare = { updated: byUpdated, name: byName, type: byType, status: byStatus, recent: byRecent, failed: byFailed }[sortBy];
       return visible.sort((a, b) => Number(isChannelEnabled(b)) - Number(isChannelEnabled(a)) || (compare ? compare(a, b) : 0));
     }
 
-    function resultDetail(last, text) {
+    function resultDetail(last, text, channel) {
       if (!text) return "";
-      if (last?.ok || last?.pending || (text.length <= 60 && !/[\r\n]|各出口|Call log:|Page\.goto/i.test(text))) {
-        return `<div class="result-detail">${escapeHtml(text)}</div>`;
+      const oldRoute = channel?.type === "sub2api" && /登录成功但签到失败 HTTP 404/.test(text) &&
+        !routingHelpers.supportsBrowser(channel.type, channel.baseUrl);
+      const hint = oldRoute ? "旧浏览器任务误用了通用接口，原始原因未保留。请重新签到查看专用接口结果" : checkinFailureHint(last, text);
+      if (last?.ok || last?.pending || (!oldRoute && (text.length <= 60 || text.includes("手动签到")) && !/[\r\n]|各出口|Call log:|Page\.goto/i.test(text))) {
+        return `<div class="result-detail">${escapeHtml(hint && !text.includes(hint) ? `${hint} · ${text}` : text)}</div>`;
       }
-      const reason = /connection[_ ]refused|econnrefused|拒绝连接/i.test(text) ? "连接被拒绝"
-        : /timeout|timed out|超时/i.test(text) ? "请求超时" : "";
-      return `<details class="result-detail"><summary>${reason ? reason + " · " : ""}异常详情</summary><pre tabindex="0" aria-label="渠道异常详情">${escapeHtml(text)}</pre></details>`;
+      const reason = hint || (/timeout|timed out|超时/i.test(text) ? "请求超时" : "");
+      return `<details class="result-detail"><summary>${reason ? escapeHtml(reason) + " · " : ""}异常详情</summary><pre tabindex="0" aria-label="渠道异常详情">${escapeHtml(text)}</pre></details>`;
     }
 
     function renderList() {
@@ -1719,6 +1723,10 @@
       $("listHint").textContent = filterType
         ? `当前显示 ${visible.length} 个 ${adapterOf(filterType)?.name || filterType} 渠道。`
         : `当前显示全部 ${channels.length} 个渠道。`;
+      if (sortBy === "failed") {
+        const count = visible.filter(ch => isChannelEnabled(ch) && checkinStateHelpers.failedCheckinAt(ch)).length;
+        $("listHint").textContent += ` 其中 ${count} 个已启用渠道最近签到失败，按失败时间倒序（北京时间）。`;
+      }
       const list = $("channelList");
       if (!channels.length) {
         list.innerHTML = `<div class="empty">还没有渠道，点击「新增渠道」。</div>`;
@@ -1749,6 +1757,11 @@
           const statusText = `${actionLabel(last.action || "")}${last.action ? " · " : ""}${short}`;
           tag = `<span class="tag ${last.pending ? "compact" : last.ok ? "ok" : "err"}">${escapeHtml(statusText)}</span>`;
         }
+        const failedAt = sortBy === "failed" && checkinStateHelpers.failedCheckinAt(ch);
+        if (failedAt) {
+          const time = new Date(failedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+          tag = `<span class="tag err">签到失败 · ${escapeHtml(time)}</span>` + (last?.at === failedAt ? "" : tag);
+        }
         if (!enabled) {
           tag = `<span class="tag compact off">未启用</span>` + tag;
         }
@@ -1762,7 +1775,7 @@
           tag += `<span class="tag compact" title="签到通过 GitHub Actions 执行">${RUNNER_LABEL[runner]}</span>`;
         }
         tag += `<span class="tag compact" title="北京时间；到点后开始调度">每日 ${escapeHtml(ch.options?.checkinTime || "08:30")}（北京）</span>`;
-        const detail = resultDetail(last, resultText);
+        const detail = resultDetail(last, resultText, ch);
         const quotaBlock = quotaText
           ? `<div class="quota">${escapeHtml(quotaText)}</div>`
           : "";

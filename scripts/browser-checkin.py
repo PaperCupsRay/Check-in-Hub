@@ -1252,6 +1252,17 @@ async def lizi_browser_checkin(page, name, auth, proxy):
     # 只记录 SDK 脚本的网络故障。验证已启动但未通过时仍需人工处理。
     script_network_error = False
 
+    def response_issue(response, stage, label):
+        if response is None:
+            return None
+        if response.headers.get("cf-mitigated") == "challenge":
+            return {**result, "httpStatus": response.status, "retryable": False,
+                    "message": f"lizi {label}遇到 Cloudflare 挑战（HTTP {response.status}），请打开 tokenrouter.cv/checkin/ 手动签到",
+                    "diagnostic": {"code": "WAF_CHALLENGE", "stage": stage, "provider": "cloudflare", "httpStatus": response.status}}
+        if response.status >= 500:
+            return {**result, "httpStatus": response.status, "message": f"lizi {label}异常 HTTP {response.status}",
+                    "diagnostic": {"code": "UPSTREAM_ERROR", "stage": stage, "httpStatus": response.status}}
+
     def script_failed(request):
         nonlocal script_network_error
         if (request.resource_type == "script" and request.url.startswith("https://challenges.cloudflare.com/turnstile/")
@@ -1262,10 +1273,14 @@ async def lizi_browser_checkin(page, name, auth, proxy):
     page.on("requestfailed", script_failed)
     try:
         _, nav_ms = nav_opts(proxy)
-        await page.goto(LIZI_ORIGIN + "/checkin/", wait_until="domcontentloaded", timeout=nav_ms)
+        navigation = await page.goto(LIZI_ORIGIN + "/checkin/", wait_until="domcontentloaded", timeout=nav_ms)
+        if issue := response_issue(navigation, "status", "签到页"):
+            return issue
         if page.url.split("?", 1)[0] != LIZI_ORIGIN + "/checkin/":
             return {**result, "message": "lizi 签到页跳转异常"}
         boot = await lizi_boot(page, access) if access else None
+        if issue := response_issue(boot, "status", "查询签到状态"):
+            return issue
         if boot is None or boot.status == 401:
             methods = []
             if refresh:
@@ -1275,6 +1290,8 @@ async def lizi_browser_checkin(page, name, auth, proxy):
             for method, body in methods:
                 response = await page.request.post(LIZI_ORIGIN + "/api/v1/auth/" + method,
                                                    data=body, max_redirects=0, timeout=15000)
+                if issue := response_issue(response, method, "刷新凭证" if method == "refresh" else "登录"):
+                    return issue
                 if not response.ok:
                     continue
                 payload = await response.json()
@@ -1283,6 +1300,8 @@ async def lizi_browser_checkin(page, name, auth, proxy):
                     access = tokens["access_token"]
                     result["newTokens"] = {"accessToken": access, "refreshToken": tokens.get("refresh_token") or refresh or ""}
                     boot = await lizi_boot(page, access)
+                    if issue := response_issue(boot, "status", "查询签到状态"):
+                        return issue
                     break
             if boot is None or boot.status == 401:
                 return {**result, "message": "lizi 凭证无效，请在主站登录后更新渠道凭证", "retryable": False}
@@ -1290,7 +1309,7 @@ async def lizi_browser_checkin(page, name, auth, proxy):
         payload = await boot.json() if boot.ok else {}
         me = payload.get("me") or {}
         if payload.get("ok") is not True or me.get("ok") is not True or not isinstance(me.get("checkedIn"), bool):
-            return {**result, "message": f"lizi 签到状态异常 HTTP {boot.status}"}
+            return {**result, "httpStatus": boot.status, "message": f"lizi 签到状态异常 HTTP {boot.status}"}
         balance = (me.get("user") or {}).get("balance")
         if balance is not None:
             result["quotaInfo"] = {"balance": balance}
@@ -1304,18 +1323,25 @@ async def lizi_browser_checkin(page, name, auth, proxy):
             try:
                 ready = '#turnstilePanel[hidden], #turnstilePanel input[name="cf-turnstile-response"][value]:not([value=""])'
                 await page.locator(ready).first.wait_for(state="attached", timeout=TOKEN_WAIT_S * 1000)
-            except Exception:
-                if script_network_error and not await page.locator("#turnstileSlot iframe").count():
-                    return {**result, "message": "lizi 验证脚本网络加载失败", "retryable": True}
-                return {**result, "message": "lizi 人机验证未完成，请打开 tokenrouter.cv/checkin/ 手动签到", "retryable": False}
+            except Exception as error:
+                if type(error).__name__ != "TimeoutError":
+                    raise
+                has_frame = await page.locator("#turnstileSlot iframe").count() > 0
+                if script_network_error and not has_frame:
+                    return {**result, "message": "lizi 验证脚本网络加载失败，未提交签到", "retryable": True}
+                reason = "已检测到验证组件，但等待验证完成超时" if has_frame else "等待验证组件加载超时"
+                return {**result, "message": f"lizi Cloudflare Turnstile：{reason}，未提交签到。请打开 tokenrouter.cv/checkin/ 手动签到",
+                        "diagnostic": {"code": "WAF_CHALLENGE", "stage": "checkin", "provider": "cloudflare"}, "retryable": False}
             async with page.expect_response(lambda r: r.url == LIZI_ORIGIN + "/checkin/api/checkin"
                                             and r.request.method == "POST", timeout=20000) as pending:
                 await page.locator("#checkinButton").click(timeout=5000)
             response = await pending.value
+            if issue := response_issue(response, "checkin", "提交签到"):
+                return issue
             data = await response.json() if response.ok else {}
             if data.get("ok") is not True or ((data.get("entry") or {}).get("amount") is None
                                               and data.get("alreadyCheckedIn") is not True):
-                return {**result, "message": f"lizi 签到未确认 HTTP {response.status}"}
+                return {**result, "httpStatus": response.status, "message": f"lizi 签到未确认 HTTP {response.status}"}
 
         already = me["checkedIn"] or data.get("alreadyCheckedIn") is True
         reward = (data.get("entry") or {}).get("amount")
@@ -1338,6 +1364,11 @@ async def lizi_browser_checkin(page, name, auth, proxy):
         page.remove_listener("requestfailed", script_failed)
 
 
+def dedicated_sub2api(channel):
+    return (channel.get("type") == "sub2api" and
+            urllib.parse.urlsplit(channel.get("baseUrl") or "").hostname in ("jarvisai.to", "openminds.one"))
+
+
 async def sub2api_login_checkin(channel, proxy=None) -> dict:
     """sub2api 站（百倍等）：账密登录 + 页面内真实签到。
 
@@ -1356,6 +1387,9 @@ async def sub2api_login_checkin(channel, proxy=None) -> dict:
     base = channel["baseUrl"].rstrip("/")
     auth = channel.get("auth") or {}
     site = urllib.parse.urlsplit(base)
+    if dedicated_sub2api(channel):
+        return {"name": name, "ok": False, "retryable": False,
+                "message": "本站使用专用签到接口，不支持通用浏览器签到。请使用 Worker 或 GitHub Actions API 通道。"}
     if site.scheme == "https" and site.netloc.lower() in ("tokenrouter.cv", "tokenrouter.cv:443"):
         async with browser_page(proxy) as page:
             return await lizi_browser_checkin(page, name, auth, proxy)
@@ -5385,6 +5419,8 @@ def requested_continuations():
 def browser_channel_runner(channel):
     options = channel.get("options") or {}
     runner = options.get("runner") if options.get("runner") in ("worker", "gha_api", "gha_browser") else "worker"
+    if runner == "gha_browser" and dedicated_sub2api(channel):
+        return "gha_api"
     if str(options.get("proxyUrl") or "").strip() and not (runner == "gha_browser" and channel.get("type") in {"sub2api", "newapi", *FORUM_TYPES}):
         return "gha_api"
     return runner

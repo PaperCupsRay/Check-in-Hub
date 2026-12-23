@@ -588,7 +588,7 @@ export const sub2apiAdapter = {
   async openMindsStatus(channel, token) {
     const res = await this.request(channel, "/claim/api/status", { token });
     const data = res.data || {};
-    if (res.status >= 400) return classifyCheckinFailure(res, channel, { stage: "status", preferDetail: true });
+    if (!res.ok || data.error || data.success === false) return classifyCheckinFailure(res, channel, { stage: "status", preferDetail: true });
     if (typeof data.claimed_today !== "boolean") {
       return { ok: false, httpStatus: res.status, message: "OpenMinds 签到状态响应格式不符合预期", raw: data };
     }
@@ -1175,9 +1175,11 @@ export const sub2apiAdapter = {
 
         const res = await this.request(channel, "/claim/api/daily", { method: "POST", token });
         const data = res.data || {};
-        if (res.status >= 400 || !Object.hasOwn(data, "amount") || typeof data.amount !== "number" || !Number.isFinite(data.amount)) {
-          return { ok: false, httpStatus: res.status,
-            message: failureMessage(data, res.status >= 400 ? `OpenMinds 签到失败 HTTP ${res.status}` : "OpenMinds 签到响应缺少 amount"), raw: data };
+        if (!res.ok || data.error || data.success === false) {
+          return classifyCheckinFailure(res, channel, { preferDetail: true });
+        }
+        if (!Number.isFinite(data.amount)) {
+          return { ok: false, httpStatus: res.status, message: failureMessage(data, "OpenMinds 签到响应缺少 amount"), raw: data };
         }
 
         const after = await this.openMindsStatus(channel, token);

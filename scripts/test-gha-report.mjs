@@ -503,6 +503,53 @@ test("dispatch rejects malformed bodies, empty selections and unsupported runner
   assert.equal((await worker.fetch(request, env)).status, 400);
 });
 
+test("browser callback keeps the HTTP 526 evidence and explains the origin certificate failure in both KV and report", async () => {
+  const env = makeEnv();
+  const { messages } = mockWorkerOutbound(env);
+  const result = { name: "Future API", ok: false, message: "空 token 直签 HTTP 526：HTTP 526 ｜ 各出口：直连 → HTTP 526" };
+  assert.equal((await callback(env, [result])).status, 200);
+  const last = env.CHECKIN_KV.read("channels")[0].lastResult;
+  assert.equal(last.ok, false);
+  assert.match(last.summary, /源站 TLS 证书无效.*HTTP 526/);
+  assert.match(messages[0], /源站 TLS 证书无效/);
+});
+
+test("Worker keeps special hosts on their API adapters, even when the status query encounters a challenge", async () => {
+  const channels = ["jarvisai.to", "openminds.one"].map(host => ({ ...channel(host, "sub2api", "worker", { accessToken: "fixture" }), baseUrl: `https://${host}` }));
+  const requests = [], runners = [];
+  globalThis.fetch = async (url, init) => {
+    const target = new URL(url);
+    if (target.hostname === "api.github.com") {
+      runners.push(...JSON.parse(init.body).client_payload.runners);
+      return new Response(null, { status: 204 });
+    }
+    requests.push(target.pathname);
+    return new Response("<html>Just a moment...</html>", { status: 403 });
+  };
+  const outcomes = await batchCheckinCore(channels, makeEnv(channels));
+  assert.deepEqual([...new Set(requests)], ["/perks/api/status", "/claim/api/status"]);
+  assert.deepEqual(runners, ["gha_api"]);
+  assert.ok(outcomes.every(o => o.result.diagnostic.code === "WAF_CHALLENGE" && o.via === "gha_api"));
+});
+
+test("Jarvis and OpenMinds keep the dedicated API failure instead of a generic browser 404", async () => {
+  const channels = ["jarvisai.to", "openminds.one"].map(host => ({ ...channel(host, "sub2api", "gha_browser"), baseUrl: `https://${host}/` }));
+  const runners = ["gha_api", "gha_browser"];
+  assert.deepEqual(selectRunnerChannels(channels, runners, null, "gha_api"), channels);
+  assert.deepEqual(selectRunnerChannels(channels, runners, null, "gha_browser"), []);
+  const failures = channels.map(({ name, type, baseUrl }) => failure({ name, type, baseUrl, message: "签到状态查询失败 HTTP 502", needsBrowser: false }));
+  failures[1].needsBrowser = true;
+  failures[1].message = "登录需要人机验证";
+  for (const selected of [["gha_api"], runners]) {
+    const results = await reportWithBrowserFallback(failures, selected, {
+      reportResults: async values => { assert.deepEqual(values, failures); return true; },
+      writeFallback: names => assert.deepEqual(names, []),
+      dispatch: () => assert.fail("must not start a generic browser job"),
+    });
+    assert.deepEqual(results, failures);
+  }
+});
+
 test("apiOnly channels keep gha_api failures terminal instead of dispatching browsers", async () => {
   const env = makeEnv();
   const { calls, messages } = mockWorkerOutbound(env);

@@ -4,6 +4,9 @@ import vm from "node:vm";
 import { test } from "node:test";
 import { listAdapters } from "../src/adapters/index.js";
 import { normalizeCookie } from "../src/cookies.js";
+import { createCheckinStateHelpers } from "../src/channel-state.js";
+import { checkinFailureHint } from "../src/checkin-errors.js";
+import { supportsBrowser } from "../src/channel-capabilities.js";
 
 const html = readFileSync(new URL("../src/ui.html", import.meta.url), "utf8");
 function source(name) {
@@ -144,14 +147,43 @@ test("disabled channels always follow active ones without changing stored order"
   assert.deepEqual(channels.map(c => c.id), [1,2,3,4]);
 });
 
+test("recent failures use check-in time, not the last balance query, and skip pending or recovered accounts", () => {
+  assert.match(html, /<option value="failed">最近失败优先<\/option>/);
+  const checkinStateHelpers = createCheckinStateHelpers();
+  const failed = at => ({ ok: false, action: "checkin", at });
+  const channels = [
+    { id: "disabled", enabled: false, lastResult: failed(1100) },
+    { id: "pending", lastResult: { ...failed(950), pending: true }, lastCheckinAttempt: failed(800) },
+    { id: "recovered", lastResult: { ...failed(850), ok: true }, lastCheckinAttempt: failed(810) },
+    { id: "balance", lastResult: { ...failed(990), action: "me" } },
+    { id: "legacy", lastResult: { ok: false, at: 250 } },
+    { id: "new", type: "newapi", lastResult: failed(500) },
+    { id: "older", type: "newapi", lastResult: { ok: true, at: 1000, action: "me" }, lastCheckinAttempt: failed(300) },
+    { id: "success", lastCheckinAttempt: failed(700), lastCheckinResult: { ok: true, action: "checkin", at: 800 } },
+    { id: "never" },
+  ];
+  const context = vm.createContext({ channels, filterType: "", sortBy: "failed", checkinStateHelpers });
+  const visible = vm.runInContext(source("isChannelEnabled") + source("getVisibleChannels") + "\ngetVisibleChannels", context);
+  assert.deepEqual(visible().map(ch => ch.id), ["new", "older", "legacy", "balance", "pending", "recovered", "success", "never", "disabled"]);
+  context.filterType = "newapi";
+  assert.deepEqual(visible().map(ch => ch.id), ["new", "older"]);
+  assert.equal(channels[0].id, "disabled");
+});
+
 test("long channel errors collapse without losing saved details or rendering upstream HTML", () => {
-  const detail = vm.runInNewContext(source("escapeHtml") + source("resultDetail") + "\nresultDetail");
+  const detail = vm.runInNewContext(source("escapeHtml") + source("resultDetail") + "\nresultDetail", { checkinFailureHint, routingHelpers: { supportsBrowser } });
   const text = 'gha: 异常: Page.goto: NS_ERROR_CONNECTION_REFUSED\nCall log: <script>bad()</script> ｜ 各出口：直连 → 超时';
   const folded = detail({ ok: false }, text);
-  assert.match(folded, /^<details class="result-detail"><summary>连接被拒绝 · 异常详情<\/summary>/);
+  assert.match(folded, /^<details class="result-detail"><summary>连接被拒绝，源站或网络可能不可用，请稍后重试 · 异常详情<\/summary>/);
   assert.ok(folded.includes('NS_ERROR_CONNECTION_REFUSED\nCall log: &lt;script&gt;bad()&lt;/script&gt; ｜ 各出口：直连 → 超时'));
   assert.doesNotMatch(folded, /<script>|<details[^>]* open/);
-  assert.match(detail({ ok: false }, '网络超时'.repeat(18)), /请求超时 · 异常详情/);
+  assert.match(detail({ ok: false }, '网络超时'.repeat(18)), /源站或网络可能暂时不可用.*异常详情/);
+  assert.match(detail({ ok: false }, 'gha: HTTP 526'), /源站 TLS 证书无效.*HTTP 526/);
+  const old = 'gha: 登录成功但签到失败 HTTP 404: {}';
+  for (const host of ["jarvisai.to", "openminds.one"]) {
+    assert.match(detail({ ok: false }, old, { type: "sub2api", baseUrl: `https://${host}` }), /旧浏览器任务.*通用接口.*HTTP 404/);
+    assert.doesNotMatch(detail({ ok: false }, old, { type: "sub2api", baseUrl: `https://${host}.invalid` }), /旧浏览器任务/);
+  }
   assert.match(detail({ ok: false }, '请重新登录'), /^<div/);
   assert.match(detail({ ok: true }, '签到成功'.repeat(20)), /^<div/);
   assert.match(detail({ pending: true }, '等待回传'.repeat(20)), /^<div/);

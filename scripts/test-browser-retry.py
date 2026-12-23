@@ -14,7 +14,8 @@ spec.loader.exec_module(mod)
 class LiziBrowser(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.page = unittest.mock.MagicMock(url=mod.LIZI_ORIGIN + '/checkin/')
-        self.page.goto = AsyncMock()
+        self.page.goto = AsyncMock(return_value=self.response({}))
+        self.page.locator.return_value.count = AsyncMock(return_value=1)
         self.page.request.post = AsyncMock()
         self.ready = self.page.locator.return_value.first.wait_for = AsyncMock()
         self.click = self.page.locator.return_value.click = AsyncMock()
@@ -22,7 +23,7 @@ class LiziBrowser(unittest.IsolatedAsyncioTestCase):
                         'auth': {'accessToken': 'Bearer fixture', 'refreshToken': 'original'}}
 
     def response(self, data, status=200):
-        return unittest.mock.Mock(status=status, ok=status == 200, json=AsyncMock(return_value=data))
+        return unittest.mock.Mock(status=status, ok=status == 200, headers={}, json=AsyncMock(return_value=data))
 
     async def run_lizi(self, *responses):
         with patch.object(mod, 'browser_page') as browser, patch.object(mod, 'lizi_boot', side_effect=responses) as boot:
@@ -50,6 +51,39 @@ class LiziBrowser(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['ok'])
         self.assertFalse(mod.browser_retryable(result))
         self.assertIn('手动签到', result['message'])
+        self.assertIn('已检测到验证组件', result['message'])
+        self.assertEqual(result['diagnostic']['code'], 'WAF_CHALLENGE')
+        self.click.assert_not_awaited()
+
+    async def test_lizi_widget_not_loaded_is_not_a_rejected_checkin(self):
+        self.ready.side_effect = TimeoutError()
+        self.page.locator.return_value.count.return_value = 0
+        result = await self.run_lizi(self.response({'ok': True, 'me': {'ok': True, 'checkedIn': False}}))
+        self.assertIn('等待验证组件加载超时', result['message'])
+        self.assertFalse(result['retryable'])
+        self.click.assert_not_awaited()
+
+    async def test_lizi_explicit_challenge_header_is_not_an_origin_outage(self):
+        response = self.response({}, 503)
+        response.headers['cf-mitigated'] = 'challenge'
+        result = await self.run_lizi(response)
+        self.assertEqual(result['diagnostic']['code'], 'WAF_CHALLENGE')
+        self.assertIn('查询签到状态', result['message'])
+        self.assertFalse(result['retryable'])
+        self.click.assert_not_awaited()
+
+    async def test_lizi_5xx_does_not_report_invalid_credentials_or_challenge(self):
+        self.page.goto.return_value = self.response({}, 526)
+        result = await mod.lizi_browser_checkin(self.page, 'lizi', self.channel['auth'], None)
+        self.assertEqual(result['httpStatus'], 526)
+        self.assertEqual(result['diagnostic']['code'], 'UPSTREAM_ERROR')
+        self.page.goto = AsyncMock(return_value=self.response({}))
+        self.page.request.post.return_value = self.response({}, 502)
+        result = await self.run_lizi(self.response({}, 401))
+        self.assertEqual(result['httpStatus'], 502)
+        self.assertEqual(result['diagnostic']['stage'], 'refresh')
+        self.assertNotIn('凭证无效', result['message'])
+        self.ready.assert_not_awaited()
         self.click.assert_not_awaited()
 
     async def test_lizi_only_retries_confirmed_script_network_failure_before_widget_load(self):
@@ -84,6 +118,16 @@ class BrowserRetry(unittest.IsolatedAsyncioTestCase):
         with patch.object(mod,'log',lambda *args:None):
             result=await mod.run_browser_channel(ch, proxies or [], deadline if deadline is not None else time.monotonic()+1000,run=run,sleep=sleep)
         return result,run,sleep,ch
+
+    async def test_special_claim_hosts_never_use_the_generic_sub2api_browser_endpoint(self):
+        for host in ('jarvisai.to', 'openminds.one'):
+            ch = {'type': 'sub2api', 'name': host, 'baseUrl': f'https://{host}/', 'options': {'runner': 'gha_browser'}}
+            self.assertEqual(mod.select_browser_channels([ch], [host], ['gha_api', 'gha_browser']), [])
+            with patch.object(mod, 'browser_page') as browser:
+                result = await mod.sub2api_login_checkin(ch)
+                browser.assert_not_called()
+            self.assertFalse(result['retryable'])
+            self.assertIn('专用签到接口', result['message'])
 
     def test_config_matches_js(self):
         for value in [None,'',' ',True,False,[],{},'bad',float('nan'),float('inf'),-1,1.5]:

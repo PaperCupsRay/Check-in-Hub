@@ -80,3 +80,16 @@ test("OpenMinds refreshes an expired access token without invoking password logi
   assert.equal(calls[3].authorization, "Bearer fresh-access");
   assert.equal(calls.some(call => call.path === "/api/v1/auth/login"), false);
 });
+
+test("OpenMinds reports status and daily API business errors rather than falling through to a generic check-in", async () => {
+  for (const stage of ["status", "checkin"]) {
+    const rejected = { success: false, error: { message: "活动暂停 fixture-access" } };
+    const { run, calls } = fixture(stage === "status" ? [rejected] : [state(false), Response.json(rejected, { status: 403 })]);
+    const result = await run();
+    assert.equal(result.ok, false);
+    assert.match(result.message, /活动暂停/);
+    assert.doesNotMatch(result.message, /fixture-access|404/);
+    assert.equal(result.diagnostic.stage, stage);
+    assert.deepEqual(calls.map(call => call.path), stage === "status" ? ["/claim/api/status"] : ["/claim/api/status", "/claim/api/daily"]);
+  }
+});

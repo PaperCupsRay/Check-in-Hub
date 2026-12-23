@@ -2,6 +2,7 @@ import { formatUsd as sharedFormatUsd } from "../quota.js";
 import { readHttpResponse as readJson, joinUrl } from "../http-response.js";
 import { mergeCookie, normalizeCookie } from "../cookies.js";
 import { channelFetch } from "../channel-transport.js";
+import { classifyCheckinFailure } from "../checkin-errors.js";
 /**
  * AnyRouter adapter (NewAPI / OneAPI family)
  *
@@ -365,6 +366,7 @@ export const anyrouterAdapter = {
 
     const data = res.data || {};
 
+    if (res.status >= 500 && !res.jsonOk) return { ...classifyCheckinFailure(res, channel, { stage: "me" }), tokens: ensured.tokens };
     // HTTP 200 + WAF HTML was previously treated as success → quota null + message "ok"
     if (isWafOrChallengeBody(data, res.status) || (!res.jsonOk && !isValidUserSelfPayload(data))) {
       return {
@@ -525,6 +527,7 @@ export const anyrouterAdapter = {
         });
         if (res.setCookies?.length) cookie = mergeCookie(cookie, res.setCookies);
         const data = res.data || {};
+        if (res.status >= 500 && !res.jsonOk) return { ...classifyCheckinFailure(res, channel), user: before.user, tokens: before.tokens };
         if (isWafOrChallengeBody(data, res.status) || !res.jsonOk) {
           tried.push({ path, status: res.status, waf: true });
           return {

@@ -15,6 +15,16 @@ export function createCheckinStateHelpers() {
     checkinSucceededToday(channel, at = Date.now()) {
       return [channel?.lastResult, channel?.lastCheckinResult].some(last => helpers.isSuccessfulCheckin(last) && helpers.businessDay(last.at) === helpers.businessDay(at));
     },
+    failedCheckinAt(channel) {
+      const last = channel.lastResult;
+      let attempt = channel.lastCheckinAttempt;
+      // Older channels may have only an unlabelled lastResult. Later read-only actions aren't check-ins.
+      if (Number.isFinite(last?.at) && (helpers.isCheckinResult(last) || !last.action && !attempt) && !(attempt?.at > last.at)) {
+        attempt = last;
+      }
+      if (attempt?.ok !== false || attempt.pending || attempt.degraded || !Number.isFinite(attempt.at)) return 0;
+      return channel.lastCheckinResult?.at >= attempt.at ? 0 : attempt.at;
+    },
     withLastResult(channel, lastResult) {
       const successful = [lastResult, channel.lastResult, channel.lastCheckinResult].filter(helpers.isSuccessfulCheckin)
         .sort((left, right) => right.at - left.at)[0];

@@ -27,17 +27,17 @@ export function responseTextHint(data) {
   }
 }
 
-/** Cloudflare 托管挑战页：HTML + 403/503/429。认出来才不会当成业务失败。 */
+/** A 503 maintenance page is not a challenge without an explicit challenge marker. */
 export function looksLikeCfChallenge(data, status) {
   const raw = responseTextHint(data);
   if (
-    /just a moment|cf-browser-verification|attention required|cdn-cgi\/challenge|challenge-platform|cf_chl_|enable javascript and cookies/i.test(
+    /just a moment|cf-browser-verification|attention required|cdn-cgi\/challenge|challenge-platform|cf[-_]chl|enable javascript and cookies/i.test(
       raw
     )
   ) {
     return true;
   }
-  return /<!doctype html|<html[\s>]/i.test(raw) && (status === 403 || status === 429 || status === 503);
+  return /<!doctype html|<html[\s>]/i.test(raw) && (status === 403 || status === 429);
 }
 
 export function pickCookie(channel) {
