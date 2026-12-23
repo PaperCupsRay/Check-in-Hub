@@ -113,6 +113,8 @@ export async function runOne(channel, runner, action = null) {
       type: channel.type,
       ...identity,
       ok: !!r.ok,
+      proxyRoute: channel.options?.proxyId || channel.options?.proxyUrl ? "fixed" : "direct",
+      ...(r.ok && channel.options?.proxyId ? { proxyId: channel.options.proxyId } : {}),
       runner,
       apiOnly,
       message: r.message || (r.ok ? "ok" : "failed"),
@@ -131,6 +133,7 @@ export async function runOne(channel, runner, action = null) {
     };
   } catch (e) {
     return { name: channel.name, type: channel.type, ...identity, ok: false, runner, apiOnly,
+      ...(e.code === "PROXY_UNAVAILABLE" ? { retryable: false } : {}),
       httpStatus: e.status ?? null, message: e.message || String(e), ms: Date.now() - started };
   }
 }

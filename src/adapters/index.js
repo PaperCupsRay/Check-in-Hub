@@ -70,7 +70,7 @@ export function listAdapters() {
         { key: "options.keepaliveMessage", type: "textarea", label: "保活输入消息（最多 2000 字，每次调用都会发送）", placeholder: "请输入保活消息" },
         { key: "options.apiKeepalive", type: "checkbox", label: "启用自动 API 保活（调用会产生模型费用）" },
       ] : []),
-      { key: "options.proxyUrl", type: "password", label: "固定代理（所有渠道通用；填写后强制 Actions 执行，失败不直连、不轮换）", placeholder: "http(s)://user:pass@host:port 或 socks5://proxy:port" },
+      { key: "options.proxyUrl", type: "password", label: "手动填写固定代理", placeholder: "http(s)://user:pass@host:port 或 socks5://proxy:port" },
       { key: "options.retryCount", type: "number", min: 0, max: 5, step: 1, label: "失败重试次数（0–5；Worker 默认 0，Actions 默认 2）", placeholder: "留空使用渠道默认值；0 表示不重试" },
       { key: "options.apiOnly", type: "checkbox", label: "HTTP API only（gha_api 失败不自动转浏览器通道）" }],
     // 适配器自报的额外动作（目前只有 linux.sb 的「抽称号」）：面板按它在卡片上

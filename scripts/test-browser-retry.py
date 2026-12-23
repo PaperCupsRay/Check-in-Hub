@@ -235,7 +235,7 @@ class BrowserRetry(unittest.IsolatedAsyncioTestCase):
             safety.return_value = (True, '')
             await mod.main()
             active = run.await_args.args[0]
-            self.assertEqual(mod.browser_attempt_plan(active, []), [proxy]*3)
+            self.assertEqual(mod.browser_attempt_plan(active, run.await_args.args[1]), [proxy, None, 'https://other.invalid:443'])
             self.assertNotIn('proxyUrl', channel['options'])
             channel['options']['proxyUrl'] = 'https://fixed.invalid:443'
             await mod.main()
@@ -333,6 +333,15 @@ class BrowserRetry(unittest.IsolatedAsyncioTestCase):
                 checkin.assert_awaited_once()
                 self.assertEqual(report.call_args.args[0][0]['executionContext'],snapshot)
 
+    def test_legacy_receipt_matches_only_the_same_confirmed_attempt_and_enabled_node(self):
+        known = 'https://known.invalid:443'
+        last = {'ok':True, 'action':'checkin', 'at':100, 'summary':f'gha: 成功（第 2/3 次尝试，经代理 {known}）'}
+        channel = {'lastCheckinResult':{'ok':True,'at':100},'lastResult':last}
+        self.assertEqual(mod.browser_attempt_plan(channel,[known]),[known,None,None])
+        self.assertEqual(mod.browser_attempt_plan(channel,[]),[None]*3)
+        for patch in ({'at':101},{'ok':False},{'pending':True},{'action':'me'}):
+            self.assertIsNone(mod.previous_proxy_id({**channel,'lastResult':{**last,**patch}},[known]))
+
     async def test_fixed_proxy_never_uses_direct_or_pool_exits(self):
         ch={'name':'fixture','type':'newapi','auth':{},'options':{'proxyUrl':'http://fixed.invalid:8080'}}
         failed={'name':'fixture','ok':False,'retryable':True,'message':'network error'}
@@ -343,6 +352,47 @@ class BrowserRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[1] for call in run.await_args_list],['http://fixed.invalid:8080']*3)
         self.assertEqual(mod.browser_attempt_plan({'options':{'proxyUrl':'http://fixed.invalid'}},[]),['http://fixed.invalid:8080']*3)
         self.assertEqual(mod.fixed_browser_proxy({'options':{'proxyUrl':'socks5h://[2001:db8::1]:1080'}}),'socks5://[2001:db8::1]:1080')
+
+    async def test_selected_node_never_goes_direct_and_stops_if_missing_or_tls_fails(self):
+        proxy = 'https://choice.invalid:443'
+        channel = {'name':'test', 'type':'newapi', 'baseUrl':'https://target.invalid', 'selectedProxyUrl': proxy,
+                   'options':{'proxyId': mod.proxy_id_for(proxy), 'runner':'gha_browser'}}
+        run = AsyncMock(return_value={'ok': True, 'name': 'test'})
+        with patch.object(mod, '_proxy_tunnel_socket') as tunnel, patch.object(mod, '_tls_wrap') as tls, \
+             patch.object(mod, '_peer_cert_sha256', side_effect=AssertionError('no direct probe')):
+            result = await mod.run_browser_channel(channel, [], time.monotonic()+1000, run=run)
+            self.assertEqual(result['proxyRoute'], 'fixed')
+            self.assertEqual(result['proxyId'], channel['options']['proxyId'])
+            self.assertEqual(run.await_args.args[1], proxy)
+            tunnel.assert_called_once_with('target.invalid',443,proxy=proxy,verify_proxy=True)
+            self.assertTrue(tls.call_args.args[2].check_hostname)
+            run.reset_mock()
+            tls.side_effect = OSError('certificate')
+            for url in (proxy, '', 'https://changed.invalid:443'):
+                result = await mod.run_browser_channel({**channel,'selectedProxyUrl':url}, [], time.monotonic()+1000, run=run)
+                self.assertFalse(result['ok'])
+                self.assertIn('阻止直连', result['message'])
+                run.assert_not_awaited()
+
+    async def test_auto_pool_preference_is_per_channel_and_does_not_change_retry_limit(self):
+        a, b = 'https://a.invalid:443', 'https://b.invalid:443'
+        result, _, _, _ = await self.run_case([{'name':'fixture', 'ok':False, 'retryable':True},
+            {'name':'fixture','ok':True,'message':'signed'}],proxies=[b])
+        self.assertEqual(result['proxyRoute'], 'pool')
+        self.assertEqual(result['proxyId'], mod.proxy_id_for(b))
+        channel = {'name':'fixture','type':'newapi','options':{}, 'lastCheckinResult':result}
+        self.assertEqual(mod.browser_channel_runner(channel),'gha_browser')
+        self.assertEqual(mod.browser_attempt_plan(channel,[a,b,b]),[b,None,a])
+        self.assertEqual(mod.browser_attempt_plan(channel,[a]),[None,a,a])
+        self.assertEqual(mod.browser_attempt_plan({**channel,'options':{'retryCount':0}},[a,b]),[b])
+        self.assertEqual(mod.browser_attempt_plan({**channel,'options':{'proxyUrl':a}},[a,b]),[a]*3)
+        self.assertEqual(mod.browser_channel_runner({**channel,'options':{'apiOnly':True}}),'worker')
+        run = AsyncMock(side_effect=[{'ok':False,'retryable':True}, {'ok':True}])
+        with patch.object(mod,'log'):
+            direct = await mod.run_browser_channel(channel,[a,b],time.monotonic()+1000,run=run,sleep=AsyncMock())
+        self.assertEqual([c.args[1] for c in run.await_args_list], [b,None])
+        self.assertEqual(direct['proxyRoute'],'direct')
+        self.assertNotIn('proxyId',direct)
 
     async def test_invalid_fixed_proxy_and_unsupported_auth_fail_without_running(self):
         for proxy in ['ftp://bad.invalid:80','http://fixed.invalid:0','http://fixed.invalid/path','socks5://user:fixture-pass@fixed.invalid:1080']:

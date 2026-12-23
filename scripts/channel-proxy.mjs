@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { gunzipSync, inflateSync, brotliDecompressSync } from "node:zlib";
 import { normalizeProxy } from "../src/proxy.js";
-import { fixedProxyUrl, withChannelTransport } from "../src/channel-transport.js";
+import { fixedProxyUrl, withChannelTransport, UNAVAILABLE_PROXY } from "../src/channel-transport.js";
 import { executeStreamingProxy } from "./channel-proxy-stream.mjs";
 
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -115,5 +115,9 @@ export function createFixedProxyFetch(proxyUrl, { exec = executeCurl, timeoutMs 
 
 export function withFixedProxyTransport(channel, { timeoutMs = 15000, idleTimeoutMs = 0, stream = false } = {}) {
   const proxy = fixedProxyUrl(channel);
-  return proxy ? withChannelTransport(channel, createFixedProxyFetch(proxy, { timeoutMs, idleTimeoutMs, stream })) : channel;
+  if (!proxy && channel.options?.proxyId) throw Object.assign(new Error(UNAVAILABLE_PROXY), { code: "PROXY_UNAVAILABLE" });
+  if (!proxy) return channel;
+  // The existing request redactor also covers credentials resolved from the pool.
+  const active = channel.options?.proxyId ? { ...channel, options: { ...channel.options, proxyUrl: proxy } } : channel;
+  return withChannelTransport(active, createFixedProxyFetch(proxy, { timeoutMs, idleTimeoutMs, stream }));
 }

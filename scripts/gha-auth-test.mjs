@@ -69,7 +69,7 @@ async function main() {
   const hub = (process.env.HUB_BASE_URL || "").replace(/\/+$/, "");
   if (!hub || !process.env.HUB_ACCESS_PASSWORD) throw new Error("Missing hub configuration");
   const network = event.client_payload.task === "lizi-network";
-  const response = await fetch(hub + (network ? "/api/proxies" : "/api/kv/channels"), { headers: { "X-Access-Password": process.env.HUB_ACCESS_PASSWORD,
+  const response = await fetch(hub + (network ? "/api/proxies" : "/api/kv/channels?execution=checkin"), { headers: { "X-Access-Password": process.env.HUB_ACCESS_PASSWORD,
     "User-Agent": "Mozilla/5.0 CheckinHub-Diagnostic" }, signal: AbortSignal.timeout(30000) });
   const data = await response.json().catch(() => null);
   if (!response.ok || !data?.ok) throw new Error("Cannot read saved channel");

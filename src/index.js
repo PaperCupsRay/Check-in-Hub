@@ -37,6 +37,8 @@ import {
   putChannels,
   getLastRun,
   getProxies,
+  identifiedProxies,
+  resolveChannelProxies,
   putProxies,
 } from "./kv.js";
 import {
@@ -573,7 +575,7 @@ async function handleKvGetChannels(request, env) {
     const channels = await getChannels(env);
     const lastRun = await getLastRun(env);
     const execution = new URL(request.url).searchParams.get("execution") === "checkin";
-    const snapshot = execution ? await Promise.all(channels.map(channel => withExecutionContext(channel))) : channels;
+    const snapshot = execution ? await resolveChannelProxies(env, await Promise.all(channels.map(channel => withExecutionContext(channel)))) : channels;
     return json({
       ok: true,
       kvBound: true,
@@ -685,7 +687,7 @@ async function handleKvDeleteChannels(env) {
  */
 async function handleProxiesGet(env) {
   try {
-    const proxies = await getProxies(env);
+    const proxies = await identifiedProxies(env);
     return json({
       ok: true,
       count: proxies.length,
@@ -1491,7 +1493,7 @@ async function handleGhResult(request, env) {
         result.channelId != null && result.channelId !== item.id) { stale++; continue; }
     if (result.executionContext != null && !await executionContextMatches(item, result.executionContext)) { stale++; continue; }
     if ((!result.ok || resultPending(result)) && checkinSucceededToday(item)) { stale++; continue; }
-    if (result.ok && item.type === "sub2api" && isLizi(item) && item.lastCheckinResult?.liziProxyId) {
+    if (result.ok && !result.proxyRoute && item.type === "sub2api" && isLizi(item) && item.lastCheckinResult?.liziProxyId) {
       result.liziProxyId = item.lastCheckinResult.liziProxyId;
     }
     const execution = await executionResultRecord(item, result);

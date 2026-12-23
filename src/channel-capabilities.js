@@ -26,7 +26,10 @@ export function createRoutingHelpers(capabilities) {
     channelRunner(channel) {
       const runner = helpers.configuredRunner(channel);
       if (runner === "gha_browser" && helpers.supportsBrowser(channel.type, channel.baseUrl)) return runner;
-      if (String(channel?.options?.proxyUrl || "").trim() || runner === "gha_browser" && channel.type === "sub2api") return "gha_api";
+      if (channel?.options?.proxyId || String(channel?.options?.proxyUrl || "").trim() || runner === "gha_browser" && channel.type === "sub2api") return "gha_api";
+      const prior = channel?.lastCheckinResult;
+      if (prior?.ok === true && !prior.pending && !prior.degraded && prior.proxyRoute === "pool" && /^[a-f0-9]{64}$/.test(prior.proxyId) &&
+          helpers.supportsBrowser(channel.type, channel.baseUrl) && !/^(1|true|yes|on)$/i.test(String(channel.options?.apiOnly).trim())) return "gha_browser";
       return runner;
     },
     executionRunner(channel, runners, named = false) {

@@ -71,6 +71,22 @@ export async function getProxies(env) {
   }
 }
 
+/** Stable across reordering and re-tests; a changed address or credential is a different node. */
+export async function identifiedProxies(env) {
+  return Promise.all((await getProxies(env)).map(async proxy => {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(proxy.url));
+    const id = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+    return { ...proxy, id };
+  }));
+}
+
+/** Resolve only on authorized executor reads. Never persist a second copy of a pool credential. */
+export async function resolveChannelProxies(env, channels) {
+  if (!channels.some(ch => ch.options?.proxyId)) return channels;
+  const enabled = new Map((await identifiedProxies(env)).filter(p => p.enabled !== false).map(p => [p.id, p.url]));
+  return channels.map(ch => ch.options?.proxyId ? { ...ch, selectedProxyUrl: enabled.get(ch.options.proxyId) || "" } : ch);
+}
+
 export async function putProxies(env, proxies) {
   if (!kvBound(env)) {
     const err = new Error("CHECKIN_KV not bound");

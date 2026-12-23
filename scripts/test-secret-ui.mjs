@@ -244,3 +244,23 @@ test("editing loads, saves and clears reasoning options without restoring old va
   assert.equal(cleared.keepaliveInfo, undefined);
   assert.equal(cleared.lastCheckinResult, prev.lastCheckinResult);
 });
+
+test("pool selection, manual URL, and automatic mode clear conflicting saved proxy settings", () => {
+  const nodes = { editId: { value: "x" }, name: { value: "fixture" }, baseUrl: { value: "https://fixture.test" }, channelProxy: { value: "a".repeat(64) } };
+  const field = { value: "https://manual.invalid:443", type: "password", getAttribute: () => "options.proxyUrl" };
+  const context = vm.createContext({ $: key => nodes[key], currentType: () => "newapi", document: { querySelectorAll: () => [field] } });
+  const form = vm.runInContext(["readForm", "setByPath", "deleteByPath", "mergeChannelEdit"].map(source).join("\n") + "\n({readForm, mergeChannelEdit})", context);
+  const selected = form.mergeChannelEdit({ options: { proxyUrl: field.value } }, form.readForm());
+  assert.equal(selected.options.proxyId, "a".repeat(64));
+  assert.ok(!JSON.stringify(selected).includes(field.value));
+  nodes.channelProxy.value = "manual";
+  const manual = form.mergeChannelEdit(selected, form.readForm());
+  assert.equal(manual.options.proxyId, undefined);
+  assert.equal(manual.options.proxyUrl, field.value);
+  nodes.channelProxy.value = "";
+  for (const prev of [selected, manual]) {
+    const automatic = form.mergeChannelEdit(prev, form.readForm());
+    assert.equal(automatic.options.proxyUrl, undefined);
+    assert.equal(automatic.options.proxyId, undefined);
+  }
+});

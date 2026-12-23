@@ -193,6 +193,27 @@ test("GHA scheduling sends no credentials; authenticated task/result loop is ide
   await runKeepaliveTasks(events[0], { hub: "https://hub.test", secret: env.CRON_SECRET, request, execute });
   assert.equal(executed, 1); assert.equal(env.CHECKIN_KV.read("channels")[0].lastResult, undefined);
 });
+test("pool-backed keepalive claims resolve only an enabled proxy and never revert to a direct call", async () => {
+  const { identifiedProxies } = await import("../src/kv.js");
+  for (const enabled of [true, false]) {
+    const channel = makeChannel(), env = makeEnv(channel);
+    const url = "https://configured.invalid:443";
+    await env.CHECKIN_KV.put("proxies", JSON.stringify([{ url, enabled }]));
+    channel.options.proxyId = (await identifiedProxies(env))[0].id;
+    await env.CHECKIN_KV.put("channels", JSON.stringify([channel]));
+    let tasks, count = 0;
+    await runKeepaliveCron(env, { dispatch: async attempts => { tasks = attempts; } });
+    assert.equal(tasks.length, 1);
+    const request = (u, init) => worker.fetch(new Request(u, init), env);
+    await runKeepaliveTasks(tasks, { hub: "https://hub.test", secret: env.CRON_SECRET, request,
+      execute: async active => { count++; assert.equal(active.options.proxyUrl, url); return keepaliveFailure(Date.now(), "request_failed"); } });
+    assert.equal(count, Number(enabled));
+    const saved = env.CHECKIN_KV.read("channels")[0];
+    assert.equal(saved.keepaliveInfo.status, "failed");
+    if (!enabled) assert.match(saved.keepaliveInfo.errorMessage, /代理已停用/);
+    assert.ok(!JSON.stringify([tasks, saved]).includes(url));
+  }
+});
 test("cron only dispatches the keepalive workflow; disabled channels cause no network activity", async () => {
   const channel = makeChannel(); channel.options.runner = "gha_api";
   const env = { ...makeEnv(channel), GH_TOKEN: "fake-gh", GH_REPO: "owner/repo" };

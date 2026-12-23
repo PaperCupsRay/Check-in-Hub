@@ -33,6 +33,8 @@ export function createCheckinStateHelpers() {
         .sort((left, right) => right.at - left.at)[0];
       return { ...channel, lastResult,
         ...(successful ? { lastCheckinResult: { ok: true, action: "checkin", at: successful.at,
+          ...(["pool", "fixed", "direct"].includes(successful.proxyRoute) ? { proxyRoute: successful.proxyRoute } : {}),
+          ...(/^[a-f0-9]{64}$/.test(successful.proxyId || "") ? { proxyId: successful.proxyId } : {}),
           ...(successful.liziProxyId ? { liziProxyId: successful.liziProxyId } : {}) } } : {}),
         ...(attempt ? { lastCheckinAttempt: { ok: attempt.ok === true, action: "checkin", at: attempt.at,
           ...(attempt.pending || attempt.degraded ? { pending: true } : {}),
@@ -51,6 +53,9 @@ export function lastResultRecord(result, { action = "checkin", source = action, 
   return { ok: !!result?.ok, pending: resultPending(result), action,
     attempts: result?.attempts ?? null, maxAttempts: result?.maxAttempts ?? null,
     summary: `${source}: ${result?.message || (result?.ok ? "ok" : "failed")}`, at,
+    ...(action === "checkin" && ["pool", "fixed", "direct"].includes(result?.proxyRoute) ? { proxyRoute: result.proxyRoute } : {}),
+    ...(action === "checkin" && result?.ok === true && !resultPending(result) && ["pool", "fixed"].includes(result.proxyRoute) &&
+      typeof result.proxyId === "string" && /^[a-f0-9]{64}$/.test(result.proxyId) ? { proxyId: result.proxyId } : {}),
     ...(action === "checkin" && result.ok && /^[a-f0-9]{64}$/.test(result.liziProxyId || "") ? { liziProxyId: result.liziProxyId } : {}),
     ...(diagnostic ? { diagnostic } : {}), ...(deferredRetry ? { deferredRetry } : {}), ...(execution ? { execution } : {}) };
 }

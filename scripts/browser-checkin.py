@@ -27,6 +27,7 @@ import contextlib
 import contextlib
 import contextlib
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -621,7 +622,7 @@ def attempt_reason(msg):
 
 
 
-def _proxy_tunnel_socket(host, port, proxy=None, timeout=15):
+def _proxy_tunnel_socket(host, port, proxy=None, timeout=15, *, verify_proxy=False):
     """建一条到 host:port 的裸 TCP 隧道；proxy 为 None 时直连。
 
     从 _peer_cert_sha256 里抽出来的公共部分：取证书指纹和查代理出口 IP 都需要
@@ -642,9 +643,7 @@ def _proxy_tunnel_socket(host, port, proxy=None, timeout=15):
         if scheme in ("http", "https"):
             # https 代理要先对代理这一跳做 TLS，否则 Basic 凭证明文过网
             if scheme == "https":
-                pctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
-                pctx.check_hostname = False
-                pctx.verify_mode = _ssl.CERT_NONE
+                pctx = _ssl.create_default_context() if verify_proxy else _tls_ctx()
                 raw = pctx.wrap_socket(raw, server_hostname=phost)
             req = [f"CONNECT {host}:{port} HTTP/1.1", f"Host: {host}:{port}"]
             if cred:
@@ -821,7 +820,6 @@ def _close_all(*socks):
 
 def _peer_cert_sha256(host, port, proxy=None, timeout=15):
     """取目标站 TLS 证书的 SHA-256 指纹；proxy 为 None 时直连。"""
-    import hashlib
 
     raw = _proxy_tunnel_socket(host, port, proxy=proxy, timeout=timeout)
     ss = None
@@ -5416,13 +5414,48 @@ def requested_continuations():
     return entries
 
 
+def has_fixed_proxy(channel):
+    options = channel.get("options") or {}
+    return bool(options.get("proxyId") or str(options.get("proxyUrl") or "").strip())
+
+
+def proxy_id_for(url):
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def previous_proxy_id(channel, proxies=()):
+    record = channel.get("lastCheckinResult") or {}
+    if record.get("ok") is not True or record.get("pending") or record.get("degraded") or has_fixed_proxy(channel):
+        return None
+    if record.get("proxyRoute") == "pool":
+        value = record.get("proxyId")
+        return value if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) else None
+    if record.get("proxyRoute"):
+        return None
+    if (record.get("liziProxyId") and channel.get("type") == "sub2api" and
+            channel.get("baseUrl", "").rstrip("/") == LIZI_ORIGIN and not ALLOW_MITM_PROXY):
+        return record["liziProxyId"]
+    # 兼容旧回执：只比对池内唯一的免认证节点，绝不把日志文本当作代理地址使用。
+    last = channel.get("lastResult") or {}
+    if (last.get("ok") is True and last.get("action") == "checkin" and not last.get("pending") and
+            not last.get("degraded") and last.get("at") and last["at"] == record.get("at")):
+        summary = str(last.get("summary") or "")
+        matches = [p for p in proxies if not split_proxy(p)[1] and summary.endswith(f"经代理 {mask_proxy(p)}）")]
+        if len(matches) == 1:
+            return proxy_id_for(matches[0])
+
+
 def browser_channel_runner(channel):
     options = channel.get("options") or {}
     runner = options.get("runner") if options.get("runner") in ("worker", "gha_api", "gha_browser") else "worker"
     if runner == "gha_browser" and dedicated_sub2api(channel):
         return "gha_api"
-    if str(options.get("proxyUrl") or "").strip() and not (runner == "gha_browser" and channel.get("type") in {"sub2api", "newapi", *FORUM_TYPES}):
+    if has_fixed_proxy(channel) and not (runner == "gha_browser" and channel.get("type") in {"sub2api", "newapi", *FORUM_TYPES}):
         return "gha_api"
+    if ((channel.get("lastCheckinResult") or {}).get("proxyRoute") == "pool" and previous_proxy_id(channel)
+            and not dedicated_sub2api(channel) and channel.get("type") in {"sub2api", "newapi", *FORUM_TYPES}
+            and str(options.get("apiOnly") or "").strip().lower() not in ("1", "true", "yes", "on")):
+        return "gha_browser"
     return runner
 
 
@@ -5508,7 +5541,13 @@ def retry_count(channel):
 
 
 def fixed_browser_proxy(channel):
-    raw = str((channel.get("options") or {}).get("proxyUrl") or "").strip()
+    options = channel.get("options") or {}
+    if options.get("proxyId"):
+        raw = str(channel.get("selectedProxyUrl") or "").strip()
+        if not raw or proxy_id_for(raw) != options["proxyId"]:
+            raise ValueError("所选代理不可用")
+    else:
+        raw = str(options.get("proxyUrl") or "").strip()
     if not raw:
         return None
     raw = raw.split("#", 1)[0].strip()
@@ -5530,7 +5569,13 @@ def fixed_browser_proxy(channel):
 
 def browser_attempt_plan(channel, safe):
     fixed = fixed_browser_proxy(channel)
-    plan = [fixed] if fixed else [None] + list(safe)
+    plan = [fixed] if fixed else [None] + list(dict.fromkeys(safe))
+    preferred = previous_proxy_id(channel, safe)
+    if preferred:
+        match = next((p for p in plan if p and proxy_id_for(p) == preferred), None)
+        if match:
+            plan.remove(match)
+            plan.insert(0, match)
     limit = retry_count(channel) + 1
     return (plan + [plan[-1]] * max(0, limit - len(plan)))[:limit]
 
@@ -5573,7 +5618,10 @@ async def run_browser_channel(channel, safe, job_deadline, *, run=None, sleep=as
         plan = browser_attempt_plan(channel, safe)
     except (ValueError, TypeError):
         return {"name": name, **identity, "ok": False, "retryable": False, "attempts": 0, "maxAttempts": 0,
-                "message": "固定代理配置无效或浏览器不支持其认证方式，已阻止直连；请检查代理设置"}
+                "message": "固定代理已停用、配置无效或浏览器不支持其认证方式，已阻止直连；请重新选择"}
+    if (channel.get("options") or {}).get("proxyId") and not verified_channel_proxy(channel, plan[0]):
+        return {"name": name, **identity, "ok": False, "retryable": False, "attempts": 0, "maxAttempts": 0,
+                "message": "所选代理连接或 TLS 校验失败，未提交签到，已阻止直连"}
     attempt_log = []
     new_tokens = {}
     r = None
@@ -5614,6 +5662,9 @@ async def run_browser_channel(channel, safe, job_deadline, *, run=None, sleep=as
             active["auth"].update(patch)
             if "authSession" in patch:
                 active["auth"].pop("auth_session", None)
+        r["proxyRoute"] = "fixed" if has_fixed_proxy(channel) else "pool" if proxy else "direct"
+        if proxy and r.get("ok") is True and not r.get("pending") and not r.get("degraded"):
+            r["proxyId"] = (channel.get("options") or {}).get("proxyId") or proxy_id_for(proxy)
         attempt_log.append((via, bool(r.get("ok")), attempt_reason(r.get("message"))))
         if r.get("ok"):
             if i:
@@ -5638,14 +5689,35 @@ async def run_browser_channel(channel, safe, job_deadline, *, run=None, sleep=as
     return r
 
 
+def verified_channel_proxy(channel, proxy):
+    """固定节点只通过该代理校验证书；历史节点须重新与目标站证书比对。"""
+    import ssl
+    try:
+        target = urllib.parse.urlsplit(channel.get("baseUrl") or "")
+        if target.scheme != "https" or not target.hostname:
+            return False
+        port = target.port or 443
+        if has_fixed_proxy(channel):
+            raw = _proxy_tunnel_socket(target.hostname, port, proxy=proxy, verify_proxy=True)
+            tls = None
+            try:
+                tls = _tls_wrap(raw, target.hostname, ssl.create_default_context())
+                return True
+            finally:
+                _close_all(tls, raw)
+        direct = _peer_cert_sha256(target.hostname, port)
+        return bool(direct and proxy_is_safe(proxy, target.hostname, direct, port)[0])
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def lizi_pool_proxy(proxies, proxy_id):
     """从当前启用的匿名 HTTPS 节点中匹配上次成功的出口，按 lizi 域名单独校验证书。"""
-    import hashlib
 
     if ALLOW_MITM_PROXY:
         return None
     proxy = next((p for p in proxies if p.startswith("https://") and not split_proxy(p)[1]
-                  and hashlib.sha256(p.encode()).hexdigest() == proxy_id), None)
+                  and proxy_id_for(p) == proxy_id), None)
     if not proxy:
         return None
     host = urllib.parse.urlsplit(LIZI_ORIGIN).hostname
@@ -5694,9 +5766,8 @@ async def main():
         return
     log(f"browser 通道匹配 {len(channels)} 个: {[c['name'] for c in channels]}")
 
-    # 住宅代理池：GHA 机房 IP 拿不到 Turnstile token，必须借住宅出口。
-    # 先直连（有的站不需要代理，直连最快也最稳），失败再依次换代理重试。
-    use_pool = any(not str((c.get("options") or {}).get("proxyUrl") or "").strip() for c in channels)
+    # 固定代理不能回退到直连。自动模式优先上次成功且仍可用的节点。
+    use_pool = any(not has_fixed_proxy(c) for c in channels)
     proxies = fetch_proxies() if use_pool else []
     if proxies:
         log(f"代理池候选 {len(proxies)} 个（按实测延迟排序）")
@@ -5707,10 +5778,12 @@ async def main():
     # 一旦经这种代理发出，等于明文交给代理运营方。宁可拿不到 token 也不能用。
     safe = []
     if proxies:
-        # 用第一个渠道的域名做基准：GHA 能直连目标站（只是拿不到 Turnstile token），
+        # 只使用自动渠道作基准，不能为同批固定代理渠道发起直连。
         # 所以直连指纹是可得的，拿它当"真证书"的标准答案。
         ref_host = ""
         for c in channels:
+            if has_fixed_proxy(c):
+                continue
             try:
                 ref_host = c["baseUrl"].split("//", 1)[1].split("/", 1)[0]
                 break
@@ -5766,14 +5839,16 @@ async def main():
     # 面板上那个渠道会一直停在「已触发」，比拿到一条失败记录更难排查。
     job_deadline = time.monotonic() + JOB_BUDGET_S
     for ch in channels:
-        proxy_id = (ch.get("lastCheckinResult") or {}).get("liziProxyId")
-        if (proxy_id and ch.get("type") == "sub2api" and ch["baseUrl"].rstrip("/") == LIZI_ORIGIN
-                and not (ch.get("options") or {}).get("proxyUrl")):
-            preferred = lizi_pool_proxy(proxies, proxy_id)
-            if preferred:
-                log("lizi 浏览器签到使用上次成功的代理，目标站证书已核对")
-                ch = {**ch, "options": {**(ch.get("options") or {}), "proxyUrl": preferred}}
-        r = await run_browser_channel(ch, safe, job_deadline)
+        preferred_id = previous_proxy_id(ch, proxies)
+        candidates = safe
+        if preferred_id and time.monotonic() < job_deadline:
+            # 主池只检测有限个节点。历史节点可能已排到其后，先从当前启用列表匹配。
+            previous = next((p for p in proxies if proxy_id_for(p) == preferred_id), None)
+            if previous:
+                candidates = [p for p in safe if p != previous]
+                if verified_channel_proxy(ch, previous):
+                    candidates.insert(0, previous)
+        r = await run_browser_channel(ch, candidates, job_deadline)
         log(f"  {'✅' if r['ok'] else '❌'} {r['name']}: {r['message']}")
         results.append(r)
     if results:

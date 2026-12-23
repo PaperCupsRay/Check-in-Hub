@@ -80,6 +80,65 @@ test("executor snapshots bind identity, credentials and options without changing
   assert.equal(env.CHECKIN_KV.writes.length, 0);
 });
 
+test("only confirmed pool check-ins remember a per-channel proxy across queries, pending callbacks and failures", async () => {
+  const a = channel("A", "newapi", "worker"), b = channel("B", "newapi", "worker");
+  const env = makeEnv([a,b]);
+  mockWorkerOutbound(env);
+  const id = "d".repeat(64);
+  const success = { name: a.name, ok: true, proxyRoute: "pool", proxyId: id, message: "signed" };
+  assert.equal((await callback(env,[success])).status,200);
+  const [saved, other] = env.CHECKIN_KV.read("channels");
+  assert.equal(saved.lastCheckinResult.proxyId, id);
+  assert.equal(other.lastCheckinResult, undefined);
+  assert.deepEqual(selectRunnerChannels([saved,other], ["gha_api","gha_browser"], null, "gha_browser"), [saved]);
+  assert.deepEqual(selectRunnerChannels([{ ...saved, options: { apiOnly: true } }], ["gha_browser"], null, "gha_browser"), []);
+  const at = saved.lastResult.at;
+  let state = applyChannelResult(saved,{ok:true},{action:"me",at:at+1});
+  for (const patch of [{ ok:false }, { pending:true }, { degraded:true }]) {
+    state = applyChannelResult(state,{...success,proxyId:"a".repeat(64),...patch},{at:at+2});
+    assert.equal(state.lastCheckinResult.proxyId,id);
+    assert.equal(state.lastResult.proxyId,undefined);
+  }
+  const direct = applyChannelResult(state,{ok:true,proxyRoute:"direct"},{at:at+3});
+  assert.equal(direct.lastCheckinResult.proxyId, undefined);
+  assert.equal(applyChannelResult(state,{...success,proxyId:"https://invalid"},{at:at+3}).lastResult.proxyId,undefined);
+});
+
+test("fixed pool choices resolve by ID only in runner snapshots and never silently go direct", async () => {
+  const current = channel(), env = makeEnv([current]);
+  const marker = "synthetic-proxy-pass";
+  const proxy = { url: `http://user:${marker}@proxy.invalid:8080`, enabled: true };
+  const pool = async () => (await (await worker.fetch(new Request(`${fakeHub}/api/proxies`, {
+    headers: { "X-Access-Password": env.ACCESS_PASSWORD },
+  }), env)).json()).proxies;
+  await env.CHECKIN_KV.put("proxies", JSON.stringify([proxy]));
+  const id = (await pool())[0].id;
+  assert.match(id, /^[a-f0-9]{64}$/);
+  current.options = { proxyId: id };
+  await env.CHECKIN_KV.put("channels", JSON.stringify([current]));
+  assert.deepEqual(selectRunnerChannels([current], ["gha_api"], null, "gha_api"), [current]);
+  await env.CHECKIN_KV.put("proxies", JSON.stringify([{ url: "http://other.invalid:8080" }, proxy]));
+  assert.equal((await pool())[1].id, id);
+  const active = await channelSnapshot(env);
+  assert.equal(active.selectedProxyUrl, proxy.url);
+  assert.equal(active.executionContext.fingerprint, await channelExecutionFingerprint(current));
+  assert.deepEqual(await channelSnapshot(env, false), current);
+  const result = await runOne(active, "gha_api", async (type, action, item) => {
+    assert.equal(item.options.proxyUrl, proxy.url);
+    return { ok: true };
+  });
+  assert.equal(result.ok, true);
+  assert.ok(!JSON.stringify(result).includes(marker));
+  assert.equal(result.proxyId, id);
+  assert.equal(result.proxyRoute, "fixed");
+  for (const proxies of [[], [{ ...proxy, enabled: false }], [{ ...proxy, url: "http://changed.invalid:8080" }]]) {
+    await env.CHECKIN_KV.put("proxies", JSON.stringify(proxies));
+    const blocked = await runOne(await channelSnapshot(env), "gha_api", () => assert.fail("no direct request"));
+    assert.equal(blocked.retryable, false);
+    assert.match(blocked.message, /代理.*已阻止直连/);
+  }
+});
+
 test("bound callbacks reject account or execution-option edits made after snapshot creation", async () => {
   for (const patch of [{ auth: { token: "user-edited" } }, { options: { runner: "gha_browser" } }, { options: { retryCount: 0 } }]) {
     const env = makeEnv(), snapshot = await channelSnapshot(env);

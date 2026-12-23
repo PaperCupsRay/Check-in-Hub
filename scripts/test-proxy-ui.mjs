@@ -19,9 +19,12 @@ function harness(api = async () => ({ ok: true })) {
     value: match[1] === "proxyRunner" ? "github" : "", textContent: "", innerHTML: "", disabled: false, listeners: {},
     addEventListener(type, fn) { this.listeners[type] = fn; },
   });
+  nodes.set("channelProxy", { value: "", innerHTML: "" });
+  nodes.set("channelProxyHint", { textContent: "" });
   const timers = new Map(), calls = [], logs = [], toasts = [];
   let timerId = 0;
   const context = vm.createContext({
+    document: { querySelector: () => null },
     $: (id) => { assert.ok(nodes.has(id), `HTML 缺少 ${id}`); return nodes.get(id); },
     apiRequest: async (...args) => { calls.push(args); return api(...args); },
     authState: { authRequired: true, authenticated: true },
@@ -80,6 +83,26 @@ test("代理列表显示打码地址/来源/IP，并对文本和 HTML 属性转�
   assert.ok(output.includes("&lt;img"));
   assert.ok(!output.includes('title="" onmouseover="'));
   assert.equal(h.ui.state.list[0].url, proxy.rawUrl);
+});
+
+test("渠道可直接选择启用节点，不渲染凭据；刷新后保留选择并标记失效节点", async () => {
+  const pool = [{ ...proxy, id: "a".repeat(64), note: "线路 A <test>", lastCheck: { ok: true, ms: 42 } },
+    { ...proxy, id: "b".repeat(64), enabled: false, note: "停用的线路" }];
+  const h = harness(async () => ({ proxies: pool }));
+  const select = h.nodes.get("channelProxy");
+  await h.ui.loadProxies();
+  assert.match(select.innerHTML, /自动.*线路 A &lt;test&gt;.*上次通过 42ms.*手动填写/);
+  assert.ok(!select.innerHTML.includes(proxy.rawUrl));
+  assert.doesNotMatch(select.innerHTML, /alice|停用的线路/);
+  select.value = pool[0].id;
+  pool.reverse();
+  await h.ui.loadProxies();
+  assert.equal(select.value, "a".repeat(64));
+  pool[1].enabled = false;
+  await h.ui.loadProxies();
+  assert.equal(select.value, "a".repeat(64));
+  assert.match(select.innerHTML, /disabled>原节点不可用/);
+  assert.match(h.nodes.get("channelProxyHint").textContent, /不会自动直连/);
 });
 
 test("空池或全部停用时不提交，提交失败后恢复控件", async () => {

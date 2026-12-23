@@ -728,9 +728,9 @@
       <div class="toolbar">
         <div>
           <div class="hint">
-            供「GitHub Actions · 浏览器过盾」通道使用。Cloudflare 对 GHA 机房 IP 常静默不签发 Turnstile 挑战（组件能渲染但永远等不到 token），换成住宅出口后实测 27s 即可拿到 token。<br />
+            在「编辑渠道 → 渠道代理」中可以直接选择已启用的代理。自动模式会优先复用该渠道上次签到成功且仍可用的节点。<br />
             每行一个，支持 <code>socks5://</code>、<code>socks4://</code>、<code>http://</code>、<code>https://</code>，可带 <code>user:pass@</code> 和 <code>#备注</code>；省略协议按 socks5 处理。<br />
-            <strong>凭证差异（实测）</strong>：Chromium 不支持 SOCKS 用户名密码认证，SOCKS 代理的凭证会被自动剥掉（很多公开代理的 user:pass 只是摆设，剥掉照样能用）；HTTP/HTTPS 代理的 Basic 认证浏览器原生支持，凭证会保留。<br />
+            <strong>浏览器兼容性</strong>：固定代理请使用免认证 SOCKS 或 HTTP(S) 代理。浏览器不支持 SOCKS 用户名密码认证。<br />
             <strong style="color:#fca5a5">安全提示</strong>：签到时会带渠道 Cookie / 访问令牌，运行前会逐个校验代理有没有解密 TLS（对比证书指纹）。<strong>做中间人的代理会被自动拒用</strong>——2026-09-11 实测一批公开「住宅 SOCKS5」全部在换证书，用了等于把凭证明文交给代理方。
             <br /><strong>检测出口</strong>：推荐 GitHub，验证真实 HTTPS、TLS 证书和出口 IP；Worker 仅测握手，结果不代表 GitHub 可用。检测不会向代理发送渠道凭证，HTTPS 通过也不保证目标站一定能过盾。
             <br /><strong>可用性说明</strong>：绿色「HTTPS 可用」表示本次安全请求已通过；黄色「代理证书告警」不等于断线，现有 HTTPS 中继仍可尝试，但尚未确认可用，也不等于代理身份可信。红色「目标证书异常」会影响安全 HTTPS。未区分证书层级的旧结果请重新检测；所有结果都不保证目标站一定能过盾。
@@ -1008,6 +1008,7 @@
         resetForm();
         $("modalTitle").textContent = "新增渠道";
       }
+      renderChannelProxy(ch?.options?.proxyId || (ch?.options?.proxyUrl ? "manual" : ""));
       $("modalBackdrop").classList.add("show");
       $("channelModal").classList.add("show");
       setTimeout(() => $("name").focus(), 0);
@@ -1175,7 +1176,16 @@
         delete merged.usageInfo;
         delete merged.keepaliveInfo;
       }
-      if (["apiKeepalive", "keepaliveModel", "keepaliveProtocol", "keepaliveReasoningEffort", "keepaliveMaxOutputTokens", "keepaliveIdleHours", "keepaliveMessage", "runner", "proxyUrl"].some(key => merged.options?.[key] !== prev.options?.[key])) delete merged.keepaliveInfo;
+      if (["runner", "proxyUrl", "proxyId"].some(key => merged.options?.[key] !== prev.options?.[key])) {
+        // A deliberate route change supersedes the old preference, not the check-in itself.
+        for (const key of ["lastResult", "lastCheckinResult"]) {
+          if (!merged[key]?.proxyId && !merged[key]?.liziProxyId) continue;
+          merged[key] = { ...merged[key] };
+          delete merged[key].proxyId;
+          delete merged[key].liziProxyId;
+        }
+      }
+      if (["apiKeepalive", "keepaliveModel", "keepaliveProtocol", "keepaliveReasoningEffort", "keepaliveMaxOutputTokens", "keepaliveIdleHours", "keepaliveMessage", "runner", "proxyUrl", "proxyId"].some(key => merged.options?.[key] !== prev.options?.[key])) delete merged.keepaliveInfo;
       return merged;
     }
 
@@ -1237,6 +1247,9 @@
         if (type === "password") {
           const autocomplete = f.key === "auth.password" ? "current-password" : "off";
           return `
+            ${f.key === "options.proxyUrl" ? `<label for="channelProxy">渠道代理</label>
+              <select id="channelProxy" aria-describedby="channelProxyHint"></select>
+              <div class="hint" id="channelProxyHint"></div>` : ""}
             <label for="${id}">${label}</label>
             <div class="secret-field">
               <input id="${id}" data-field="${key}" data-secret-input type="password" autocomplete="${autocomplete}" autocapitalize="none" spellcheck="false" placeholder="${ph}" />
@@ -1324,6 +1337,15 @@
         if (val !== "") setByPath(channel, key, val);
         else clearedKeys.push(key);
       });
+      const proxy = $("channelProxy")?.value;
+      if (proxy !== undefined) {
+        if (proxy && proxy !== "manual") channel.options.proxyId = proxy;
+        else clearedKeys.push("options.proxyId");
+        if (proxy !== "manual") {
+          delete channel.options.proxyUrl;
+          clearedKeys.push("options.proxyUrl");
+        }
+      }
       Object.defineProperty(channel, "_clearedKeys", {
         value: clearedKeys,
         enumerable: false,
@@ -1773,6 +1795,10 @@
         const runner = routingHelpers.channelRunner(ch);
         if (runner !== "worker") {
           tag += `<span class="tag compact" title="签到通过 GitHub Actions 执行">${RUNNER_LABEL[runner]}</span>`;
+        }
+        if (!last?.pending && ["fixed", "pool", "direct"].includes(last?.proxyRoute)) {
+          const route = { fixed: "固定代理", pool: "自动代理", direct: "直连" }[last.proxyRoute];
+          tag += `<span class="tag compact" title="最近一次签到实际使用的连接方式">上次：${route}</span>`;
         }
         tag += `<span class="tag compact" title="北京时间；到点后开始调度">每日 ${escapeHtml(ch.options?.checkinTime || "08:30")}（北京）</span>`;
         const detail = resultDetail(last, resultText, ch);
@@ -2574,7 +2600,17 @@
       if (document.hidden) concealSecrets();
     });
 
-    $("type").addEventListener("change", renderFields);
+    $("type").addEventListener("change", () => {
+      const proxy = $("channelProxy")?.value;
+      const manual = document.querySelector('[data-field="options.proxyUrl"]')?.value;
+      renderFields();
+      const input = document.querySelector('[data-field="options.proxyUrl"]');
+      if (input && manual) input.value = manual;
+      renderChannelProxy(proxy);
+    });
+    $("dynamicFields").addEventListener("change", ev => {
+      if (ev.target.id === "channelProxy") renderChannelProxy(ev.target.value);
+    });
     $("filterType").addEventListener("change", (ev) => {
       filterType = ev.target.value;
       renderList();
@@ -2630,7 +2666,7 @@
         closeLotteryModal();
       }
     });
-    $("btnReset").addEventListener("click", resetForm);
+    $("btnReset").addEventListener("click", () => { resetForm(); renderChannelProxy(); });
     $("btnClearLog").addEventListener("click", () => {
       logEl.innerHTML = "";
       showToast("日志已清空", "", "info");
@@ -2638,6 +2674,7 @@
     $("btnTestForm").addEventListener("click", async () => {
       if (!$("checkinTime").reportValidity()) return;
       const ch = readForm();
+      if (!validChannelProxy(ch)) return;
       if (!ch.baseUrl) return showToast("请填写站点 Base URL", "", "warn");
       if (!/^https?:\/\//i.test(ch.baseUrl)) return showToast("Base URL 格式不正确", "需要以 http(s):// 开头", "warn");
       if (ch.type === "newapi" || ch.type === "agentrouter" || ch.type === "anyrouter") {
@@ -2697,6 +2734,7 @@
     $("btnSave").addEventListener("click", () => {
       if (!$("checkinTime").reportValidity()) return;
       const ch = readForm();
+      if (!validChannelProxy(ch)) return;
       if (!ch.baseUrl) return showToast("请填写站点 Base URL", "", "warn");
       if (!/^https?:\/\//i.test(ch.baseUrl)) return showToast("Base URL 格式不正确", "需要以 http(s):// 开头", "warn");
       if (keepaliveHelpers.enabled(ch) && keepaliveHelpers.configError(ch)) return showToast("保活配置不完整", keepaliveHelpers.describe(ch), "warn");
@@ -2711,6 +2749,8 @@
         } else if (nameChanged) {
           const created = { ...mergeChannelEdit(prev, ch), id: uid() };
           delete created.lastResult;
+          delete created.lastCheckinResult;
+          delete created.lastCheckinAttempt;
           channels.unshift(created);
           log(`显示名称已变更，已添加为新渠道：${created.name}（保留原渠道：${prev.name}）`, "ok");
           showToast("已添加为新渠道", created.name, "ok");
@@ -2973,6 +3013,46 @@
      */
     let proxyState = { list: [], testing: false, job: null, pollTimer: null, pollErrors: 0 };
 
+    function validChannelProxy(ch) {
+      if ($("channelProxy")?.value === "manual" && !ch.options.proxyUrl) {
+        showToast("请填写固定代理地址", "如不需要固定代理，请选择自动。", "warn");
+        return false;
+      }
+      if (ch.options.proxyId && !proxyState.list.some(p => p.id === ch.options.proxyId && p.enabled !== false)) {
+        showToast("所选代理不可用", "请刷新代理池或重新选择。", "warn");
+        return false;
+      }
+      return true;
+    }
+
+    function renderChannelProxy(selected = "") {
+      const select = $("channelProxy");
+      if (!select) return;
+      const current = proxyState.list.find(p => p.id === selected && p.enabled !== false);
+      const pending = selected && selected !== "manual" && !current;
+      const choices = proxyState.list.filter(p => p.enabled !== false && p.id).map(p => {
+        const check = p.lastCheck;
+        const state = !check ? "未检测" : check.ok ? (check.browserUsable === false ? "需认证，限 API" : `上次通过 ${check.ms}ms`) : check.certUntrusted || check.errorCode === "TLS_CERT" ? "证书告警" : "上次检测失败";
+        const address = (p.maskedUrl || "").replace(/:\/\/.*@/, "://");
+        return `<option value="${escapeHtml(p.id)}">${escapeHtml([p.note, address, state].filter(Boolean).join(" · "))}</option>`;
+      });
+      select.innerHTML = `<option value="">自动（不固定代理）</option>${choices.join("")}` +
+        (pending ? `<option value="${escapeHtml(selected)}" disabled>原节点不可用，请重新选择</option>` : "") +
+        `<option value="manual">手动填写固定代理</option>`;
+      select.value = selected;
+      const manual = selected === "manual";
+      const input = document.querySelector('[data-field="options.proxyUrl"]');
+      if (input) {
+        input.closest(".secret-field").style.display = manual ? "" : "none";
+        input.labels[0].style.display = manual ? "" : "none";
+        input.disabled = !manual;
+        if (!manual) setSecretVisibility(input, false);
+      }
+      $("channelProxyHint").textContent = pending ? "所选代理未加载、已停用或已删除。不会自动直连。"
+        : selected ? "固定代理通过 GitHub Actions 执行，失败时不直连、不换节点。"
+        : (choices.length ? "自动模式优先复用上次签到成功的可用代理。" : "暂无已启用的代理，可在首页代理池添加。");
+    }
+
     function renderProxies() {
       const box = $("proxyResults");
       const list = proxyState.list;
@@ -3034,6 +3114,7 @@
         // 原始凭证仅供保存，列表和日志使用服务端打码后的地址。
         proxyState.list = (data.proxies || []).map((p) => ({ ...p, maskedUrl: p.url, url: p.rawUrl || p.url }));
         renderProxies();
+        if ($("channelProxy")) renderChannelProxy($("channelProxy").value);
       } catch (e) {
         log("加载代理池失败: " + (e.message || e), "err");
       }

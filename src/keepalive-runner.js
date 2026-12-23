@@ -1,8 +1,8 @@
 import { applyChannelTokens } from "./channel-credentials.js";
 import { configuredRunner } from "./channel-capabilities.js";
 import { createRequestBudget, withRequestPolicy } from "./request-policy.js";
-import { hasFixedProxy, channelFetch } from "./channel-transport.js";
-import { getChannels, putChannels } from "./kv.js";
+import { hasFixedProxy, channelFetch, UNAVAILABLE_PROXY } from "./channel-transport.js";
+import { getChannels, putChannels, resolveChannelProxies } from "./kv.js";
 import { usageHelpers, queryRecentUsage } from "./usage.js";
 import { keepaliveHelpers, KEEPALIVE_PENDING_MS, KEEPALIVE_REQUEST_COOLDOWN_MS, KEEPALIVE_MODEL_TIMEOUT_MS,
   keepaliveSettings, keepaliveFailure, normalizeKeepaliveInfo, runKeepaliveAttempt } from "./keepalive.js";
@@ -167,6 +167,15 @@ export async function handleKeepaliveRunnerRequest(request, env) {
   }
   const operation = new URL(request.url).pathname.endsWith("/task") ? "claim" : "complete";
   const outcome = await coordinateKeepalive(env, operation, keepaliveIdentity(context), { context, ...(operation === "complete" ? { result: body.result } : {}) });
+  if (operation === "claim" && outcome.accepted && outcome.channel?.options?.proxyId) {
+    const [active] = await resolveChannelProxies(env, [outcome.channel]);
+    if (!active.selectedProxyUrl) {
+      const result = keepaliveFailure(Date.now(), "request_failed", { errorMessage: UNAVAILABLE_PROXY });
+      await coordinateKeepalive(env, "complete", keepaliveIdentity(context), { context, result });
+      return Response.json({ ok: true, accepted: false });
+    }
+    outcome.channel = active;
+  }
   return Response.json({ ok: true, ...outcome }, { headers: { "Cache-Control": "no-store" } });
 }
 
