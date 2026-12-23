@@ -1,5 +1,6 @@
 import { collectSecrets, redactText } from "./redaction.js";
 import { usageHelpers } from "./usage.js";
+import { turnstileNotice } from "./checkin-errors.js";
 /**
  * Telegram 通知：签到结果汇总推送到 TG Bot。
  * Token/ChatID 通过 Worker secrets 配置：
@@ -155,6 +156,8 @@ function formatCheckinReport(title, results, extra = "", options = {}) {
     const msg = esc(split.message.slice(0, 90));
     const pending = !!(r.pending || r.degraded);
     lines.push(`${pending ? "⏳" : r.ok ? "✅" : "❌"} <b>${esc(r.name)}</b>：${msg}`);
+    const notice = turnstileNotice(r, split.message);
+    if (notice && !/手动签到/.test(split.message)) lines.push(`  ${notice}，请到站点手动处理。`);
     if (!pending && Object.hasOwn(r, "usageInfo")) {
       const usage = usageHelpers.merge(null, r.usageInfo);
       lines.push(`  ${esc(usageHelpers.reportText(usage, r.usageStale === true))}`);

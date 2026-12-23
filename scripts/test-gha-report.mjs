@@ -537,6 +537,22 @@ test("missing or ambiguous acknowledgments never broaden browser fallback", asyn
   }
 });
 
+test("a terminal verification notice survives the callback without changing outcome or duplicating a pending notice", async () => {
+  const env = makeEnv();
+  const { messages } = mockWorkerOutbound(env);
+  const result = { name: "Future API", ok: false, message: "验证未完成", diagnostic: {
+    code: "WAF_CHALLENGE", stage: "checkin", verification: "turnstile", private: "never-persist" } };
+  assert.equal((await callback(env, [result])).status, 200);
+  const saved = env.CHECKIN_KV.read("channels")[0];
+  assert.equal(saved.lastResult.ok, false);
+  assert.equal(saved.lastResult.diagnostic.verification, "turnstile");
+  assert.equal(saved.lastResult.diagnostic.private, undefined);
+  assert.equal(saved.lastCheckinResult, undefined);
+  assert.match(messages[0], /Turnstile.*手动处理/);
+  assert.doesNotMatch(formatCheckinReport("test", [{ ...result, pending: true }]), /手动处理/);
+  assert.doesNotMatch(formatCheckinReport("test", [{ ...result, ok: true }]), /手动处理/);
+});
+
 test("empty executor selections do not send an empty callback", async () => {
   let artifact;
   assert.deepEqual(await reportWithBrowserFallback([], ["gha_api"], {

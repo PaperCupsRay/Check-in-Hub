@@ -13,7 +13,7 @@ export { KeepaliveCoordinator } from "./keepalive-runner.js";
 import { createCheckinStateHelpers, persistChannelOutcomes, reportResult, saveRunResult, resultPending, sameChannel } from "./channel-state.js";
 import { isPermanentCheckinFailure } from "./checkin-retry.js";
 import { hasFixedProxy } from "./channel-transport.js";
-import { checkinFailureHint, safeCheckinDiagnostic, withCheckinFailureHint } from "./checkin-errors.js";
+import { checkinFailureHint, safeCheckinDiagnostic, turnstileNotice, withCheckinFailureHint } from "./checkin-errors.js";
 import { DEFERRED_RETRY_CRON, checkinSucceededToday, scheduleDeferredRetry, deferredRetryNote, runDeferredRetries } from "./deferred-retry.js";
 import { channelCheckinTime, planChannelSchedule } from "./channel-schedule.js";
 import {
@@ -69,6 +69,7 @@ const appUiHtml = uiHtml.replaceAll("__CHECKIN_HUB_VERSION__", appVersion)
     const routingHelpers = (${createRoutingHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)});
     const checkinStateHelpers = (${createCheckinStateHelpers.toString()})();
     const checkinFailureHint = (${checkinFailureHint.toString()});
+    const turnstileNotice = (${turnstileNotice.toString()});
     const normalizeCookieValue = (${normalizeCookie.toString()});
   `);
 

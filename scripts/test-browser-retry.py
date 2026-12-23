@@ -59,7 +59,8 @@ class LiziBrowser(unittest.IsolatedAsyncioTestCase):
         self.ready.side_effect = TimeoutError()
         self.page.locator.return_value.count.return_value = 0
         result = await self.run_lizi(self.response({'ok': True, 'me': {'ok': True, 'checkedIn': False}}))
-        self.assertIn('等待验证组件加载超时', result['message'])
+        self.assertIn('未能确认验证组件是否就绪', result['message'])
+        self.assertEqual(result['diagnostic']['verification'], 'turnstile')
         self.assertFalse(result['retryable'])
         self.click.assert_not_awaited()
 

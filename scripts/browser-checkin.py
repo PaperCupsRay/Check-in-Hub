@@ -1326,10 +1326,11 @@ async def lizi_browser_checkin(page, name, auth, proxy):
                     raise
                 has_frame = await page.locator("#turnstileSlot iframe").count() > 0
                 if script_network_error and not has_frame:
-                    return {**result, "message": "lizi 验证脚本网络加载失败，未提交签到", "retryable": True}
-                reason = "已检测到验证组件，但等待验证完成超时" if has_frame else "等待验证组件加载超时"
+                    return {**result, "message": "lizi Turnstile 验证脚本网络加载失败，未提交签到", "retryable": True}
+                reason = "已检测到验证组件，但等待验证完成超时" if has_frame else "等待超时，未能确认验证组件是否就绪"
                 return {**result, "message": f"lizi Cloudflare Turnstile：{reason}，未提交签到。请打开 tokenrouter.cv/checkin/ 手动签到",
-                        "diagnostic": {"code": "WAF_CHALLENGE", "stage": "checkin", "provider": "cloudflare"}, "retryable": False}
+                        "diagnostic": {"code": "WAF_CHALLENGE", "stage": "checkin", "provider": "cloudflare", "verification": "turnstile"},
+                        "retryable": False}
             async with page.expect_response(lambda r: r.url == LIZI_ORIGIN + "/checkin/api/checkin"
                                             and r.request.method == "POST", timeout=20000) as pending:
                 await page.locator("#checkinButton").click(timeout=5000)

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test, afterEach } from "node:test";
 import { readCheckinResponse, classifyCheckinFailure, classifyCheckinException, safeCheckinDiagnostic,
-  isDeferredCheckinFailure, checkinFailureHint, withCheckinFailureHint } from "../src/checkin-errors.js";
+  isDeferredCheckinFailure, checkinFailureHint, withCheckinFailureHint, turnstileNotice } from "../src/checkin-errors.js";
 import { runAction, adapters } from "../src/adapters/index.js";
 import { runCheckinWithRetry } from "../src/checkin-retry.js";
 import { sub2apiAdapter } from "../src/adapters/sub2api.js";
@@ -14,6 +14,23 @@ process.on("exit", () => { globalThis.fetch = nativeFetch; });
 const channel = () => ({ id: "sub-fixture", name: "Sub fixture", type: "sub2api", baseUrl: "https://sub.invalid",
   auth: { email: "fixture@example.invalid", password: "synthetic-private-value" }, options: {} });
 const parse = (res, options = {}) => readCheckinResponse(res).then(value => classifyCheckinFailure(value, channel(), { deferRetry: true, ...options }));
+
+test("Turnstile notices work with code-only failures and do not infer verification from generic errors", async () => {
+  const failure = await parse(Response.json({ code: "TURNSTILE_REQUIRED" }, { status: 400 }), { stage: "login" });
+  assert.equal(failure.diagnostic.verification, "turnstile");
+  assert.match(turnstileNotice(failure), /站点完成 Turnstile/);
+  assert.equal(safeCheckinDiagnostic({ code: "WAF_CHALLENGE", verification: "unsupported" }).verification, undefined);
+  for (const patch of [{ ok: true }, { pending: true }, { degraded: true }]) {
+    assert.equal(turnstileNotice({ ...failure, ...patch }), "");
+  }
+  for (const message of ["HTTP 403", "hCaptcha 拒绝", "Cloudflare 挑战页", "源站不可用 ｜ 各出口：直连 → Turnstile"]) {
+    assert.equal(turnstileNotice({ ok: false, message }), "");
+  }
+  assert.equal(turnstileNotice({ ok: false, message: "Turnstile", diagnostic: { code: "UPSTREAM_ERROR" } }), "");
+  assert.match(turnstileNotice({ ok: false, message: "Turnstile 验证脚本网络加载失败" }), /脚本加载失败/);
+  assert.match(turnstileNotice({ ok: false, message: "Turnstile：已检测到验证组件，但等待验证完成超时" }), /验证未完成/);
+  assert.match(turnstileNotice({ ok: false, message: "Turnstile verification failed" }), /未通过/);
+});
 
 test("HTTP 200 is classified by its response, not assumed to mean login succeeded", async () => {
   for (const [response, code, kind] of [

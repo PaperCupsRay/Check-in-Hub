@@ -18,8 +18,23 @@ export function safeCheckinDiagnostic(value) {
     contentType: ["application/json", "text/json", "text/html", "text/plain"].includes(value.contentType) ? value.contentType : "unknown",
     responseKind: ["json", "html", "text", "empty"].includes(value.responseKind) ? value.responseKind : "unknown",
     provider: ["cloudflare", "aliyun-acw"].includes(value.provider) ? value.provider : null,
+    ...(value.code === "WAF_CHALLENGE" && value.verification === "turnstile" ? { verification: "turnstile" } : {}),
     jsonFields: Array.isArray(value.jsonFields) ? [...new Set(value.jsonFields.filter(key => JSON_FIELDS.includes(key)))] : [],
   };
+}
+
+/** Presentation only: never infer verification from a site setting, HTTP 403, or a previous attempt. */
+export function turnstileNotice(result, message = result?.message || result?.summary) {
+  if (result?.ok !== false || result.pending || result.degraded) return "";
+  const text = String(message || "").split("｜ 各出口：", 1)[0];
+  const diagnostic = result.diagnostic;
+  if (diagnostic?.code && !["WAF_CHALLENGE", "NETWORK_ERROR"].includes(diagnostic.code)) return "";
+  if (diagnostic?.verification !== "turnstile" && !/turnstile/i.test(text)) return "";
+  if (/验证脚本.*加载失败|(?:script|widget) (?:load failed|failed to load)/i.test(text)) return "Turnstile 验证脚本加载失败";
+  if (/等待验证组件加载超时|未能确认验证组件|组件未就绪/.test(text)) return "未能确认 Turnstile 验证组件是否就绪";
+  if (/等待验证完成超时/.test(text)) return "已检测到 Turnstile 组件，但验证未完成";
+  if (/验证失败|校验失败|verification[_ -]failed/i.test(text)) return "Turnstile 验证未通过";
+  return "需要在站点完成 Turnstile 验证";
 }
 
 /** Also embedded in the panel so older browser reports can be explained without rewriting KV. */
@@ -81,6 +96,7 @@ export function classifyCheckinFailure(res, channel, { stage = "checkin", deferR
   else if (["html", "text", "empty"].includes(responseKind)) code = "UNEXPECTED_RESPONSE";
   else if (authStage && [400, 403].includes(status)) code = "AUTH_REJECTED";
   const diagnostic = safeCheckinDiagnostic({ code, stage, httpStatus: status, contentType: res?.contentType,
+    verification: /turnstile/i.test(`${businessCode} ${detail}`) ? "turnstile" : null,
     responseKind, provider, jsonFields: typeof data === "object" && data ? Object.keys(data) : [] });
   const labels = {
     WAF_CHALLENGE: "被人机验证或 WAF 拦截", AUTH_REJECTED: "凭证或账号状态被拒绝", RATE_LIMITED: "请求被限流",

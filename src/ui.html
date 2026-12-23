@@ -258,6 +258,9 @@
     .channel .result-detail > summary:hover { text-decoration: underline; }
     .channel .result-detail > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .channel .result-detail > pre { max-height: 240px; overflow-wrap: anywhere; }
+    .channel .verification-note { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-top: 10px; color: #fde68a; font-size: .85rem; line-height: 1.5; }
+    .channel .verification-note a { display: inline-flex; align-items: center; min-height: 44px; color: #93c5fd; text-underline-offset: 3px; }
+    .channel .verification-note a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .tags {
       display: flex; flex-wrap: wrap; align-items: flex-start;
       gap: 6px; margin-top: 8px; min-width: 0;
@@ -1728,6 +1731,21 @@
     }
 
     function resultDetail(last, text, channel) {
+      const notice = turnstileNotice(last, text);
+      if (notice) {
+        // Derive the destination only from the saved site, never from an upstream error or callback.
+        let link = "";
+        try {
+          const site = new URL(channel?.baseUrl);
+          if (site.protocol === "https:" && !site.username && !site.password) {
+            const checkin = site.origin === "https://tokenrouter.cv";
+            const url = site.origin + (checkin ? "/checkin/" : "/");
+            link = `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${checkin ? "打开签到页" : "打开站点"}手动处理</a>`;
+          }
+        } catch { /* An invalid address must not make the channel list unusable. */ }
+        const original = text ? `<details class="result-detail"><summary>查看原始提示</summary><pre tabindex="0" aria-label="验证原始提示">${escapeHtml(text)}</pre></details>` : "";
+        return `<div class="verification-note"><span>${escapeHtml(notice)}</span>${link}</div>${original}`;
+      }
       if (!text) return "";
       const oldRoute = channel?.type === "sub2api" && /登录成功但签到失败 HTTP 404/.test(text) &&
         !routingHelpers.supportsBrowser(channel.type, channel.baseUrl);

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { listAdapters } from "../src/adapters/index.js";
 import { normalizeCookie } from "../src/cookies.js";
 import { createCheckinStateHelpers } from "../src/channel-state.js";
-import { checkinFailureHint } from "../src/checkin-errors.js";
+import { checkinFailureHint, turnstileNotice } from "../src/checkin-errors.js";
 import { supportsBrowser } from "../src/channel-capabilities.js";
 
 const html = readFileSync(new URL("../src/ui.html", import.meta.url), "utf8");
@@ -170,8 +170,27 @@ test("recent failures use check-in time, not the last balance query, and skip pe
   assert.equal(channels[0].id, "disabled");
 });
 
+test("manual verification links use the saved HTTPS site only and keep legacy details accessible", () => {
+  const detail = vm.runInNewContext(source("escapeHtml") + source("resultDetail") + "\nresultDetail", { URL, checkinFailureHint, turnstileNotice });
+  const last = { ok: false, action: "checkin" };
+  const text = 'gha: lizi Cloudflare Turnstile：等待验证组件加载超时，未提交签到。请打开 https://foreign.invalid/ <b>test</b>';
+  const note = detail(last, text, { baseUrl: "https://tokenrouter.cv/old?secret=discard" });
+  assert.match(note, /未能确认 Turnstile 验证组件是否就绪/);
+  assert.match(note, /href="https:\/\/tokenrouter.cv\/checkin\/" target="_blank" rel="noopener noreferrer"/);
+  assert.match(note, /查看原始提示.*&lt;b&gt;test&lt;\/b&gt;/);
+  assert.doesNotMatch(note, /href="https:\/\/foreign|secret=|<b>/);
+  const other = detail({ ...last, diagnostic: { code: "WAF_CHALLENGE", verification: "turnstile" } }, "拒绝", { baseUrl: "https://other.invalid/api?q=1" });
+  assert.match(other, /href="https:\/\/other.invalid\/"/);
+  for (const baseUrl of ["javascript:alert(1)", "http://other.invalid", "https://user@other.invalid/", "invalid"]) {
+    assert.doesNotMatch(detail(last, text, { baseUrl }), /href=/);
+  }
+  for (const patch of [{ ok: true }, { pending: true }, { degraded: true }]) {
+    assert.doesNotMatch(detail({ ...last, ...patch }, text, { baseUrl: "https://other.invalid" }), /verification-note|href=/);
+  }
+});
+
 test("long channel errors collapse without losing saved details or rendering upstream HTML", () => {
-  const detail = vm.runInNewContext(source("escapeHtml") + source("resultDetail") + "\nresultDetail", { checkinFailureHint, routingHelpers: { supportsBrowser } });
+  const detail = vm.runInNewContext(source("escapeHtml") + source("resultDetail") + "\nresultDetail", { checkinFailureHint, turnstileNotice, routingHelpers: { supportsBrowser } });
   const text = 'gha: 异常: Page.goto: NS_ERROR_CONNECTION_REFUSED\nCall log: <script>bad()</script> ｜ 各出口：直连 → 超时';
   const folded = detail({ ok: false }, text);
   assert.match(folded, /^<details class="result-detail"><summary>连接被拒绝，源站或网络可能不可用，请稍后重试 · 异常详情<\/summary>/);
