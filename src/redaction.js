@@ -1,16 +1,17 @@
 /** Shared secret discovery and text/value sanitization; output surfaces supply their own policy. */
 export function collectSecrets(value, { allValues = false } = {}) {
   const secrets = new Set();
+  const add = value => {
+    secrets.add(value);
+    try { secrets.add(encodeURIComponent(value)); } catch { /* malformed unicode still matches literally */ }
+  };
   const visit = (item, key = "") => {
     if (typeof item === "string") {
       const sensitive = /password|pass|cookie|session|token|secret|username|email|authorization|api.?key/i.test(key);
-      if (item && (sensitive || allValues && item.length >= 4)) {
-        secrets.add(item);
-        secrets.add(encodeURIComponent(item));
-      }
+      if (item && (sensitive || allValues && item.length >= 4)) add(item);
       if (/cookie/i.test(key)) for (const pair of item.split(";")) {
         const separator = pair.indexOf("="), token = separator >= 0 ? pair.slice(separator + 1).trim() : "";
-        if (token) { secrets.add(token); secrets.add(encodeURIComponent(token)); }
+        if (token) add(token);
       }
     } else if (Array.isArray(item)) item.forEach(child => visit(child, key));
     else if (item && typeof item === "object") Object.entries(item).forEach(([name, child]) => visit(child, name));
@@ -34,7 +35,7 @@ export function redactText(value, { secrets = [], replacement = "[redacted]", st
 }
 
 export function redactValue(value, sanitizeText, { maxDepth = 5, maxItems = 20,
-  excludedKeys = /^raw$|token|cookie|secret|password|authorization|^headers?$|credential|email|base.?url|^url$/i } = {}, depth = 0) {
+  excludedKeys = /^raw$|token|cookie|secret|password|authorization|^auth$|session|api.?key|^headers?$|credential|email|base.?url|^url$/i } = {}, depth = 0) {
   if (depth > maxDepth) return undefined;
   if (value == null || typeof value === "boolean" || typeof value === "number") return value;
   if (typeof value === "string") return sanitizeText(value);

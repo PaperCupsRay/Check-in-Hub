@@ -2,6 +2,7 @@ import { applyChannelTokens } from "../src/channel-credentials.js";
 import { channelRunner } from "../src/channel-capabilities.js";
 import { createCheckinStateHelpers } from "../src/channel-state.js";
 import { usageHelpers } from "../src/usage.js";
+import { collectSecrets, redactText, redactValue } from "../src/redaction.js";
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -11,6 +12,7 @@ function functionSource(name) {
   assert.ok(start>=0,name);
   return html.slice(start,html.indexOf('\n    }',start)+6);
 }
+const resultHelpers = ["channelResultText", "channelResultData"].map(functionSource).join("\n");
 const box={innerHTML:''};
 const field={key:'options.retryCount',type:'number',label:'retry',placeholder:'2',min:0,max:5,step:1};
 const render={currentType:()=> 'newapi',adapterOf:()=>({fields:[field]}),$:()=>box,escapeHtml:x=>String(x)};
@@ -26,12 +28,13 @@ console.log('PASS retry number bounds, zero persistence and clear-to-default');
 
 let saved;const toasts=[];
 const context={usageHelpers,credentialHelpers:{applyChannelTokens},routingHelpers:{channelRunner},checkinStateHelpers:createCheckinStateHelpers(),channels:[{id:'fixture',name:'fixture',type:'newapi',auth:{},options:{runner:'worker'}}],
+  collectSecrets, redactText, redactValue,
   api:async()=>({ok:false,pending:true,message:'正在自动兜底'}),maybeRefreshUser:async(ch,d)=>d,
   actionLabel:x=>x,log(){},showToast:(...args)=>toasts.push(args),buildSummary:(action,d)=>d.message,
   pickQuotaPerUnit:()=>500000,numOrNull:x=>x==null?null:Number(x),moneyLabel:()=>'',
   extractQuotaInfo:()=>null,saveChannels(){saved=structuredClone(context.channels[0]);},console};
 vm.createContext(context);
-vm.runInContext(`${functionSource('mergeTokens')}\n${functionSource('runChannel')}\nthis.run=runChannel;`,context);
+vm.runInContext(`${resultHelpers}\n${functionSource('mergeTokens')}\n${functionSource('runChannel')}\nthis.run=runChannel;`,context);
 await context.run('fixture','checkin');
 assert.equal(saved.lastResult.pending,true);assert.equal(saved.lastResult.ok,false);assert.equal(saved.lastResult.short,'待确认');
 assert.equal(toasts.at(-1)[2],'info');assert.match(toasts.at(-1)[0],/等待结果/);
@@ -64,7 +67,7 @@ for (const mode of ['ok','edited','timeout','failed']) {
       return {channels:[polls===1||mode==='timeout'?{...updated,lastResult:{...updated.lastResult,execution:{id:'old'}}}:updated]};
     }};
   vm.createContext(ui);
-  vm.runInContext(`${functionSource('waitForBalance')}\n${functionSource('runChannel')}\nthis.run=runChannel;`,ui);
+  vm.runInContext(`${resultHelpers}\n${functionSource('waitForBalance')}\n${functionSource('runChannel')}\nthis.run=runChannel;`,ui);
   const result=await ui.run(ch.id,'me');
   if(mode==='ok'||mode==='failed') {
     assert.equal(polls,2);assert.equal(result.ok,mode==='ok');assert.equal(ui.channels[0],updated);
@@ -116,7 +119,7 @@ for (const mode of ['delete','edit','disable','replace','reorder']) {
         return result;
       }};
     vm.createContext(ui);
-    vm.runInContext(`${functionSource('mergeTokens')}\n${functionSource('runChannel')}\nthis.run=runChannel;`,ui);
+    vm.runInContext(`${resultHelpers}\n${functionSource('mergeTokens')}\n${functionSource('runChannel')}\nthis.run=runChannel;`,ui);
     if(fail)await assert.rejects(ui.run('target','status'),/offline failure/);
     else await ui.run('target','status');
     assert.equal(original.auth.token,'old',`${mode}: in-flight clone must not mutate the original`);
@@ -134,23 +137,29 @@ for (const mode of ['delete','edit','disable','replace','reorder']) {
 }
 console.log('PASS late panel responses cannot overwrite edits, deletion or reordered neighbors, including rotated error tokens');
 
-for (const mode of ['pending','edited','failed']) {
+for (const mode of ['pending','edited','failed','sync-failed','changed-during-sync']) {
   const ch={id:'fixture',name:'fixture',type:'newapi',auth:{},options:{runner:'gha_api'}};
   const writes=[];
   const ui={channels:[ch],checkinStateHelpers:createCheckinStateHelpers(),log(){},showToast(){},authHeaders:x=>x,
     saveChannels:opts=>writes.push(opts),
-    fetch:async()=>{if(mode==='edited')ui.channels[0]={...ch,auth:{token:'user-edited'}};return Response.json(mode==='failed'?{ok:false,error:'dispatch rejected'}:{ok:true});}};
+    persistChannelsToKv:async()=>{
+      if(mode==='sync-failed')throw new Error('sync failed');
+      if(mode==='changed-during-sync')ui.channels[0]={...ch};
+      flushed = true;
+    },
+    fetch:async()=>{assert.equal(flushed,true); assert.ok(!['sync-failed','changed-during-sync'].includes(mode)); if(mode==='edited')ui.channels[0]={...ch,enabled:false};return Response.json(mode==='failed'?{ok:false,error:'dispatch rejected'}:{ok:true});}};
+  let flushed = false;
   vm.createContext(ui);
   vm.runInContext(`${functionSource('runViaGha')}\nthis.run=runViaGha;`,ui);
   const result=await ui.run(ch,'gha_api');
-  assert.equal(result.ok,mode!=='failed');
+  assert.equal(result.ok,['pending','edited'].includes(mode));
   assert.equal(writes.length,mode==='pending'?1:0);
   if(mode==='pending') {
     assert.equal(writes[0].skipKv,true,'local pending must not overwrite a completed server callback');
     assert.equal(ui.channels[0].lastResult.pending,true);
     assert.equal(ch.lastResult,undefined,'dispatch must not mutate its input snapshot');
   }
-  if(mode==='edited')assert.equal(ui.channels[0].auth.token,'user-edited');
+  if(mode==='edited')assert.equal(ui.channels[0].enabled,false);
 }
 console.log('PASS Actions pending stays local, respects intervening edits and reports rejected dispatches as failures');
 

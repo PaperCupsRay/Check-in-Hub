@@ -467,7 +467,7 @@
     .settings-appearance label { color: var(--text); font-size: .95rem; font-weight: 650; margin: 0; }
     .settings-appearance .hint { margin: 4px 0 0; }
     .modal-head, .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
-    .modal-head h2, .drawer-head h2 { margin: 0; font-size: clamp(1.12rem, 4vw, 1.4rem); }
+    .modal-head h2, .drawer-head h2 { min-width: 0; margin: 0; font-size: clamp(1.12rem, 4vw, 1.4rem); overflow-wrap: anywhere; }
     .modal-head .icon, .drawer-head .icon { flex: none; }
     .subpanel .hint, .modal-card .hint { overflow-wrap: anywhere; }
     @media (max-width: 380px) { .settings-appearance { grid-template-columns: minmax(0, 1fr); } }
@@ -733,7 +733,7 @@
         <button id="btnCancelModal" class="ghost" type="button">取消</button>
       </div>
       <div class="hint">
-        渠道默认自动同步到 Worker <code>CHECKIN_KV</code>（保存/签到/导入等变更会写入远端；打开面板优先从 KV 加载）。浏览器 <code>localStorage</code> 仅作离线缓存。<span id="kvHint"></span><br />
+        测试只查询当前表单，不保存；保存后的同步状态可在渠道列表查看。<br />
         展开渠道卡片后点击站点地址可打开对应站点。NewAPI OAuth 站通常无账密登录，需自行维护 Cookie / Token。
       </div>
     </section>
@@ -860,7 +860,7 @@
           </dl>
         </div>
       </div>
-      <div class="hero-actions">
+      <div class="hero-actions" id="channelActions" inert>
         <button id="btnRunAll" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg>全部签到</button>
         <button id="btnAddChannel" class="secondary" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新增渠道</button>
       </div>
@@ -887,7 +887,7 @@
         <div class="toolbar-actions">
           <div class="badge" id="adapterBadge">加载适配器中…</div>
           <button id="btnExport" class="secondary" type="button">导出 JSON</button>
-          <button id="btnImport" class="secondary" type="button">导入 JSON</button>
+          <button id="btnImport" class="secondary" type="button" disabled>导入 JSON</button>
           <button id="btnLogout" class="ghost" type="button" hidden>退出登录</button>
         </div>
       </section>
@@ -971,7 +971,12 @@
           </div>
         </div>
       </div>
-      <div class="list" id="channelList"><div class="empty">还没有渠道，点击「新增渠道」。</div></div>
+      <div class="toolbar-actions">
+        <p class="hint" id="kvHint" role="status">正在读取渠道配置…</p>
+        <button id="btnRetryKv" class="secondary" type="button" hidden>重试连接</button>
+        <button id="btnDiscardKv" class="ghost" type="button" hidden>放弃本地未同步修改</button>
+      </div>
+      <div class="list" id="channelList" inert><div class="empty">还没有渠道，点击「新增渠道」。</div></div>
     </section>
   </div>
 
@@ -980,13 +985,14 @@
     const STORAGE_KEY = "checkin_hub_channels_v1";
     const SESSION_KEY = "checkin_hub_session_token";
     let adapters = [];
-    let channels = loadChannelsLocal();
+    const channelCache = loadChannelsLocal();
+    let channels = channelCache.channels;
     let authState = { authRequired: false, authenticated: true, token: localStorage.getItem(SESSION_KEY) || "" };
     let filterType = "";
     let sortBy = "updated";
-    let kvState = { bound: false, ready: false, channelCount: null, lastRun: null, syncing: false };
-    let kvPersistTimer = null;
-    let kvHydrated = false;
+    const kvState = { bound: false, ready: false, channelCount: null, lastRun: null, loading: false, syncing: false, loadFailed: false, syncFailed: false };
+    let kvPersistTimer = null, kvPersistFlight = null, kvEditRevision = 0;
+    let kvDirty = channelCache.pending, kvRecovered = kvDirty;
     // 抽奖弹窗的运行态（见 openLotteryModal）：一次只开一个弹窗，
     // running 用来挡住「抽到一半又点一次开始」，stop 是「停止」按钮的旗标。
     const lotteryState = { channelId: null, running: false, stop: false, done: 0, total: 0, maxDraws: 0, costType: "", costAmount: null };
@@ -1001,31 +1007,34 @@
     const logEl = $("log");
 
     function loadChannelsLocal() {
-      try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]"); }
-      catch { return []; }
+      try {
+        const cache = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+        if (Array.isArray(cache)) return { channels: cache, pending: false };
+        if (Array.isArray(cache?.channels)) return { channels: cache.channels, pending: cache.pending === true };
+      } catch { /* invalid or unavailable cache */ }
+      return { channels: [], pending: false };
     }
     function writeChannelsLocal() {
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(channels)); } catch { /* quota */ }
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(kvDirty ? { channels, pending: true } : channels)); } catch { /* quota */ }
     }
     function updateKvHint() {
-      const el = $("kvHint");
-      if (!el) return;
-      if (!kvState.ready) {
-        el.textContent = " KV：检测中…";
-        return;
-      }
-      if (!kvState.bound) {
-        el.textContent = " KV：未绑定（请检查 wrangler.toml）。";
-        return;
-      }
-      const n = kvState.channelCount;
+      $("channelActions").inert = $("channelList").inert = $("btnImport").disabled = !kvState.ready;
+      const retry = $("btnRetryKv");
+      retry.hidden = kvState.loading || kvState.syncing || !(kvState.loadFailed || kvState.syncFailed || kvRecovered && kvState.bound);
+      retry.textContent = kvState.loadFailed ? "重试连接" : "重试同步";
+      $("btnDiscardKv").hidden = !kvRecovered || !kvState.ready || !kvState.bound || kvState.syncing;
       const last = kvState.lastRun?.at ? ` · 上次定时 ${kvState.lastRun.at}` : "";
-      const sync = kvState.syncing ? " · 同步中…" : "";
-      el.textContent = ` KV：已就绪 · 远端 ${n == null ? "?" : n} 条${last}${sync}`;
+      $("kvHint").textContent = kvState.loadFailed ? "远端读取失败，渠道暂不可编辑，请重试连接。"
+        : !kvState.ready ? "正在读取渠道配置…"
+        : !kvState.bound ? "KV 未绑定，修改仅保存在当前浏览器。"
+        : kvState.syncing ? "正在同步到远端…"
+        : kvRecovered ? "已恢复上次未同步的修改。可导出备份、确认覆盖远端，或放弃这些修改。"
+        : kvState.syncFailed ? "远端同步失败，修改保留在当前浏览器，请重试同步。"
+        : kvDirty ? "修改已保存在当前浏览器，等待同步…"
+        : `KV 已同步 · 远端 ${kvState.channelCount ?? "?"} 条${last}`;
     }
     function scheduleKvPersist(immediate = false) {
-      if (!kvState.bound) return;
-      if (kvPersistTimer) clearTimeout(kvPersistTimer);
+      clearTimeout(kvPersistTimer);
       const run = () => { persistChannelsToKv().catch(() => {}); };
       if (immediate) run();
       else kvPersistTimer = setTimeout(run, 450);
@@ -1052,74 +1061,91 @@
       }
       return data;
     }
-    async function hydrateChannelsFromKv() {
+    async function hydrateChannelsFromKv(discardPending = false) {
+      if (kvState.loading) return false;
+      kvState.ready = false;
+      kvState.loading = true;
+      kvState.loadFailed = false;
+      updateKvHint();
       try {
         const status = await apiRequest("/api/kv/status");
-        kvState.bound = !!status.kvBound;
-        kvState.channelCount = status.channelCount;
-        kvState.lastRun = status.lastRun || null;
-        kvState.ready = true;
-        updateKvHint();
+        if (typeof status.kvBound !== "boolean") throw new Error("无效的 KV 状态");
+        kvState.bound = status.kvBound;
         if (!kvState.bound) {
-          log("CHECKIN_KV 未绑定，仅使用 localStorage", "err");
+          kvState.ready = true;
           return false;
         }
         const data = await apiRequest("/api/kv/channels");
-        const remote = Array.isArray(data.channels) ? data.channels : [];
+        if (!Array.isArray(data.channels)) throw new Error("无效的远端渠道列表");
+        const remote = data.channels;
         kvState.channelCount = remote.length;
-        kvState.lastRun = data.lastRun || kvState.lastRun;
-        if (remote.length > 0) {
+        kvState.lastRun = data.lastRun || status.lastRun || null;
+        if (discardPending || !kvDirty && (remote.length > 0 || !channels.length)) {
           channels = remote;
+          kvDirty = kvRecovered = kvState.syncFailed = false;
           writeChannelsLocal();
           renderList();
-          log(`已从 KV 加载 ${remote.length} 个渠道`, "ok");
-        } else if (channels.length > 0) {
-          // 远端空、本地有 → 自动迁移一次
-          log(`KV 为空，正在上传本地 ${channels.length} 个渠道…`, "info");
-          await persistChannelsToKv();
-        } else {
-          log("KV 与本地均无渠道", "info");
+        } else if (!kvDirty) {
+          // Keep the existing migration path when KV is empty and legacy cache has channels.
+          kvDirty = true;
+          kvEditRevision++;
+          writeChannelsLocal();
         }
-        kvHydrated = true;
-        updateKvHint();
+        kvState.ready = true;
+        if (kvDirty && !kvRecovered) scheduleKvPersist(true);
         return true;
       } catch (e) {
-        kvState.ready = true;
-        updateKvHint();
-        log("KV 加载失败，使用本地缓存: " + (e.message || e), "err");
+        kvState.loadFailed = true;
+        log("读取远端渠道失败，未覆盖本地缓存", "err");
         return false;
+      } finally {
+        kvState.loading = false;
+        updateKvHint();
       }
     }
     async function persistChannelsToKv() {
-      if (!kvState.bound) return;
-      if (kvState.syncing) {
-        scheduleKvPersist(false);
-        return;
-      }
-      kvState.syncing = true;
-      updateKvHint();
-      try {
-        const data = await apiRequest("/api/kv/channels", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ channels }),
-        });
-        kvState.channelCount = data.count ?? channels.length;
-      } catch (e) {
-        log("自动同步 KV 失败: " + (e.message || e), "err");
-        throw e;
-      } finally {
-        kvState.syncing = false;
-        updateKvHint();
+      if (!kvState.ready || !kvState.bound) throw new Error("远端渠道不可用，请先连接 KV");
+      if (kvRecovered) throw new Error("请先处理恢复的本地未同步修改");
+      clearTimeout(kvPersistTimer);
+      while (kvDirty) {
+        if (!kvPersistFlight) {
+          const revision = kvEditRevision;
+          kvState.syncing = true;
+          updateKvHint();
+          kvPersistFlight = apiRequest("/api/kv/channels", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ channels }),
+          }).then(data => {
+            if (data.ok !== true) throw new Error("远端未确认写入");
+            kvState.channelCount = data.count ?? kvState.channelCount;
+            kvState.syncFailed = false;
+            if (revision === kvEditRevision) kvDirty = false;
+            writeChannelsLocal();
+          }).catch(error => {
+            kvState.syncFailed = true;
+            log("同步 KV 失败，未同步修改保留在本地", "err");
+            showToast("远端同步失败", "修改已保留，请在渠道列表重试同步。", "err", 5200);
+            throw error;
+          }).finally(() => {
+            kvPersistFlight = null;
+            kvState.syncing = false;
+            updateKvHint();
+          });
+        }
+        await kvPersistFlight;
       }
     }
     function saveChannels(opts = {}) {
       const { skipKv = false, immediateKv = false } = opts;
+      if (!skipKv && kvState.ready && kvState.bound) {
+        kvDirty = true;
+        kvEditRevision++;
+      }
       writeChannelsLocal();
       renderList();
-      if (!skipKv && kvHydrated && kvState.bound) {
-        scheduleKvPersist(immediateKv);
-      }
+      updateKvHint();
+      if (!skipKv && kvState.ready && kvState.bound && !kvRecovered) scheduleKvPersist(immediateKv);
     }
 
     function uid() {
@@ -1292,6 +1318,19 @@
       $("logBackdrop").classList.remove("show");
       $("logDrawer").classList.remove("show");
       restoreOverlayFocus(opener, $("btnOpenLog"));
+    }
+
+    function channelResultText(value, channel, data, original) {
+      const secrets = [...collectSecrets([channel?.auth, original?.auth, data]), ...collectSecrets(data?.tokens, { allValues: true })].sort((a, b) => b.length - a.length);
+      return redactText(value, { secrets, replacement: "[已隐藏]", assignments: true })
+        .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[已隐藏]@");
+    }
+    function channelResultData(data, channel, original) {
+      if (!data) return null;
+      const user = data.user;
+      return redactValue({ message: data.message || data.error, result: data.result, status: data.status,
+        user: user && { balance: user.balance, quota: user.quota, usedQuota: user.usedQuota },
+      }, text => channelResultText(text, channel, data, original));
     }
 
     function escapeHtml(s) {
@@ -1711,6 +1750,7 @@
       const rs = $("runnerSel");
       if (rs) rs.value = "worker";
       const tsk = $("tsSiteKey");
+      if ($("rcCheck")) $("rcCheck").checked = false;
       if (tsk) tsk.value = "";
       if ($("channelEnabled")) $("channelEnabled").checked = true;
       renderFields();
@@ -2125,9 +2165,9 @@
         const enabled = isChannelEnabled(ch);
         const quotaText = formatQuotaLine(ch.type, ch.quotaInfo);
         let tag = `<span class="tag compact">未运行</span>`;
-        const resultText = String(last?.summary || last?.short || "").trim();
+        const resultText = channelResultText(last?.summary || last?.short, ch, last?.data).trim();
         if (last) {
-          const rawShort = String(last.short || "").trim();
+          const rawShort = channelResultText(last.short, ch, last.data).trim();
           const short =
             rawShort &&
             rawShort !== resultText &&
@@ -2291,8 +2331,9 @@
       }
       const verb = "签到";
       log(`${ch.name} → 触发 GitHub Actions（${runner}）${verb} ...`, "info");
-      showToast(`${ch.name}：Actions ${verb}已触发`, "结果约 1-2 分钟后回传", "info", 4000);
       try {
+        await persistChannelsToKv();
+        if (!channels.includes(ch)) throw new Error("渠道已变更，请重新发起签到");
         const res = await fetch("/api/gh/dispatch", {
           method: "POST",
           headers: authHeaders({ "Content-Type": "application/json" }),
@@ -2305,6 +2346,7 @@
           throw new Error(data.error || "需要访问密码");
         }
         if (!data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        showToast(`${ch.name}：Actions ${verb}已触发`, "等待结果回传", "info", 4000);
         log(`${ch.name}：Actions 已触发。${data.message || ""}`, "ok");
         const idx = channels.indexOf(ch);
         if (idx < 0) {
@@ -2585,7 +2627,7 @@
           log(`${ch.name}：渠道已变更，忽略旧请求的写回结果`, "info");
           return { ...data, ignored: true };
         }
-        const summary = buildSummary(action, data, ch.type);
+        const summary = channelResultText(buildSummary(action, data, ch.type), ch, data, original);
         const short = (() => {
           const r = data.result || {};
           const perUnit = pickQuotaPerUnit(data.user?.raw || data.raw?.data || data.raw, data.user, ch.type);
@@ -2619,10 +2661,10 @@
           pending: !!data.pending,
           attempts: data.attempts ?? null, maxAttempts: data.maxAttempts ?? null,
           action,
-          short: data.pending ? "待确认" : short,
+          short: data.pending ? "待确认" : channelResultText(short, ch, data, original),
           summary: `${actionLabel(action)}：${summary}`,
           at: Date.now(),
-          data,
+          data: channelResultData(data, ch, original),
           ...(data.diagnostic ? { diagnostic: data.diagnostic } : {}),
         });
         channels[idx] = ch;
@@ -2633,21 +2675,6 @@
           summary,
           data.pending ? "info" : data.ok ? "ok" : "err"
         );
-        if (data.raw || data.user || data.result || data.status) {
-          log(JSON.stringify({
-            message: data.message,
-            result: data.result,
-            status: data.status,
-            user: data.user && {
-              id: data.user.id,
-              username: data.user.username || data.user.displayName || data.user.email,
-              balance: data.user.balance,
-              quota: data.user.quota,
-              usedQuota: data.user.usedQuota,
-            },
-          }, null, 2), data.ok ? "info" : "err");
-        }
-        console.log(ch.name, action, data);
         return data;
       } catch (e) {
         const idx = channels.indexOf(original);
@@ -2657,15 +2684,15 @@
           ch = mergeTokens(ch, e.data.tokens);
         }
         const detail = e.data ? buildSummary(action, e.data, ch.type) : (e.message || String(e));
-        const msg = detail || e.message || String(e);
+        const msg = channelResultText(detail || e.message || String(e), ch, e.data, original);
         if (idx >= 0) {
           channels[idx] = checkinStateHelpers.withLastResult(ch, {
             ok: false,
             action,
-            short: (e.message || "失败").slice(0, 40),
+            short: msg.slice(0, 40),
             summary: `${actionLabel(action)}：${msg}`,
             at: Date.now(),
-            data: e.data || null,
+            data: channelResultData(e.data, ch, original),
             ...(e.data?.diagnostic ? { diagnostic: e.data.diagnostic } : {}),
           });
           saveChannels();
@@ -2729,6 +2756,7 @@
       $("btnLotteryStart").disabled = running;
       $("btnLotteryStart").textContent = running ? "抽奖中…" : "开始抽奖";
       $("btnLotteryStop").hidden = !running;
+      $("btnLotteryStop").disabled = !running;
       $("btnLotteryRefresh").disabled = running;
       $("lotteryCount").disabled = running;
     }
@@ -3038,6 +3066,20 @@
       settingsDialog.showModal();
     });
     settingsDialog.addEventListener("close", () => { document.body.append($("toastStack")); });
+    $("btnRetryKv").addEventListener("click", async () => {
+      if (kvState.loadFailed) {
+        await hydrateChannelsFromKv();
+        return;
+      }
+      const recovered = kvRecovered;
+      if (recovered && !confirm("将用当前浏览器的渠道列表覆盖远端列表，可能替换其他设备上的新配置。确定同步？")) return;
+      kvRecovered = false;
+      try { await persistChannelsToKv(); }
+      catch { kvRecovered = recovered; updateKvHint(); }
+    });
+    $("btnDiscardKv").addEventListener("click", () => {
+      if (confirm("确定放弃本地未同步修改并重新加载远端渠道？")) hydrateChannelsFromKv(true);
+    });
     document.addEventListener("keydown", (ev) => {
       if (trapAuthGateTab(ev)) return;
       if (ev.key === "Tab" && trapOverlayTab(ev)) return;
@@ -3096,19 +3138,20 @@
           "warn"
         );
       }
-      // 临时跑当前表单，不强制写入列表
-      const tempId = ch.id || uid();
-      ch.id = tempId;
-      const prevIdx = channels.findIndex((c) => c.id === tempId);
-      if (prevIdx >= 0) channels[prevIdx] = mergeChannelEdit(channels[prevIdx], ch);
-      else channels.unshift(ch);
-      saveChannels();
+      const saved = channels.find(channel => channel.id === ch.id);
+      const draft = saved || channelCopyDraft ? mergeChannelEdit(saved || channelCopyDraft, ch) : ch;
       $("btnTestForm").disabled = true;
       try {
-        log(`测试表单渠道：${ch.name} (${ch.baseUrl})`, "info");
-        await runChannel(tempId, "me");
+        const data = await api("me", draft, { draft: true });
+        const level = data.pending ? "info" : data.ok ? "ok" : "err";
+        const title = data.pending ? "表单测试待确认" : data.ok ? "表单测试通过" : "表单测试失败";
+        const summary = channelResultText(buildSummary("me", data, draft.type), draft, data, saved);
+        log(`${draft.name}：${title} · ${summary}`, level);
+        showToast(title, summary, level);
       } catch (e) {
-        /* runChannel already logged */
+        const message = channelResultText(e.message, draft, e.data, saved);
+        log(`${draft.name}：表单测试失败 · ${message}`, "err");
+        showToast("表单测试失败", message, "err");
       } finally {
         $("btnTestForm").disabled = false;
       }
@@ -3194,10 +3237,11 @@
       }
       if (act === "log") {
         const ch = channels.find((c) => c.id === id);
-        if (ch?.lastResult?.data) {
-          log(`${ch.name} 最近结果：\n${JSON.stringify(ch.lastResult.data, null, 2)}`, ch.lastResult.ok ? "info" : "err");
-        } else if (ch?.lastResult?.summary) {
-          log(`${ch.name} 最近结果：\n${ch.lastResult.summary}`, ch.lastResult.ok ? "info" : "err");
+        if (ch?.lastResult) {
+          const last = ch.lastResult;
+          const text = channelResultText(last.summary || last.short, ch, last.data);
+          const details = last.data ? JSON.stringify(channelResultData(last.data, ch), null, 2) : "";
+          log(`${ch.name} 最近结果：\n${[text, details].filter(Boolean).join("\n") || "无详情"}`, last.pending ? "info" : last.ok ? "info" : "err");
         } else if (ch) {
           log(`${ch.name} 暂无运行结果`, "info");
         }
@@ -3217,6 +3261,7 @@
       }
       if (act === "me") btn.textContent = "查询中…";
       try { await runChannel(id, act); }
+      catch { /* The result was already reported without exposing the response. */ }
       finally {
         btn.disabled = false;
         if (act === "me") btn.textContent = "余额";
@@ -3281,17 +3326,13 @@
         const results = await Promise.allSettled(
           targets.map((ch) => runChannel(ch.id, "checkin"))
         );
-        const ok = results.filter((r) => r.status === "fulfilled" && r.value?.ok !== false).length;
-        const fail = results.length - ok;
-        log(
-          `全部签到完成（并发）：成功 ${ok} · 失败 ${fail}${skipped ? ` · 跳过 ${skipped}` : ""}`,
-          fail ? "err" : "ok"
-        );
-        showToast(
-          "全部签到完成",
-          `并发 ${targets.length} · 成功 ${ok} · 失败 ${fail}${skipped ? ` · 跳过 ${skipped}` : ""}`,
-          fail ? "warn" : "ok"
-        );
+        const pending = results.filter(r => r.status === "fulfilled" && r.value?.pending).length;
+        const ok = results.filter(r => r.status === "fulfilled" && !r.value?.pending && r.value?.ok === true).length;
+        const fail = results.length - ok - pending;
+        const summary = `成功 ${ok} · 待确认 ${pending} · 失败 ${fail}${skipped ? ` · 跳过 ${skipped}` : ""}`;
+        const title = pending ? "全部签到请求已提交" : "全部签到完成";
+        log(`${title}：${summary}`, fail ? "err" : pending ? "info" : "ok");
+        showToast(title, summary, fail ? "warn" : pending ? "info" : "ok");
       } finally {
         $("btnRunAll").disabled = false;
       }

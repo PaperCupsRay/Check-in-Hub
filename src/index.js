@@ -71,6 +71,9 @@ const appUiHtml = uiHtml.replaceAll("__CHECKIN_HUB_VERSION__", appVersion)
     const checkinFailureHint = (${checkinFailureHint.toString()});
     const turnstileNotice = (${turnstileNotice.toString()});
     const normalizeCookieValue = (${normalizeCookie.toString()});
+    const collectSecrets = (${collectSecrets.toString()});
+    const redactText = (${redactText.toString()});
+    const redactValue = (${redactValue.toString()});
   `);
 
 export const SCHEDULED_CHANNEL_FETCH_BUDGET = 32;
@@ -424,6 +427,7 @@ async function handleCheckin(request, env) {
     getAdapter(channel.type);
     // lizi 拒绝 Worker 出口（公开配置也返回 403）。只下发已保存账号的只读诊断任务。
     if (action === "me" && channel.type === "sub2api" && isLizi(channel) && ghFallbackAvailable(env) && kvBound(env)) {
+      if (body.draft === true) return json({ ok: false, message: "此渠道不能测试未保存的配置，请先保存并从渠道卡片查询余额" }, 422);
       const matches = (await getChannels(env)).filter(item => item.name === channel.name);
       const saved = matches[0];
       if (matches.length !== 1 || saved.enabled === false || !sameChannel(saved, channel) ||

@@ -93,9 +93,12 @@ test("lizi 余额只分发单账号只读任务，回传保留签到结论且不
     }
     return Response.json({ ok: true, user: { balance: 12.5, email: "private@example.com" } });
   };
-  const start = async ch => (await call(env, "/api/checkin", { login: true, method: "POST", body: { action: "me", channel: ch } })).json();
+  const start = async (ch, draft = false) => (await call(env, "/api/checkin", { login: true, method: "POST", body: { action: "me", channel: ch, draft } })).json();
   const report = async result => (await call(env, "/api/gh/result", { method: "POST", body: { secret: env.CRON_SECRET, results: [result] } })).json();
   assert.equal((await start({ ...channel, auth: {} })).ok, false);
+  const draft = await start(channel, true);
+  assert.equal(draft.ok, false);
+  assert.match(draft.message, /从渠道卡片/);
   assert.equal(requests.length, 0);
   const task = await start(channel);
   assert.equal(task.pending, true);
