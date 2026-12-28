@@ -102,10 +102,40 @@ test("closing the editor and changing auth gate state conceal their sensitive fi
   for (const id of ["channelModal", "modalBackdrop", "authGate", "appRoot", "btnLogout", "authError"]) nodes[id] = {
     style: {}, classList: { add() {}, remove() {} }, querySelectorAll: () => [],
   };
+  nodes.settingsDialog = { close: () => events.push("settings closed") };
   const doc = {};
   const context = vm.createContext({ $: id => nodes[id], concealSecrets: root => events.push(root), document: doc, authState: { authRequired: true } });
   vm.runInContext(source("closeChannelModal") + source("showGate") + '\ncloseChannelModal();showGate(true);showGate(false);', context);
-  assert.deepEqual(events, [nodes.channelModal, doc, nodes.authGate]);
+  assert.deepEqual(events, [nodes.channelModal, doc, "settings closed", nodes.authGate]);
+  assert.equal(nodes.appRoot.inert, false);
+});
+
+test("dashboard counts only today's enabled check-ins and keeps pending distinct from failure", () => {
+  const now = Date.parse("2026-12-10T16:20:00Z");
+  const today = Date.parse("2026-12-10T16:00:00Z"), yesterday = today - 1;
+  const result = (at, ok, more = {}) => ({ at, ok, action: "checkin", ...more });
+  const channels = [
+    { lastCheckinResult: result(today, true), lastResult: { at: now, ok: false, action: "me" } },
+    { lastCheckinAttempt: result(today, false), lastResult: { at: now, ok: true, action: "login" } },
+    { lastResult: result(now, false, { pending: true }), lastCheckinAttempt: result(today, false) },
+    { lastCheckinResult: result(yesterday, true) },
+    { enabled: false, lastCheckinResult: result(today, true) },
+  ];
+  const nodes = {};
+  const context = vm.createContext({ channels, now, checkinStateHelpers: createCheckinStateHelpers(),
+    $: id => nodes[id] ??= { setAttribute(key, value) { this[key] = value; } } });
+  const states = vm.runInContext(["isChannelEnabled", "todayCheckinState", "renderCheckinSummary"].map(source).join("\n") +
+    "\nconst states = channels.map(ch => todayCheckinState(ch, now)); renderCheckinSummary(states); states.map(([state]) => state);", context);
+  assert.deepEqual(Array.from(states), ["ok", "fail", "pending", "todo", "off"]);
+  assert.equal(nodes.checkinOk.textContent, 1);
+  assert.equal(nodes.checkinFail.textContent, 1);
+  assert.equal(nodes.checkinTodo.textContent, 2);
+  assert.equal(nodes.checkinRate.textContent, "25%");
+  assert.equal(nodes.checkinRing["stroke-dasharray"], "25 100");
+  assert.match(nodes.checkinTotal.textContent, /已启用 4 个渠道 · 1 个待确认/);
+  channels.length = 0;
+  vm.runInContext("renderCheckinSummary([])", context);
+  assert.equal(nodes.checkinRate.textContent, "—");
 });
 
 test("recently updated is the default and sorts edits independently of recent execution", () => {

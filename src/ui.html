@@ -6,40 +6,45 @@
   <title>Check-in Hub · 多渠道自动签到</title>
   <style>
     :root {
-      --bg: #0b1220;
-      --panel: #121a2b;
-      --panel2: #182338;
-      --border: #2a3854;
-      --text: #e8eefc;
-      --muted: #93a4c7;
-      --accent: #5b8cff;
-      --accent2: #22c55e;
-      --danger: #f87171;
-      --warn: #fbbf24;
-      --shadow: 0 10px 40px rgba(0,0,0,.35);
-      --radius: 16px;
+      color-scheme: dark;
+      --bg: #0b101a;
+      --panel: #151e2c;
+      --panel2: #19263a;
+      --border: #2a3a50;
+      --text: #f1f5ff;
+      --muted: #adbed6;
+      --accent: #9bc4ff;
+      --primary: #3065cf;
+      --accent2: #70e6c6;
+      --danger: #ffa5a0;
+      --warn: #ffd28b;
+      --shadow: 0 12px 36px #02050a55;
+      --rim: inset 0 1px 0 #e4f4ff25;
+      --radius: 20px;
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
     }
     * { box-sizing: border-box; }
     body {
-      margin: 0;
-      font-family: var(--sans);
-      color: var(--text);
-      background:
-        radial-gradient(1200px 600px at 10% -10%, #1d4ed833, transparent 60%),
-        radial-gradient(900px 500px at 100% 0%, #0ea5e933, transparent 55%),
-        var(--bg);
-      min-height: 100vh;
+      margin: 0; font-family: var(--sans); color: var(--text); min-height: 100vh;
+      background: radial-gradient(ellipse 800px 430px at 100% 40px, #22467677, transparent),
+        radial-gradient(ellipse 600px 360px at 0 0, #193c7e66, transparent), var(--bg);
     }
-    .wrap { max-width: 1280px; margin: 0 auto; padding: 28px 18px 60px; }
-    header {
-      display: flex; flex-wrap: wrap; gap: 12px;
-      align-items: flex-end; justify-content: space-between;
-      margin-bottom: 18px;
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .wrap { max-width: 1280px; margin: 0 auto; padding: 24px clamp(14px, 3vw, 32px) 56px; }
+    .app-header, .brand { display: flex; align-items: center; gap: 10px; }
+    .app-header { justify-content: space-between; margin-bottom: 20px; }
+    .brand { min-width: 0; }
+    .brand-mark { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 12px; background: linear-gradient(145deg, #6bc6ff, #367af1 55%, #2e48b8); box-shadow: var(--rim), 0 4px 14px #112b6566; }
+    h1 { margin: 0; font-size: clamp(1.05rem, 4.8vw, 1.45rem); letter-spacing: -.025em; }
+    .brand .badge { padding: 2px 7px; font-size: .73rem; margin-top: 3px; }
+    .glass { background: #22334b; border: 1px solid #9bc4ff30; box-shadow: var(--rim); }
+    @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+      .glass { background: #26395295; -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
     }
-    h1 { margin: 0; font-size: 1.65rem; letter-spacing: .2px; }
-    .sub { color: var(--muted); margin-top: 6px; font-size: .95rem; line-height: 1.5; }
+    .app-header .header-actions { flex: none; flex-wrap: nowrap; gap: 1px; border-radius: 999px; padding: 0 2px; }
+    .app-header .header-actions button { color: var(--text); background: transparent; }
+    .app-header .header-actions button:hover { background: #dceafa18; }
     .badge {
       display: inline-flex; align-items: center; gap: 6px;
       padding: 6px 10px; border-radius: 999px;
@@ -67,9 +72,8 @@
       border-radius: 10px;
       padding: 10px 12px;
       font: inherit;
-      outline: none;
     }
-    input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #5b8cff33; }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px #9bc4ff55; }
     textarea { min-height: 88px; resize: vertical; font-family: var(--mono); font-size: .85rem; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     @media (max-width: 640px) { .row { grid-template-columns: 1fr; } }
@@ -79,18 +83,18 @@
     .btns { margin-top: 14px; }
     button, .btn {
       appearance: none; border: 0; cursor: pointer;
-      border-radius: 10px; padding: 10px 14px;
+      border-radius: 12px; padding: 10px 14px; min-height: 44px;
       font: inherit; font-weight: 600;
-      background: var(--accent); color: white;
-      transition: transform .05s ease, opacity .15s ease, background .15s ease;
+      background: var(--primary); color: white;
+      transition: transform .12s ease, opacity .15s ease, background-color .15s ease;
     }
-    button:hover { opacity: .92; }
-    button:active { transform: translateY(1px); }
-    button.secondary { background: #334155; }
-    button.success { background: var(--accent2); color: #052e16; }
+    button:hover:not(:disabled) { filter: brightness(1.07); }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button.secondary { background: #293b54; }
+    button.success { background: var(--accent2); color: #052e26; }
     button.danger { background: #7f1d1d; color: #fecaca; }
     button.ghost { background: transparent; border: 1px solid var(--border); color: var(--muted); }
-    button.icon { width: 36px; height: 36px; padding: 0; display: inline-grid; place-items: center; border-radius: 999px; }
+    button.icon { width: 44px; height: 44px; padding: 0; display: inline-grid; place-items: center; border-radius: 999px; }
     button:disabled { opacity: .5; cursor: not-allowed; }
     .secret-field { position: relative; min-width: 0; }
     .secret-field input { min-height: 46px; padding-right: 72px; }
@@ -104,29 +108,40 @@
     button.secret-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .hint { color: var(--muted); font-size: .8rem; margin-top: 8px; line-height: 1.45; }
     .hero {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 16px;
-      align-items: center;
-      margin-bottom: 14px;
-      overflow: hidden;
-      position: relative;
+      display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px;
+      padding: clamp(16px, 3vw, 24px);
+      background: radial-gradient(ellipse at 8% 0, #26699159, transparent 63%), linear-gradient(125deg, #1b2b44, #162136);
+      box-shadow: var(--rim), var(--shadow);
     }
-    .hero::after {
-      content: "";
-      position: absolute; inset: auto -80px -120px auto;
-      width: 280px; height: 280px; border-radius: 999px;
-      background: #22c55e22; filter: blur(12px); pointer-events: none;
+    .hero-info { display: flex; align-items: center; gap: clamp(13px, 4vw, 24px); min-width: 0; }
+    .hero-ring { position: relative; flex: none; display: grid; place-items: center; width: 78px; aspect-ratio: 1; font-variant-numeric: tabular-nums; }
+    .hero-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
+    .hero-ring strong { font-size: 1.18rem; }
+    .hero-stats { flex: 1; min-width: 0; }
+    .hero h2 { justify-content: flex-start; gap: 7px; flex-wrap: wrap; }
+    .hero h2 small { font-size: .72rem; color: var(--muted); font-weight: 500; }
+    .hero-stats p { margin: 3px 0 0; color: var(--muted); font-size: .78rem; }
+    .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); max-width: 300px; gap: 8px; margin: 9px 0 0; }
+    .stats-grid div + div { border-left: 1px solid #d3e4ff22; padding-left: 10px; }
+    .stats-grid dt { font-size: .75rem; color: var(--muted); }
+    .stats-grid dd { margin: 0 0 2px; font-size: 1.25rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .stats-grid div { display: flex; flex-direction: column-reverse; }
+    .hero-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; box-shadow: var(--rim); }
+    .stat-ok { color: var(--accent2); } .stat-fail { color: var(--danger); } .stat-todo { color: var(--warn); }
+    @media (max-width: 640px) {
+      .wrap { padding-top: 16px; }
+      .app-header { margin-bottom: 14px; }
+      .hero { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+      .hero-actions button { flex: 1; padding-inline: 8px; }
     }
-    .hero h2 { justify-content: flex-start; margin-bottom: 4px; }
-    @media (max-width: 860px) { .hero { grid-template-columns: 1fr; } }
-    .channel-panel { margin-top: 14px; }
+    .channel-panel { margin-top: 18px; }
     .proxy-panel { margin-top: 14px; }
     .proxy-panel > summary {
       display: flex; align-items: center; gap: 8px;
       cursor: pointer; list-style: none; user-select: none;
     }
     .proxy-panel > summary::-webkit-details-marker { display: none; }
+    .proxy-panel > summary { min-height: 44px; }
     .proxy-panel > summary::before {
       content: ""; width: 0; height: 0; flex: 0 0 auto;
       border-top: 5px solid transparent; border-bottom: 5px solid transparent;
@@ -170,20 +185,33 @@
       .toolbar { grid-template-columns: 1fr; }
       .filters { grid-template-columns: 1fr; }
     }
-    .list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px; }
-    .channel {
-      min-width: 0;
-      border: 1px solid var(--border);
-      background: #0c1528;
-      border-radius: 14px;
-      padding: 14px;
-      display: flex;
-      flex-direction: column;
-      min-height: 218px;
-    }
-    .channel.is-disabled {
-      opacity: .62;
-      border-style: dashed;
+    .channel-panel .toolbar h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 1.15rem; }
+    .channel-panel .filters { padding: 7px; gap: 7px; border-radius: 15px; }
+    .channel-panel .filters label { margin: 0 0 4px 5px; }
+    .channel-panel .filters select { min-height: 44px; padding: 8px 10px; font-size: .88rem; }
+    .list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); align-items: start; gap: 10px; }
+    .channel { min-width: 0; margin: 0; border: 1px solid var(--border); background: var(--panel); border-radius: 16px; }
+    .channel.is-disabled { border-style: dashed; }
+    .channel > summary { display: flex; align-items: center; gap: 10px; min-height: 74px; padding: 10px 13px; border-radius: inherit; color: var(--text); list-style: none; }
+    .channel > summary::-webkit-details-marker { display: none; }
+    .channel > summary:hover { background: #d8e8ff0b; }
+    .channel-icon { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 12px; color: #a9ccff; background: #263958; }
+    .channel-icon.cloud { color: #9ae4ec; background: #193842; }
+    .channel-icon.forum { color: #d2baff; background: #342d4e; }
+    .channel-title { display: grid; flex: 1; min-width: 0; gap: 3px; }
+    .channel-title strong, .channel-title small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .channel-title strong { font-weight: 650; }
+    .channel-title small { color: var(--muted); font-size: .78rem; }
+    .channel > summary > svg { flex: none; color: var(--muted); transition: transform .18s ease; }
+    .channel[open] > summary > svg { transform: rotate(90deg); }
+    .channel-body { padding: 12px 13px 14px; border-top: 1px solid var(--border); }
+    .channel-body .top a { color: var(--accent); text-underline-offset: 3px; }
+    @media (max-width: 640px) {
+      .list { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+      .channel-panel .toolbar { gap: 8px; }
+      .channel-panel .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .channel-panel .filters label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      .channel-panel .filters select { text-overflow: ellipsis; }
     }
     .channel .top {
       display: flex; gap: 10px; align-items: flex-start; justify-content: space-between;
@@ -201,7 +229,7 @@
     .channel .enable-wrap label {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 6px; min-height: 44px;
       margin: 0;
       font-size: .78rem;
       color: var(--muted);
@@ -230,18 +258,7 @@
       cursor: pointer;
     }
     .check-row label { margin: 0; cursor: pointer; color: var(--text); font-size: .9rem; }
-    .channel .name { font-weight: 750; font-size: 1rem; word-break: break-word; }
-    .channel .name a {
-      color: inherit;
-      text-decoration: none;
-      border-bottom: 1px dashed transparent;
-      transition: color .15s ease, border-color .15s ease;
-    }
-    .channel .name a:hover {
-      color: #93c5fd;
-      border-bottom-color: #60a5fa88;
-    }
-    .channel .meta { color: var(--muted); font-size: .82rem; margin-top: 4px; word-break: break-all; line-height: 1.4; }
+    .channel .meta { color: var(--muted); font-size: .82rem; word-break: break-all; line-height: 1.4; }
     .channel .quota {
       margin-top: 8px; font-size: .82rem; color: #bfdbfe;
       font-family: var(--mono); line-height: 1.45;
@@ -396,6 +413,16 @@
       box-shadow: var(--shadow);
       padding: 18px;
     }
+    .modal.show .modal-card { animation: panelIn .22s cubic-bezier(.2,.8,.2,1) both; }
+    @keyframes panelIn { from { opacity: 0; transform: translateY(8px) scale(.985); } to { opacity: 1; transform: none; } }
+    .settings-dialog {
+      width: min(800px, calc(100% - 24px)); max-height: 90vh; max-height: 90dvh;
+      padding: clamp(14px, 3vw, 22px); color: var(--text); background: var(--panel);
+      border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--rim), var(--shadow);
+    }
+    .settings-dialog::backdrop { background: #040a15bf; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+    .settings-dialog .proxy-panel { box-shadow: none; }
+    .settings-dialog .toolbar { grid-template-columns: minmax(0, 1fr); }
     .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
     .modal-head h2 { margin: 0; }
 
@@ -510,6 +537,13 @@
     @keyframes toastIn {
       from { opacity: 0; transform: translateY(-10px) scale(.98); }
       to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+    }
+    @media (prefers-reduced-transparency: reduce) {
+      .glass, .toast { background: var(--panel2); backdrop-filter: none; -webkit-backdrop-filter: none; }
+      .settings-dialog::backdrop, .modal-backdrop, .drawer-backdrop { background: #040a15; backdrop-filter: none; -webkit-backdrop-filter: none; }
     }
   </style>
 </head>
@@ -694,32 +728,50 @@
   <div id="toastStack" aria-live="polite" aria-atomic="true"></div>
 
   <div class="wrap" id="appRoot">
-    <header>
-      <div>
-        <h1>Check-in Hub</h1>
-        <div class="sub">多渠道自动签到面板 · 首页总览所有渠道 · 支持筛选、排序与弹窗编辑</div>
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-mark"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="4"/><path d="M8 3v4m8-4v4m-8 7 2.5 2.5L16 11"/></svg></span>
+        <div><h1>Check-in Hub</h1><div class="badge" id="appVersion">v__CHECKIN_HUB_VERSION__</div></div>
       </div>
-      <div class="header-actions">
-        <div class="badge" id="adapterBadge">加载适配器中…</div>
-        <div class="badge" id="appVersion">v__CHECKIN_HUB_VERSION__</div>
-        <button id="btnOpenLog" class="secondary" type="button" style="padding:7px 10px;font-size:.82rem">Log</button>
-        <button id="btnLogout" class="secondary" type="button" style="display:none;padding:7px 10px;font-size:.82rem">退出登录</button>
+      <div class="header-actions glass">
+        <button id="btnOpenLog" class="icon" type="button" aria-label="运行日志" title="运行日志"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h5m4-4v5l3 2"/></svg></button>
+        <button id="btnOpenSettings" class="icon" type="button" aria-label="设置" title="设置" aria-haspopup="dialog"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg></button>
       </div>
     </header>
 
-    <section class="card hero">
-      <div>
-        <h2>渠道总览</h2>
-        <div class="sub">所有渠道卡片直接显示在首页。新增或编辑会以弹窗打开；签到、状态、登录等动作通过 Toast 给出即时反馈。</div>
+    <section class="card hero" aria-labelledby="summaryTitle">
+      <div class="hero-info">
+        <div class="hero-ring" aria-hidden="true">
+          <svg viewBox="0 0 80 80" fill="none" stroke-width="6"><circle cx="40" cy="40" r="35" stroke="#ffffff22"/><circle id="checkinRing" cx="40" cy="40" r="35" pathLength="100" stroke="var(--accent2)" stroke-linecap="round" stroke-dasharray="0 100" visibility="hidden"/></svg>
+          <strong id="checkinRate">—</strong>
+        </div>
+        <div class="hero-stats">
+          <h2 id="summaryTitle">签到总览 <small>今日 · 北京时间</small></h2>
+          <p id="checkinTotal">已启用 0 个渠道</p>
+          <dl class="stats-grid">
+            <div><dt>成功</dt><dd class="stat-ok" id="checkinOk">0</dd></div>
+            <div><dt>失败</dt><dd class="stat-fail" id="checkinFail">0</dd></div>
+            <div><dt>未完成</dt><dd class="stat-todo" id="checkinTodo">0</dd></div>
+          </dl>
+        </div>
       </div>
       <div class="hero-actions">
-        <button id="btnAddChannel" class="success" type="button">新增渠道</button>
-        <button id="btnRunAll" type="button">全部签到</button>
-        <button id="btnExport" class="secondary" type="button">导出 JSON</button>
-        <button id="btnImport" class="secondary" type="button">导入 JSON</button>
+        <button id="btnRunAll" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg>全部签到</button>
+        <button id="btnAddChannel" class="secondary" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新增渠道</button>
       </div>
     </section>
 
+    <dialog class="settings-dialog" id="settingsDialog" aria-labelledby="settingsTitle">
+      <div class="modal-head">
+        <h2 id="settingsTitle">设置</h2>
+        <form method="dialog"><button class="icon ghost" type="submit" aria-label="关闭设置" autofocus>×</button></form>
+      </div>
+      <div class="toolbar-actions">
+        <div class="badge" id="adapterBadge">加载适配器中…</div>
+        <button id="btnExport" class="secondary" type="button">导出 JSON</button>
+        <button id="btnImport" class="secondary" type="button">导入 JSON</button>
+        <button id="btnLogout" class="ghost" type="button" style="display:none">退出登录</button>
+      </div>
     <details class="card proxy-panel" id="proxyPanel">
       <summary>
         <h2>
@@ -770,19 +822,20 @@
       </div>
       <div class="hint" id="tgStatus" role="status" aria-live="polite">密钥通过 Worker secrets 配置，不在面板中展示。</div>
     </section>
+    </dialog>
 
-    <section class="card channel-panel">
+    <section class="channel-panel" aria-label="渠道列表">
       <div class="toolbar">
         <div>
           <h2>
-            <span>渠道卡片</span>
+            <span>渠道列表</span>
             <span class="badge" id="countBadge">0</span>
           </h2>
           <div class="hint" id="listHint">按筛选和排序展示渠道。</div>
         </div>
-        <div class="filters">
+        <div class="filters glass">
           <div>
-            <label>筛选类型</label>
+            <label for="filterType">筛选类型</label>
             <select id="filterType"><option value="">全部类型</option></select>
           </div>
           <div>
@@ -1060,8 +1113,10 @@
     function showGate(show, errMsg = "") {
       const gate = $("authGate");
       const root = $("appRoot");
+      root.inert = show;
       concealSecrets(show ? document : gate);
       if (show) {
+        $("settingsDialog").close();
         gate.classList.add("show");
         root.classList.add("locked");
         $("btnLogout").style.display = "none";
@@ -1757,9 +1812,49 @@
       return `<details class="result-detail"><summary>${reason ? escapeHtml(reason) + " · " : ""}异常详情</summary><pre tabindex="0" aria-label="渠道异常详情">${escapeHtml(text)}</pre></details>`;
     }
 
+    function todayCheckinState(channel, now) {
+      if (!isChannelEnabled(channel)) return ["off"];
+      const start = Date.parse(checkinStateHelpers.businessDay(now)) - 8 * 3600000;
+      const isToday = (record) => Number.isFinite(record?.at) && record.at >= start && record.at < start + 86400000;
+      const last = channel.lastResult;
+      const success = [last, channel.lastCheckinResult, channel.lastCheckinAttempt].find(record => isToday(record) && checkinStateHelpers.isSuccessfulCheckin(record));
+      if (success) return ["ok", success.at];
+      const saved = channel.lastCheckinAttempt;
+      const attempt = checkinStateHelpers.isCheckinResult(last) && isToday(last) && !(saved?.at > last.at) ? last : saved;
+      if (!isToday(attempt)) return ["todo"];
+      if (attempt.pending || attempt.degraded) return ["pending", attempt.at];
+      return attempt.ok === false ? ["fail", attempt.at] : ["todo"];
+    }
+
+    const channelStatus = { ok: ["成功", "ok"], fail: ["失败", "err"], pending: ["待确认", "warn"], todo: ["待签到", "compact"], off: ["未启用", "compact off"] };
+    const channelGlyph = {
+      api: '<rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.1M8 16.5h.1"/>',
+      cloud: '<path d="M6.5 18.5a5 5 0 0 1-.3-10 6.3 6.3 0 0 1 12 2 4.1 4.1 0 0 1-.5 8Z"/>',
+      forum: '<path d="M21 11.5a9 8.4 0 0 1-12.6 7.7L3 21l1.5-5.1A9 8.4 0 1 1 21 11.5ZM8 10h8m-8 4h5"/>',
+    };
+    const checkinTimeFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false });
+
+    function renderCheckinSummary(states) {
+      const counts = { ok: 0, fail: 0, todo: 0, pending: 0, off: 0 };
+      for (const [state] of states) counts[state]++;
+      const total = channels.length - counts.off;
+      const rate = total ? Math.round(100 * counts.ok / total) : 0;
+      $("checkinTotal").textContent = `已启用 ${total} 个渠道${counts.pending ? ` · ${counts.pending} 个待确认` : ""}`;
+      $("checkinOk").textContent = counts.ok;
+      $("checkinFail").textContent = counts.fail;
+      $("checkinTodo").textContent = counts.todo + counts.pending;
+      $("checkinRate").textContent = total ? `${rate}%` : "—";
+      $("checkinRing").setAttribute("stroke-dasharray", `${rate} 100`);
+      $("checkinRing").setAttribute("visibility", rate ? "visible" : "hidden");
+    }
+
     function renderList() {
+      const now = Date.now();
+      const states = new Map(channels.map(ch => [ch, todayCheckinState(ch, now)]));
+      renderCheckinSummary(states.values());
       const visible = getVisibleChannels();
       $("countBadge").textContent = `${visible.length} / ${channels.length}`;
+      $("listHint").hidden = !filterType && sortBy !== "failed";
       $("listHint").textContent = filterType
         ? `当前显示 ${visible.length} 个 ${adapterOf(filterType)?.name || filterType} 渠道。`
         : `当前显示全部 ${channels.length} 个渠道。`;
@@ -1776,6 +1871,7 @@
         list.innerHTML = `<div class="empty">没有符合筛选条件的渠道。</div>`;
         return;
       }
+      const expanded = new Set([...list.querySelectorAll(".channel[open]")].map(el => el.dataset.id));
       list.innerHTML = visible.map((ch) => {
         const a = adapterOf(ch.type);
         const last = ch.lastResult;
@@ -1820,20 +1916,26 @@
         }
         tag += `<span class="tag compact" title="北京时间；到点后开始调度">每日 ${escapeHtml(ch.options?.checkinTime || "08:30")}（北京）</span>`;
         const detail = resultDetail(last, resultText, ch);
-        const quotaBlock = quotaText
-          ? `<div class="quota">${escapeHtml(quotaText)}</div>`
-          : "";
+        const [state, at] = states.get(ch);
+        const [status, statusClass] = channelStatus[state];
+        const time = failedAt && state !== "fail" ? " · 最近签到失败" : at == null ? "" : ` · ${checkinTimeFormat.format(at)}`;
+        const glyph = ["forum", "nodeloc", "nodeseek", "linuxsb", "linux.sb"].includes(ch.type) ? "forum" : ["sub2api", "12zx"].includes(ch.type) ? "cloud" : "api";
         const siteUrl = String(ch.baseUrl || "").trim();
-        const nameHtml = siteUrl
-          ? `<a href="${escapeHtml(siteUrl)}" target="_blank" rel="noopener noreferrer" title="打开 ${escapeHtml(siteUrl)}">${escapeHtml(ch.name)}</a>`
-          : escapeHtml(ch.name);
+        const siteHtml = /^https?:\/\//i.test(siteUrl)
+          ? `<a href="${escapeHtml(siteUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(siteUrl)}</a>`
+          : escapeHtml(siteUrl);
         return `
-          <div class="channel${enabled ? "" : " is-disabled"}" data-id="${ch.id}">
+          <details class="channel${enabled ? "" : " is-disabled"}" data-id="${escapeHtml(ch.id)}"${expanded.has(String(ch.id)) ? " open" : ""}>
+            <summary>
+              <span class="channel-icon ${glyph}"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${channelGlyph[glyph]}</svg></span>
+              <span class="channel-title"><strong title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</strong><small>${escapeHtml(a?.name || ch.type)}${time}</small></span>
+              <span class="tag ${statusClass}" title="今日签到状态">${status}</span>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+            </summary>
+            <div class="channel-body">
             <div class="top">
               <div>
-                <div class="name">${nameHtml}</div>
-                <div class="meta">${escapeHtml(a?.name || ch.type)} · ${escapeHtml(ch.baseUrl)}</div>
-                ${quotaBlock}
+                <div class="meta">${siteHtml}</div>
                 ${usageMarkup(ch)}
                 ${keepaliveMarkup(ch)}
                 <div class="tags">${tag}</div>
@@ -1872,7 +1974,8 @@
               <button data-act="edit" class="secondary" title="编辑 / 状态 / 登录校验">编辑</button>
               <button data-act="delete" class="danger" title="删除渠道">删除</button>
             </div>
-          </div>
+            </div>
+          </details>
         `;
       }).join("");
     }
@@ -2677,6 +2780,12 @@
     $("btnOpenLog").addEventListener("click", openLogDrawer);
     $("btnCloseLog").addEventListener("click", closeLogDrawer);
     $("logBackdrop").addEventListener("click", closeLogDrawer);
+    const settingsDialog = $("settingsDialog");
+    $("btnOpenSettings").addEventListener("click", () => {
+      settingsDialog.append($("toastStack"));
+      settingsDialog.showModal();
+    });
+    settingsDialog.addEventListener("close", () => { document.body.append($("toastStack")); });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         closeChannelModal();
@@ -3346,8 +3455,17 @@
         await loadApp();
       }
     }
-    setInterval(refreshUsageTimes, 60000);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshUsageTimes(); });
+    let checkinDay = checkinStateHelpers.businessDay(Date.now());
+    function refreshDashboardTime() {
+      refreshUsageTimes();
+      const today = checkinStateHelpers.businessDay(Date.now());
+      if (today !== checkinDay) {
+        checkinDay = today;
+        renderList();
+      }
+    }
+    setInterval(refreshDashboardTime, 60000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshDashboardTime(); });
     boot();
   </script>
 </body>

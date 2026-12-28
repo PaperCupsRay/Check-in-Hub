@@ -198,7 +198,8 @@ test("HTTP response and rendered panel expose usage, escaping metadata and updat
   assert.match(elements[0].textContent, /最近调用：2 小时前/);
   assert.match(elements[0].title, /最近调用时间：.*\n同步时间：/);
   const html = await fs.readFile(new URL("../src/ui.html", import.meta.url), "utf8");
-  assert.match(html, /setInterval\(refreshUsageTimes, 60000\)/);
+  assert.match(html, /setInterval\(refreshDashboardTime, 60000\)/);
+  assert.match(html, /function refreshDashboardTime\(\) \{\s*refreshUsageTimes\(\)/);
 });
 
 test("automatic balance refresh preserves the just-fetched usage when its secondary log query fails", async () => {
