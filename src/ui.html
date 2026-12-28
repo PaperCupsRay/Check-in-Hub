@@ -650,7 +650,7 @@
       <div class="desc">此 Check-in Hub 已启用访问密码。输入密码后可管理渠道并执行签到。</div>
       <label for="accessPassword">访问密码</label>
       <div class="secret-field">
-        <input id="accessPassword" data-secret-input type="password" autocomplete="current-password" placeholder="请输入访问密码" />
+        <input id="accessPassword" data-secret-input type="password" autocomplete="current-password" aria-describedby="authError" placeholder="请输入访问密码" />
         <button class="secret-toggle" type="button" data-secret-toggle aria-controls="accessPassword" aria-label="显示/隐藏访问密码" aria-pressed="false">显示</button>
       </div>
       <div class="btns">
@@ -1315,6 +1315,34 @@
       return h;
     }
 
+    function focusAuthGate() {
+      if (typeof setTimeout !== "function") return;
+      setTimeout(() => {
+        const gate = $("authGate");
+        if (!gate?.classList?.contains?.("show")) return;
+        $("accessPassword")?.focus();
+      }, 0);
+    }
+    function trapAuthGateTab(ev) {
+      const gate = $("authGate");
+      if (!gate?.classList?.contains?.("show")) return false;
+      const focusables = overlayFocusables(gate);
+      if (!focusables.length) {
+        ev.preventDefault();
+        return true;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement;
+      if (!gate.contains(current) || (ev.shiftKey && current === first)) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && current === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+      return true;
+    }
     function showGate(show, errMsg = "") {
       const gate = $("authGate");
       const root = $("appRoot");
@@ -1322,9 +1350,15 @@
       concealSecrets(show ? document : gate);
       if (show) {
         $("settingsDialog").close();
+        if (typeof closeChannelModal === "function" && $("channelModal")?.classList?.contains?.("show")) closeChannelModal();
+        if (typeof closeLogDrawer === "function" && $("logDrawer")?.classList?.contains?.("show")) closeLogDrawer();
+        if (typeof closeLotteryModal === "function" && $("lotteryModal")?.classList?.contains?.("show")) closeLotteryModal();
+        const exchange = $("exchangeModal");
+        if (exchange?.open && typeof exchange.close === "function") exchange.close();
         gate.classList.add("show");
         root.classList.add("locked");
         $("btnLogout").hidden = true;
+        if (typeof focusAuthGate === "function") focusAuthGate();
       } else {
         gate.classList.remove("show");
         root.classList.remove("locked");
@@ -1334,9 +1368,11 @@
       if (errMsg) {
         err.textContent = errMsg;
         err.classList.add("show");
+        $("accessPassword")?.setAttribute("aria-invalid", "true");
       } else {
         err.textContent = "";
         err.classList.remove("show");
+        $("accessPassword")?.removeAttribute("aria-invalid");
       }
     }
 
@@ -3003,6 +3039,7 @@
     });
     settingsDialog.addEventListener("close", () => { document.body.append($("toastStack")); });
     document.addEventListener("keydown", (ev) => {
+      if (trapAuthGateTab(ev)) return;
       if (ev.key === "Tab" && trapOverlayTab(ev)) return;
       if (ev.key !== "Escape" || ev.defaultPrevented) return;
       const overlay = activeCustomOverlay();

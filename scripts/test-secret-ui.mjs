@@ -66,8 +66,10 @@ test("access password starts concealed, with a native labelled toggle and autoco
   assert.match(input, /autocomplete="current-password"/);
   const button = html.match(/<button\b[^>]*aria-controls="accessPassword"[^>]*>/)?.[0];
   for (const attribute of ['type="button"', 'aria-label="显示/隐藏访问密码"', 'aria-pressed="false"', "data-secret-toggle"]) assert.ok(button.includes(attribute));
+  assert.ok(input.includes('aria-describedby="authError"'));
+  assert.match(html, /function focusAuthGate\(\)/);
+  assert.match(html, /if \(trapAuthGateTab\(ev\)\) return;/);
 });
-
 test("all adapter password fields, including shared proxy credentials, get isolated controls", () => {
   for (const adapter of listAdapters()) {
     const output = render(adapter), fields = adapter.fields.filter(field => field.key !== "baseUrl");
