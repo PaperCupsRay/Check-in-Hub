@@ -132,6 +132,26 @@
       border: 1px solid var(--control-border); border-radius: 12px;
       padding: 9px 12px; font: inherit;
     }
+    /* Keep the channel picker inside the viewport without replacing native select behavior. */
+    @supports (appearance: base-select) and (position-try-fallbacks: flip-block) and selector(::picker(select)) {
+      :is(#type, #filterType), :is(#type, #filterType)::picker(select) { appearance: base-select; }
+      :is(#type, #filterType) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      :is(#type, #filterType)::picker(select) {
+        box-sizing: border-box; inline-size: anchor-size(width); min-inline-size: 0;
+        max-inline-size: calc(100dvw - 16px);
+        max-block-size: min(320px, calc((100dvh - 64px) / 2));
+        position-area: block-end span-inline-end; position-try-fallbacks: flip-block;
+        margin-block: 4px; overflow: auto; overscroll-behavior: contain;
+        padding: 4px; border: 1px solid var(--control-border); border-radius: 12px;
+        background: var(--panel); color: var(--text); box-shadow: var(--shadow);
+      }
+      :is(#type, #filterType) option {
+        min-block-size: 44px; padding: 8px; border-radius: 8px;
+        white-space: normal; overflow-wrap: anywhere; line-height: 1.35;
+      }
+      :is(#type, #filterType) option:checked { background: var(--info-bg); }
+      :is(#type, #filterType) option:is(:hover, :focus-visible) { background: var(--hover); }
+    }
     ::placeholder { color: var(--muted); opacity: 1; }
     input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; flex: none; margin: 0; accent-color: var(--primary); cursor: pointer; }
@@ -656,7 +676,11 @@
           <input id="name" placeholder="例如：林夕公益 / 100x / Free Claude" />
         </div>
         <div class="row">
-          <div class="field"><label for="type">渠道类型</label><select id="type"></select></div>
+          <div class="field">
+            <label for="type">渠道类型</label>
+            <select id="type" aria-describedby="channelTypeHint"></select>
+            <div class="hint" id="channelTypeHint"></div>
+          </div>
           <div class="field"><label for="baseUrl">站点 Base URL</label><input id="baseUrl" placeholder="https://example.com" /></div>
         </div>
       </section>
@@ -1441,11 +1465,11 @@
     }
 
     function renderTypeOptions() {
-      const sel = $("type");
-      sel.innerHTML = adapters.map((a) => `<option value="${a.id}">${a.name} — ${a.description}</option>`).join("");
+      const options = adapters.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`).join("");
+      $("type").innerHTML = options;
       const filter = $("filterType");
       const current = filter.value;
-      filter.innerHTML = `<option value="">全部类型</option>` + adapters.map((a) => `<option value="${a.id}">${a.name}</option>`).join("");
+      filter.innerHTML = `<option value="">全部类型</option>${options}`;
       filter.value = adapters.some((a) => a.id === current) ? current : "";
       filterType = filter.value;
       renderFields();
@@ -1453,6 +1477,7 @@
 
     function renderFields() {
       const a = adapterOf(currentType());
+      $("channelTypeHint").textContent = a?.description || "";
       const box = $("dynamicFields");
       if (!a) { box.innerHTML = ""; return; }
       // baseUrl already in form; skip if field is baseUrl
@@ -2979,9 +3004,9 @@
     settingsDialog.addEventListener("close", () => { document.body.append($("toastStack")); });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Tab" && trapOverlayTab(ev)) return;
-      if (ev.key !== "Escape") return;
+      if (ev.key !== "Escape" || ev.defaultPrevented) return;
       const overlay = activeCustomOverlay();
-      if (!overlay) return;
+      if (!overlay || (CSS.supports("selector(select:open)") && overlay.querySelector("select:open"))) return;
       ev.preventDefault();
       if (overlay === $("channelModal")) closeChannelModal();
       else if (overlay === $("logDrawer")) closeLogDrawer();

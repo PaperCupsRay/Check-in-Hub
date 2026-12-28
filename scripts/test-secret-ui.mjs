@@ -346,6 +346,25 @@ test("pool selection, manual URL, and automatic mode clear conflicting saved pro
   }
 });
 
+test("channel type options stay compact while the selected description remains available", () => {
+  assert.match(html, /<select id="type" aria-describedby="channelTypeHint">/);
+  const adapters = listAdapters();
+  const [first, second] = adapters;
+  const type = { value: first.id }, filterType = { value: second.id };
+  const channelTypeHint = {}, dynamicFields = {};
+  const nodes = { type, filterType, channelTypeHint, dynamicFields };
+  const context = vm.createContext({ adapters, $: id => nodes[id] });
+  const functions = ["escapeHtml", "currentType", "adapterOf", "renderTypeOptions", "renderFields"].map(source).join("\n");
+  vm.runInContext(functions + "\nlet filterType; renderTypeOptions();", context);
+  const options = [...type.innerHTML.matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g)];
+  assert.deepEqual(options.map(option => [option[1], option[2]]), adapters.map(a => [a.id, a.name]));
+  assert.equal(filterType.value, second.id);
+  assert.equal(channelTypeHint.textContent, first.description);
+  type.value = second.id;
+  vm.runInContext("renderFields();", context);
+  assert.equal(channelTypeHint.textContent, second.description);
+});
+
 test("component markup uses shared primitives instead of inline styling", () => {
   assert.doesNotMatch(html, /style=/);
   assert.doesNotMatch(html, /<\/(section|summary)>\s*<\/\1>/);
