@@ -224,11 +224,10 @@
       min-width: 0; max-width: 100%; color: var(--accent);
       word-break: break-all; overflow-wrap: anywhere;
     }
-    .proxy-row .note {
-      min-width: 0; max-width: 100%; color: var(--muted);
-      font-family: var(--sans); overflow-wrap: anywhere; word-break: break-word;
+    .proxy-row .proxy-note, .proxy-row .proxy-detail {
+      flex-basis: 100%; min-width: 0; color: var(--muted);
+      font-family: var(--sans); line-height: 1.45; overflow-wrap: anywhere;
     }
-    .proxy-row .spacer { flex: 1; }
     .toolbar {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
@@ -264,8 +263,6 @@
     .channel-title strong, .channel-title small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .channel-title strong { font-weight: 650; }
     .channel-title small { color: var(--muted); font-size: .78rem; }
-    .channel > summary > svg { flex: none; color: var(--muted); transition: transform .18s ease; }
-    .channel[open] > summary > svg { transform: rotate(90deg); }
     .channel-body { display: grid; gap: 10px; padding: 12px; border-top: 1px solid var(--border); }
     .detail-block, .subpanel { min-width: 0; padding: 12px; background: var(--inset); border: 1px solid var(--border); border-radius: 14px; }
     .detail-block h3, .subpanel h3 { margin: 0 0 8px; font-size: .85rem; font-weight: 650; }
@@ -387,7 +384,7 @@
       min-width: 0; width: min(440px, 100%); max-height: 92dvh; overflow: auto;
       padding: clamp(18px, 5vw, 32px);
     }
-    #authGate h2 { margin: 0 0 8px; font-size: 1.35rem; }
+    #authGate .auth-title { margin: 12px 0 8px; font-size: 1.35rem; }
     #authGate .btns button { flex: 1; }
     #authGate .desc {
       min-width: 0; max-width: 100%; color: var(--muted);
@@ -449,7 +446,6 @@
       width: min(620px, calc(100vw - 24px)); max-height: 92vh; max-height: 92dvh;
       padding: 0;
     }
-    .exchange-dialog [hidden] { display: none !important; }
     .exchange-dialog .modal-card { width: 100%; max-height: none; background: transparent; border: 0; border-radius: 0; box-shadow: none; }
     .exchange-dialog button, .exchange-dialog input[type="number"] { min-height: 44px; }
     .exchange-dialog :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
@@ -546,6 +542,66 @@
       from { opacity: 0; transform: translateY(-10px) scale(.98); }
       to { opacity: 1; transform: translateY(0) scale(1); }
     }
+    /* Component system: shared field, surface, state and action primitives. */
+    [hidden], .is-hidden { display: none !important; }
+    .field { min-width: 0; }
+    .field > label { margin-top: 0; }
+    .field + .field, .field + .row, .row + .field { margin-top: 10px; }
+    .field > .hint { margin-top: 6px; }
+    .field textarea { font-size: .8rem; line-height: 1.45; }
+    .subpanel, .detail-block {
+      position: relative;
+      background: linear-gradient(145deg, color-mix(in srgb, var(--inset) 92%, var(--panel)), var(--inset));
+      box-shadow: var(--rim);
+    }
+    .subpanel > h3, .detail-block > h3 {
+      display: flex; align-items: center; gap: 8px;
+      color: var(--text); letter-spacing: -.01em;
+    }
+    .subpanel > h3::before, .detail-block > h3::before {
+      content: ""; flex: none; width: 3px; height: 1em;
+      border-radius: 999px; background: var(--accent);
+    }
+    .check-row.compact { margin: 0; font-size: .82rem; }
+    .field-toggle {
+      padding: 9px 10px; border: 1px solid var(--border); border-radius: 11px;
+      background: var(--field); transition: background-color .15s ease, border-color .15s ease;
+    }
+    .field-toggle:hover { background: var(--panel2); }
+    .field-toggle:has(input:checked) { border-color: color-mix(in srgb, var(--accent) 62%, var(--border)); background: var(--info-bg); }
+    .lottery-count > label { margin: 0; font-weight: 650; color: var(--text); }
+    button.primary { background: var(--primary); color: #fff; }
+    button.primary:hover:not(:disabled), button.success:hover:not(:disabled) { filter: brightness(1.1); }
+    .channel > summary.channel-summary { min-height: 78px; padding: 11px 14px; }
+    .channel-summary-state { display: flex; align-items: center; gap: 8px; flex: none; }
+    .channel-summary-state .tag { max-width: 13ch; overflow: hidden; text-overflow: ellipsis; }
+    .channel-chevron { flex: none; color: var(--muted); transition: transform .18s ease; }
+    .channel[open] > summary .channel-chevron { transform: rotate(90deg); }
+    .channel-body { gap: 12px; padding: 13px; }
+    .detail-block { padding: 13px; border-radius: 15px; }
+    .detail-block > h3 { margin-bottom: 10px; }
+    .enable-wrap { gap: 8px; }
+    .enable-wrap label { transition: background-color .15s ease, border-color .15s ease, box-shadow .15s ease; }
+    .enable-wrap label:has(input:checked) { border-color: color-mix(in srgb, var(--accent) 62%, var(--border)); background: var(--info-bg); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent); }
+    .channel .actions { display: flex; align-items: stretch; flex-wrap: wrap; gap: 7px; padding-top: 2px; }
+    .channel .actions button { flex: 0 1 auto; min-height: 44px; border-radius: 10px; padding-inline: 11px; }
+    .channel .actions button[data-act="checkin"] { flex: 1 1 120px; }
+    .channel .actions button[data-act="delete"] { margin-left: auto; }
+    .channel .actions button[aria-busy="true"] { cursor: wait; }
+    .security-label { color: var(--danger); }
+    .proxy-runner { width: auto; min-width: 220px; }
+    .proxy-row { align-items: center; gap: 8px; padding: 10px 11px; border-radius: 12px; }
+    .proxy-row .addr { display: flex; align-items: center; min-height: 44px; flex: 1 1 260px; }
+    .proxy-row .proxy-actions { display: flex; flex-wrap: wrap; align-items: center; max-width: 100%; gap: 6px; }
+    .proxy-row .proxy-actions button { min-height: 44px; padding: 7px 10px; font-size: .78rem; }
+    .proxy-row .proxy-detail { padding-top: 8px; border-top: 1px solid var(--border); }
+    @media (max-width: 520px) {
+      .channel-summary-state .tag { max-width: 9ch; }
+      .proxy-row .proxy-actions { width: 100%; }
+      .proxy-row .proxy-actions button { flex: 1; }
+      .proxy-runner { width: 100%; min-width: 0; }
+    }
+
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
     }
@@ -560,7 +616,7 @@
   <div id="authGate" aria-modal="true" role="dialog" aria-labelledby="authTitle">
     <div class="box">
       <div class="badge">Check-in Hub</div>
-      <h2 id="authTitle" style="margin-top:12px">访问受保护</h2>
+      <h2 id="authTitle" class="auth-title">访问受保护</h2>
       <div class="desc">此 Check-in Hub 已启用访问密码。输入密码后可管理渠道并执行签到。</div>
       <label for="accessPassword">访问密码</label>
       <div class="secret-field">
@@ -585,11 +641,13 @@
       <input type="hidden" id="editId" />
       <section class="subpanel">
         <h3>基本信息</h3>
-        <label for="name">显示名称</label>
-        <input id="name" placeholder="例如：林夕公益 / 100x / Free Claude" />
+        <div class="field">
+          <label for="name">显示名称</label>
+          <input id="name" placeholder="例如：林夕公益 / 100x / Free Claude" />
+        </div>
         <div class="row">
-          <div><label for="type">渠道类型</label><select id="type"></select></div>
-          <div><label for="baseUrl">站点 Base URL</label><input id="baseUrl" placeholder="https://example.com" /></div>
+          <div class="field"><label for="type">渠道类型</label><select id="type"></select></div>
+          <div class="field"><label for="baseUrl">站点 Base URL</label><input id="baseUrl" placeholder="https://example.com" /></div>
         </div>
       </section>
 
@@ -601,7 +659,7 @@
       <section class="subpanel">
       <h3>签到与调度</h3>
       <div class="row">
-        <div>
+        <div class="field">
           <label for="runnerSel">签到通道</label>
           <select id="runnerSel">
             <option value="worker">Worker 直连（默认；大多数站点）</option>
@@ -609,27 +667,29 @@
             <option value="gha_browser">GitHub Actions · 浏览器过盾（Turnstile/CF 挑战站）</option>
           </select>
         </div>
-        <div>
+        <div class="field">
           <label for="tsSiteKey">Turnstile SiteKey（仅浏览器通道；留空用 gorouter 默认）</label>
           <input id="tsSiteKey" placeholder="0x4AAAAAAELziOpg1Y2gFtAt" />
         </div>
-        <div>
+        <div class="field">
           <div class="hint">该站用 Google reCAPTCHA v2</div>
-          <div class="check-row" style="margin:0">
+          <label class="check-row compact field-toggle" for="rcCheck">
             <input type="checkbox" id="rcCheck" />
-            <label for="rcCheck">勾选后强制走「点站点签到按钮 + 点勾选框」（留空则自动探测）</label>
-          </div>
+            <span>勾选后强制走「点站点签到按钮 + 点勾选框」（留空则自动探测）</span>
+          </label>
         </div>
       </div>
 
-      <label for="checkinTime">每日签到时间（北京时间）</label>
-      <input id="checkinTime" type="time" step="60" data-field="options.checkinTime" aria-describedby="checkinTimeHint" />
-      <div class="hint" id="checkinTimeHint">留空默认每天 08:30；Chatflow 可设为 12:00。到点后开始调度，排队执行可能稍有延迟。仅影响自动签到，手动签到可随时执行。</div>
-
-      <div class="check-row">
-        <input type="checkbox" id="channelEnabled" checked />
-        <label for="channelEnabled">启用（参与全部签到 / 定时任务）</label>
+      <div class="field">
+        <label for="checkinTime">每日签到时间（北京时间）</label>
+        <input id="checkinTime" type="time" step="60" data-field="options.checkinTime" aria-describedby="checkinTimeHint" />
+        <div class="hint" id="checkinTimeHint">留空默认每天 08:30；Chatflow 可设为 12:00。到点后开始调度，排队执行可能稍有延迟。仅影响自动签到，手动签到可随时执行。</div>
       </div>
+
+      <label class="check-row field-toggle" for="channelEnabled">
+        <input type="checkbox" id="channelEnabled" checked />
+        <span>启用（参与全部签到 / 定时任务）</span>
+      </label>
       </section>
 
       <div class="btns">
@@ -658,7 +718,7 @@
       <div class="lottery-status" id="lotteryStatus"></div>
 
       <div class="lottery-count">
-        <label for="lotteryCount" style="margin:0">抽几次</label>
+        <label for="lotteryCount">抽几次</label>
         <input type="number" id="lotteryCount" min="1" step="1" inputmode="numeric" placeholder="全部" />
         <div class="chips" id="lotteryChips"></div>
         <span class="lottery-progress" id="lotteryProgress"></span>
@@ -668,7 +728,7 @@
 
       <div class="lottery-actions">
         <button id="btnLotteryStart" class="success" type="button">开始抽奖</button>
-        <button id="btnLotteryStop" class="secondary" type="button" style="display:none">停止</button>
+        <button id="btnLotteryStop" class="secondary" type="button" hidden>停止</button>
         <span class="spacer"></span>
         <button id="btnLotteryRefresh" class="ghost" type="button">刷新状态</button>
         <button id="btnLotteryClose" class="ghost" type="button">关闭</button>
@@ -794,7 +854,7 @@
           <div class="badge" id="adapterBadge">加载适配器中…</div>
           <button id="btnExport" class="secondary" type="button">导出 JSON</button>
           <button id="btnImport" class="secondary" type="button">导入 JSON</button>
-          <button id="btnLogout" class="ghost" type="button" style="display:none">退出登录</button>
+          <button id="btnLogout" class="ghost" type="button" hidden>退出登录</button>
         </div>
       </section>
     <details class="card proxy-panel" id="proxyPanel">
@@ -811,13 +871,13 @@
             在「编辑渠道 → 渠道代理」中可以直接选择已启用的代理。自动模式会优先复用该渠道上次签到成功且仍可用的节点。<br />
             每行一个，支持 <code>socks5://</code>、<code>socks4://</code>、<code>http://</code>、<code>https://</code>，可带 <code>user:pass@</code> 和 <code>#备注</code>；省略协议按 socks5 处理。<br />
             <strong>浏览器兼容性</strong>：固定代理请使用免认证 SOCKS 或 HTTP(S) 代理。浏览器不支持 SOCKS 用户名密码认证。<br />
-            <strong style="color:var(--danger)">安全提示</strong>：签到时会带渠道 Cookie / 访问令牌，运行前会逐个校验代理有没有解密 TLS（对比证书指纹）。<strong>做中间人的代理会被自动拒用</strong>——2026-09-11 实测一批公开「住宅 SOCKS5」全部在换证书，用了等于把凭证明文交给代理方。
+            <strong class="security-label">安全提示</strong>：签到时会带渠道 Cookie / 访问令牌，运行前会逐个校验代理有没有解密 TLS（对比证书指纹）。<strong>做中间人的代理会被自动拒用</strong>——2026-09-11 实测一批公开「住宅 SOCKS5」全部在换证书，用了等于把凭证明文交给代理方。
             <br /><strong>检测出口</strong>：推荐 GitHub，验证真实 HTTPS、TLS 证书和出口 IP；Worker 仅测握手，结果不代表 GitHub 可用。检测不会向代理发送渠道凭证，HTTPS 通过也不保证目标站一定能过盾。
             <br /><strong>可用性说明</strong>：绿色「HTTPS 可用」表示本次安全请求已通过；黄色「代理证书告警」不等于断线，现有 HTTPS 中继仍可尝试，但尚未确认可用，也不等于代理身份可信。红色「目标证书异常」会影响安全 HTTPS。未区分证书层级的旧结果请重新检测；所有结果都不保证目标站一定能过盾。
           </div>
         </div>
         <div class="toolbar-actions">
-          <select id="proxyRunner" aria-label="代理检测执行环境" style="width:auto">
+          <select id="proxyRunner" class="proxy-runner" aria-label="代理检测执行环境">
             <option value="github">GitHub · HTTPS 检测（推荐）</option>
             <option value="worker">Worker · 握手诊断</option>
           </select>
@@ -1144,11 +1204,11 @@
         $("settingsDialog").close();
         gate.classList.add("show");
         root.classList.add("locked");
-        $("btnLogout").style.display = "none";
+        $("btnLogout").hidden = true;
       } else {
         gate.classList.remove("show");
         root.classList.remove("locked");
-        $("btnLogout").style.display = authState.authRequired ? "inline-block" : "none";
+        $("btnLogout").hidden = !authState.authRequired;
       }
       const err = $("authError");
       if (errMsg) {
@@ -1308,45 +1368,50 @@
         const label = escapeHtml(f.label || f.key);
         const id = `channel_field_${index}`;
         if (type === "select") {
-          return `<label for="${id}">${label}</label>
+          return `<div class="field">
+            <label for="${id}">${label}</label>
             <select id="${id}" data-field="${key}">${(f.options || []).map(option =>
-              `<option value="${escapeHtml(option.value)}">${escapeHtml(option.label)}</option>`).join("")}</select>`;
+              `<option value="${escapeHtml(option.value)}">${escapeHtml(option.label)}</option>`).join("")}</select>
+          </div>`;
         }
         if (type === "textarea") {
-          return `
+          return `<div class="field">
             <label for="${id}">${label}</label>
-            <textarea id="${id}" data-field="${key}" rows="4" placeholder="${ph}" style="width:100%;min-height:88px;font-family:var(--mono);font-size:.8rem;line-height:1.4;"></textarea>
-          `;
+            <textarea id="${id}" data-field="${key}" rows="4" placeholder="${ph}"></textarea>
+          </div>`;
         }
         // 开关型选项（如 sub2api 的 options.autoLottery）：勾上写 "true"，取消则删掉该 key
         if (type === "checkbox") {
-          return `
-            <div class="check-row">
+          return `<div class="field">
+            <label class="check-row field-toggle" for="${id}">
               <input type="checkbox" id="${id}" data-field="${key}" />
-              <label for="${id}">${label}</label>
-            </div>
-          `;
+              <span>${label}</span>
+            </label>
+          </div>`;
         }
         if (type === "password") {
-          const autocomplete = f.key === "auth.password" ? "current-password" : "off";
-          return `
-            ${f.key === "options.proxyUrl" ? `<label for="channelProxy">渠道代理</label>
+          const autocomplete = f.key === "auth.password" ? "current-password" : "[REDACTED_PASSWORD]";
+          const proxyPicker = f.key === "options.proxyUrl" ? `<div class="field proxy-field">
+              <label for="channelProxy">渠道代理</label>
               <select id="channelProxy" aria-describedby="channelProxyHint"></select>
-              <div class="hint" id="channelProxyHint"></div>` : ""}
-            <label for="${id}">${label}</label>
-            <div class="secret-field">
-              <input id="${id}" data-field="${key}" data-secret-input type="password" autocomplete="${autocomplete}" autocapitalize="none" spellcheck="false" placeholder="${ph}" />
-              <button class="secret-toggle" type="button" data-secret-toggle aria-controls="${id}" aria-label="显示/隐藏${label}" aria-pressed="false">显示</button>
-            </div>
-          `;
+              <div class="hint" id="channelProxyHint"></div>
+            </div>` : "";
+          return `${proxyPicker}
+            <div class="field${f.key === "options.proxyUrl" ? " manual-proxy-field" : ""}">
+              <label for="${id}">${label}</label>
+              <div class="secret-field">
+                <input id="${id}" data-field="${key}" data-secret-input type="password" autocomplete="${autocomplete}" autocapitalize="none" spellcheck="false" placeholder="${ph}" />
+                <button class="secret-toggle" type="button" data-secret-toggle aria-controls="${id}" aria-label="显示/隐藏${label}" aria-pressed="false">显示</button>
+              </div>
+            </div>`;
         }
         const bounds = type === "number"
           ? ["min", "max", "step"].filter(k => f[k] != null).map(k => ` ${k}="${escapeHtml(f[k])}"`).join("")
           : "";
-        return `
+        return `<div class="field">
           <label for="${id}">${label}</label>
           <input id="${id}" data-field="${key}" type="${escapeHtml(type)}" placeholder="${ph}"${bounds} />
-        `;
+        </div>`;
       }).join("");
     }
 
@@ -1942,11 +2007,12 @@
           : escapeHtml(siteUrl);
         return `
           <details class="channel${enabled ? "" : " is-disabled"}" data-id="${escapeHtml(ch.id)}"${expanded.has(String(ch.id)) ? " open" : ""}>
-            <summary>
+            <summary class="channel-summary">
               <span class="channel-icon ${glyph}"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${channelGlyph[glyph]}</svg></span>
               <span class="channel-title"><strong title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</strong><small>${escapeHtml(a?.name || ch.type)}${time}</small></span>
-              <span class="tag ${statusClass}" title="今日签到状态">${status}</span>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+              <span class="channel-summary-state"><span class="tag ${statusClass}" title="今日签到状态">${status}</span>
+                <svg class="channel-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+              </span>
             </summary>
             <div class="channel-body">
               <section class="detail-block">
@@ -2509,7 +2575,7 @@
       lotteryState.running = running;
       $("btnLotteryStart").disabled = running;
       $("btnLotteryStart").textContent = running ? "抽奖中…" : "开始抽奖";
-      $("btnLotteryStop").style.display = running ? "" : "none";
+      $("btnLotteryStop").hidden = !running;
       $("btnLotteryRefresh").disabled = running;
       $("lotteryCount").disabled = running;
     }
@@ -3197,8 +3263,8 @@
       const manual = selected === "manual";
       const input = document.querySelector('[data-field="options.proxyUrl"]');
       if (input) {
-        input.closest(".secret-field").style.display = manual ? "" : "none";
-        input.labels[0].style.display = manual ? "" : "none";
+        const manualField = input.closest(".manual-proxy-field");
+        if (manualField) manualField.classList.toggle("is-hidden", !manual);
         input.disabled = !manual;
         if (!manual) setSecretVisibility(input, false);
       }
@@ -3245,18 +3311,19 @@
         }
         if (p.enabled === false) tag = `<span class="tag off">已停用</span>` + tag;
         const details = chk
-          ? `<div class="note" style="flex-basis:100%">${github ? "GitHub · HTTPS" : "Worker · 握手"}${chk.at ? " · " + escapeHtml(new Date(chk.at).toLocaleString()) : ""}${chk.ip ? " · 出口 " + escapeHtml(chk.ip) : ""}${chk.error ? " · " + escapeHtml(chk.error) : ""}</div>` : "";
+          ? `<div class="proxy-detail">${github ? "GitHub · HTTPS" : "Worker · 握手"}${chk.at ? " · " + escapeHtml(new Date(chk.at).toLocaleString()) : ""}${chk.ip ? " · 出口 " + escapeHtml(chk.ip) : ""}${chk.error ? " · " + escapeHtml(chk.error) : ""}</div>` : "";
         return `
           <div class="proxy-row" data-proxy-index="${index}">
             <span class="addr">${escapeHtml(p.maskedUrl || p.url)}</span>
             ${scheme ? `<span class="tag">${escapeHtml(scheme)}</span>` : ""}
-            ${p.note ? `<span class="note">${escapeHtml(p.note)}</span>` : ""}
-            <span class="spacer"></span>
-            ${tag}
-            <button data-proxy-act="toggle" class="ghost" style="padding:4px 8px;font-size:.75rem">${p.enabled === false ? "启用" : "停用"}</button>
-            <button data-proxy-act="del" class="danger" style="padding:4px 8px;font-size:.75rem">删除</button>
+            <div class="proxy-actions">
+              ${tag}
+              <button data-proxy-act="toggle" class="ghost">${p.enabled === false ? "启用" : "停用"}</button>
+              <button data-proxy-act="del" class="danger">删除</button>
+            </div>
+            ${p.note ? `<span class="proxy-note">${escapeHtml(p.note)}</span>` : ""}
             ${details}
-            ${usabilityHint ? `<div class="note" style="flex-basis:100%">${escapeHtml(usabilityHint)}</div>` : ""}
+            ${usabilityHint ? `<div class="proxy-note">${escapeHtml(usabilityHint)}</div>` : ""}
           </div>
         `;
       }).join("");

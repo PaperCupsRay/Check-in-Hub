@@ -345,3 +345,14 @@ test("pool selection, manual URL, and automatic mode clear conflicting saved pro
     assert.equal(automatic.options.proxyId, undefined);
   }
 });
+
+test("component markup uses shared primitives instead of inline styling", () => {
+  assert.doesNotMatch(html, /style=/);
+  assert.doesNotMatch(html, /<\/(section|summary)>\s*<\/\1>/);
+  assert.match(html, /class="field"/);
+  assert.match(html, /<summary class="channel-summary">/);
+  assert.match(html, /class="channel-summary-state"/);
+  assert.match(html, /class="proxy-actions"/);
+  assert.match(html, /class="proxy-detail"/);
+  assert.match(html, /manual-proxy-field/);
+});
