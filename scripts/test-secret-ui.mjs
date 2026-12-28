@@ -9,6 +9,38 @@ import { checkinFailureHint, turnstileNotice } from "../src/checkin-errors.js";
 import { supportsBrowser } from "../src/channel-capabilities.js";
 
 const html = readFileSync(new URL("../src/ui.html", import.meta.url), "utf8");
+
+test("appearance follows the browser by default and stores only explicit overrides", () => {
+  const init = html.match(/<script id="appearance-init">([\s\S]*?)<\/script>/)[1];
+  const start = html.indexOf('    const appearanceMode = $("appearanceMode");');
+  const binding = html.slice(start, html.indexOf('    $("btnOpenSettings")', start));
+  function mount(store, dark) {
+    const dataset = {}, select = { addEventListener(_event, callback) { this.change = callback; } };
+    const media = { matches: dark, addEventListener(_event, callback) { this.change = callback; } };
+    vm.runInNewContext(init + binding, { document: { documentElement: { dataset } }, localStorage: store,
+      matchMedia(query) { assert.equal(query, "(prefers-color-scheme: dark)"); return media; }, $: () => select });
+    return { dataset, select, media };
+  }
+  const prefs = new Map();
+  const store = { getItem: key => prefs.get(key), setItem: (key, value) => prefs.set(key, value), removeItem: key => prefs.delete(key) };
+  const { dataset, select, media } = mount(store, false);
+  assert.equal(select.value, "system");
+  assert.equal(dataset.theme, "light");
+  media.matches = true; media.change();
+  assert.equal(dataset.theme, "dark");
+  select.value = "light"; select.change();
+  assert.equal(dataset.theme, "light");
+  assert.equal(mount(store, true).dataset.theme, "light");
+  media.change();
+  assert.equal(dataset.theme, "light");
+  select.value = "system"; select.change();
+  assert.equal(dataset.theme, "dark");
+  assert.equal(prefs.size, 0);
+  const blocked = mount({}, true);
+  assert.equal(blocked.dataset.theme, "dark");
+  blocked.select.value = "light"; blocked.select.change();
+  assert.equal(blocked.dataset.theme, "light");
+});
 function source(name) {
   const start = html.indexOf(`    function ${name}(`);
   assert.ok(start >= 0, name);

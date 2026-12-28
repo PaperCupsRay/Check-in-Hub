@@ -4,51 +4,113 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Check-in Hub · 多渠道自动签到</title>
+  <script id="appearance-init">
+    const appearanceKey = "checkin_hub_appearance";
+    const browserAppearance = matchMedia("(prefers-color-scheme: dark)");
+    let appearance = "system";
+    function applyAppearance(value) {
+      appearance = value === "light" || value === "dark" ? value : "system";
+      document.documentElement.dataset.theme = appearance === "system" ? (browserAppearance.matches ? "dark" : "light") : appearance;
+    }
+    try { applyAppearance(localStorage.getItem(appearanceKey)); }
+    catch { applyAppearance("system"); }
+    browserAppearance.addEventListener("change", () => { if (appearance === "system") applyAppearance(appearance); });
+  </script>
   <style>
     :root {
+      color-scheme: light;
+      --bg: #edf3fb;
+      --panel: #ffffff;
+      --panel2: #eef4fc;
+      --inset: #f5f8fd;
+      --field: #ffffff;
+      --border: #c7d5e9;
+      --control-border: #8193ab;
+      --text: #16263c;
+      --muted: #465b76;
+      --accent: #184d9e;
+      --primary: #255bc2;
+      --accent2: #076a55;
+      --on-success: #ffffff;
+      --danger: #9c2536;
+      --warn: #7a460b;
+      --success-bg: #dff4eb;
+      --danger-bg: #fde8eb;
+      --warn-bg: #fff0da;
+      --info-bg: #e4edff;
+      --forum-fg: #5e3c99;
+      --forum-bg: #eee5ff;
+      --glass: #eaf3ff;
+      --glass-clear: #f9fcffae;
+      --glow-left: #b6d5ff9e;
+      --glow-right: #b4e4f390;
+      --hover: #194b8e0d;
+      --scrim: #15304e52;
+      --shadow: 0 18px 48px #23436828;
+      --rim: inset 0 1px 0 #ffffffdb;
+      --radius: 20px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+    :root[data-theme="dark"] {
       color-scheme: dark;
       --bg: #0b101a;
       --panel: #151e2c;
-      --panel2: #19263a;
-      --border: #2a3a50;
+      --panel2: #1b2a41;
+      --inset: #101927;
+      --field: #0e1828;
+      --border: #33445c;
+      --control-border: #697e99;
       --text: #f1f5ff;
       --muted: #adbed6;
       --accent: #9bc4ff;
       --primary: #3065cf;
       --accent2: #70e6c6;
+      --on-success: #052e26;
       --danger: #ffa5a0;
       --warn: #ffd28b;
-      --shadow: 0 12px 36px #02050a55;
+      --success-bg: #173832;
+      --danger-bg: #3d2430;
+      --warn-bg: #403222;
+      --info-bg: #263956;
+      --forum-fg: #d2baff;
+      --forum-bg: #342d4e;
+      --glass: #22334b;
+      --glass-clear: #26395295;
+      --glow-left: #193c7e66;
+      --glow-right: #22467677;
+      --hover: #d8e8ff12;
+      --scrim: #030916b5;
+      --shadow: 0 14px 46px #02050a8c;
       --rim: inset 0 1px 0 #e4f4ff25;
-      --radius: 20px;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0; font-family: var(--sans); color: var(--text); min-height: 100vh;
-      background: radial-gradient(ellipse 800px 430px at 100% 40px, #22467677, transparent),
-        radial-gradient(ellipse 600px 360px at 0 0, #193c7e66, transparent), var(--bg);
+      background: radial-gradient(ellipse 800px 430px at 100% 40px, var(--glow-right), transparent),
+        radial-gradient(ellipse 600px 360px at 0 0, var(--glow-left), transparent), var(--bg);
     }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    a { color: var(--accent); text-underline-offset: 3px; }
+    code { overflow-wrap: anywhere; }
     .wrap { max-width: 1280px; margin: 0 auto; padding: 24px clamp(14px, 3vw, 32px) 56px; }
     .app-header, .brand { display: flex; align-items: center; gap: 10px; }
     .app-header { justify-content: space-between; margin-bottom: 20px; }
     .brand { min-width: 0; }
-    .brand-mark { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 12px; background: linear-gradient(145deg, #6bc6ff, #367af1 55%, #2e48b8); box-shadow: var(--rim), 0 4px 14px #112b6566; }
+    .brand-mark { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 12px; color: white; background: linear-gradient(145deg, #4078dc, #2157c3 55%, #2e48a4); box-shadow: var(--rim), 0 4px 14px #112b6544; }
     h1 { margin: 0; font-size: clamp(1.05rem, 4.8vw, 1.45rem); letter-spacing: -.025em; }
     .brand .badge { padding: 2px 7px; font-size: .73rem; margin-top: 3px; }
-    .glass { background: #22334b; border: 1px solid #9bc4ff30; box-shadow: var(--rim); }
+    .glass { background: var(--glass); border: 1px solid var(--border); box-shadow: var(--rim); }
     @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
-      .glass { background: #26395295; -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
+      .glass { background: var(--glass-clear); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
     }
     .app-header .header-actions { flex: none; flex-wrap: nowrap; gap: 1px; border-radius: 999px; padding: 0 2px; }
     .app-header .header-actions button { color: var(--text); background: transparent; }
-    .app-header .header-actions button:hover { background: #dceafa18; }
+    .app-header .header-actions button:hover { background: var(--hover); }
     .badge {
       display: inline-flex; align-items: center; gap: 6px;
       padding: 6px 10px; border-radius: 999px;
-      background: #1e293b; border: 1px solid var(--border);
+      background: var(--panel2); border: 1px solid var(--border);
       color: var(--muted); font-size: .82rem;
       white-space: nowrap;
     }
@@ -65,18 +127,17 @@
     }
     label { display: block; font-size: .82rem; color: var(--muted); margin: 10px 0 6px; }
     input, select, textarea {
-      width: 100%;
-      background: #0b1324;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-      font: inherit;
+      width: 100%; min-width: 0; max-width: 100%; min-height: 44px;
+      background: var(--field); color: var(--text);
+      border: 1px solid var(--control-border); border-radius: 12px;
+      padding: 9px 12px; font: inherit;
     }
-    input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px #9bc4ff55; }
+    ::placeholder { color: var(--muted); opacity: 1; }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; flex: none; margin: 0; accent-color: var(--primary); cursor: pointer; }
     textarea { min-height: 88px; resize: vertical; font-family: var(--mono); font-size: .85rem; }
-    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    @media (max-width: 640px) { .row { grid-template-columns: 1fr; } }
+    .row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+    @media (max-width: 640px) { .row { grid-template-columns: minmax(0, 1fr); } }
     .btns, .header-actions, .hero-actions, .toolbar-actions {
       display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     }
@@ -90,9 +151,9 @@
     }
     button:hover:not(:disabled) { filter: brightness(1.07); }
     button:active:not(:disabled) { transform: translateY(1px); }
-    button.secondary { background: #293b54; }
-    button.success { background: var(--accent2); color: #052e26; }
-    button.danger { background: #7f1d1d; color: #fecaca; }
+    button.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
+    button.success { background: var(--accent2); color: var(--on-success); }
+    button.danger { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--border); }
     button.ghost { background: transparent; border: 1px solid var(--border); color: var(--muted); }
     button.icon { width: 44px; height: 44px; padding: 0; display: inline-grid; place-items: center; border-radius: 999px; }
     button:disabled { opacity: .5; cursor: not-allowed; }
@@ -104,13 +165,13 @@
       min-width: 60px; min-height: 44px; padding: 0 10px;
       background: transparent; color: var(--muted); border-radius: 0 9px 9px 0;
     }
-    button.secret-toggle:hover { color: var(--text); background: #1e293b; }
+    button.secret-toggle:hover { color: var(--text); background: var(--hover); }
     button.secret-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .hint { color: var(--muted); font-size: .8rem; margin-top: 8px; line-height: 1.45; }
     .hero {
       display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px;
       padding: clamp(16px, 3vw, 24px);
-      background: radial-gradient(ellipse at 8% 0, #26699159, transparent 63%), linear-gradient(125deg, #1b2b44, #162136);
+      background: radial-gradient(ellipse at 8% 0, var(--glow-right), transparent 65%), linear-gradient(125deg, var(--panel2), var(--panel));
       box-shadow: var(--rim), var(--shadow);
     }
     .hero-info { display: flex; align-items: center; gap: clamp(13px, 4vw, 24px); min-width: 0; }
@@ -122,7 +183,7 @@
     .hero h2 small { font-size: .72rem; color: var(--muted); font-weight: 500; }
     .hero-stats p { margin: 3px 0 0; color: var(--muted); font-size: .78rem; }
     .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); max-width: 300px; gap: 8px; margin: 9px 0 0; }
-    .stats-grid div + div { border-left: 1px solid #d3e4ff22; padding-left: 10px; }
+    .stats-grid div + div { border-left: 1px solid var(--border); padding-left: 10px; }
     .stats-grid dt { font-size: .75rem; color: var(--muted); }
     .stats-grid dd { margin: 0 0 2px; font-size: 1.25rem; font-weight: 650; font-variant-numeric: tabular-nums; }
     .stats-grid div { display: flex; flex-direction: column-reverse; }
@@ -156,11 +217,11 @@
       min-width: 0;
       display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
       font-size: .82rem; font-family: var(--mono);
-      background: #0c1528; border: 1px solid var(--border);
+      background: var(--inset); border: 1px solid var(--border);
       border-radius: 10px; padding: 8px 10px;
     }
     .proxy-row .addr {
-      min-width: 0; max-width: 100%; color: #bfdbfe;
+      min-width: 0; max-width: 100%; color: var(--accent);
       word-break: break-all; overflow-wrap: anywhere;
     }
     .proxy-row .note {
@@ -194,18 +255,23 @@
     .channel.is-disabled { border-style: dashed; }
     .channel > summary { display: flex; align-items: center; gap: 10px; min-height: 74px; padding: 10px 13px; border-radius: inherit; color: var(--text); list-style: none; }
     .channel > summary::-webkit-details-marker { display: none; }
-    .channel > summary:hover { background: #d8e8ff0b; }
-    .channel-icon { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 12px; color: #a9ccff; background: #263958; }
-    .channel-icon.cloud { color: #9ae4ec; background: #193842; }
-    .channel-icon.forum { color: #d2baff; background: #342d4e; }
+    .channel > summary:hover, .channel[open] > summary { background: var(--hover); }
+    .channel[open] { box-shadow: var(--rim), 0 8px 23px var(--hover); }
+    .channel-icon { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 12px; color: var(--accent); background: var(--info-bg); }
+    .channel-icon.cloud { color: var(--accent2); background: var(--success-bg); }
+    .channel-icon.forum { color: var(--forum-fg); background: var(--forum-bg); }
     .channel-title { display: grid; flex: 1; min-width: 0; gap: 3px; }
     .channel-title strong, .channel-title small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .channel-title strong { font-weight: 650; }
     .channel-title small { color: var(--muted); font-size: .78rem; }
     .channel > summary > svg { flex: none; color: var(--muted); transition: transform .18s ease; }
     .channel[open] > summary > svg { transform: rotate(90deg); }
-    .channel-body { padding: 12px 13px 14px; border-top: 1px solid var(--border); }
-    .channel-body .top a { color: var(--accent); text-underline-offset: 3px; }
+    .channel-body { display: grid; gap: 10px; padding: 12px; border-top: 1px solid var(--border); }
+    .detail-block, .subpanel { min-width: 0; padding: 12px; background: var(--inset); border: 1px solid var(--border); border-radius: 14px; }
+    .detail-block h3, .subpanel h3 { margin: 0 0 8px; font-size: .85rem; font-weight: 650; }
+    .channel-balance { display: grid; gap: 3px; margin-top: 10px; padding: 9px 10px; background: var(--info-bg); border-radius: 10px; color: var(--accent); overflow-wrap: anywhere; }
+    .channel-balance small { font-size: .75rem; }
+    .channel-balance strong { font-size: .86rem; font-variant-numeric: tabular-nums; }
     @media (max-width: 640px) {
       .list { grid-template-columns: minmax(0, 1fr); gap: 6px; }
       .channel-panel .toolbar { gap: 8px; }
@@ -213,70 +279,27 @@
       .channel-panel .filters label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
       .channel-panel .filters select { text-overflow: ellipsis; }
     }
-    .channel .top {
-      display: flex; gap: 10px; align-items: flex-start; justify-content: space-between;
-      min-width: 0;
+    .enable-wrap { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(110px, 100%), 1fr)); gap: 6px; }
+    .enable-wrap label, .check-row {
+      display: flex; align-items: center; gap: 8px; min-height: 44px; margin: 0;
+      color: var(--text); font-size: .8rem; cursor: pointer;
     }
-    .channel .top > div:first-child { flex: 1 1 auto; min-width: 0; }
-    .channel .enable-wrap {
-      flex-shrink: 0;
-      display: flex;
-      flex-direction: column;
-      align-items: flex-end;
-      gap: 4px;
-      user-select: none;
-    }
-    .channel .enable-wrap label {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px; min-height: 44px;
-      margin: 0;
-      font-size: .78rem;
-      color: var(--muted);
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    .channel .enable-wrap input[type="checkbox"] {
-      width: 16px;
-      height: 16px;
-      accent-color: var(--accent2);
-      cursor: pointer;
-    }
-    .tag.off { background: #1e1b1b; color: #94a3b8; border-color: #475569; }
-    .check-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      margin-top: 12px;
-      color: var(--muted);
-      font-size: .88rem;
-    }
-    .check-row input[type="checkbox"] {
-      width: 16px;
-      height: 16px;
-      accent-color: var(--accent2);
-      cursor: pointer;
-    }
+    .enable-wrap label { padding: 7px 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+    .enable-wrap label:hover { background: var(--panel2); }
+    .check-row { margin-top: 10px; }
     .check-row label { margin: 0; cursor: pointer; color: var(--text); font-size: .9rem; }
-    .channel .meta { color: var(--muted); font-size: .82rem; word-break: break-all; line-height: 1.4; }
-    .channel .quota {
-      margin-top: 8px; font-size: .82rem; color: #bfdbfe;
-      font-family: var(--mono); line-height: 1.45;
-      max-width: 100%; overflow-wrap: anywhere;
-    }
-    .channel .result-detail {
-      margin-top: 8px; font-size: .8rem; color: #cbd5e1;
-      line-height: 1.45; word-break: break-word;
-      max-width: 100%; overflow-wrap: anywhere;
-    }
+    .tag.off { border-style: dashed; }
+    .channel .meta { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; line-height: 1.45; }
+    .channel .meta a { display: inline-flex; align-items: center; min-height: 44px; }
+    .channel .result-detail { margin-top: 8px; font-size: .82rem; color: var(--text); line-height: 1.5; overflow-wrap: anywhere; }
     .channel .result-detail > summary {
-      color: #fecaca; padding: 10px 0; line-height: 24px;
+      color: var(--danger); padding: 10px 0; line-height: 24px;
     }
     .channel .result-detail > summary:hover { text-decoration: underline; }
     .channel .result-detail > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .channel .result-detail > pre { max-height: 240px; overflow-wrap: anywhere; }
-    .channel .verification-note { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-top: 10px; color: #fde68a; font-size: .85rem; line-height: 1.5; }
-    .channel .verification-note a { display: inline-flex; align-items: center; min-height: 44px; color: #93c5fd; text-underline-offset: 3px; }
+    .channel .verification-note { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-top: 10px; padding: 8px; border-radius: 10px; background: var(--warn-bg); color: var(--warn); font-size: .85rem; line-height: 1.5; }
+    .channel .verification-note a { display: inline-flex; align-items: center; min-height: 44px; }
     .channel .verification-note a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .tags {
       display: flex; flex-wrap: wrap; align-items: flex-start;
@@ -290,7 +313,7 @@
       font-size: .75rem; line-height: 1.35;
       padding: 3px 8px;
       border-radius: 10px;
-      background: #1e293b; color: #cbd5e1; border: 1px solid #334155;
+      background: var(--panel2); color: var(--muted); border: 1px solid var(--border);
       white-space: normal;
       overflow-wrap: anywhere;
       word-break: break-word;
@@ -300,51 +323,51 @@
       white-space: nowrap;
       border-radius: 999px;
     }
-    .tag.ok { background: #052e16; color: #86efac; border-color: #166534; }
-    .tag.warn { background: #422006; color: #fde68a; border-color: #a16207; }
-    .tag.err { background: #450a0a; color: #fecaca; border-color: #991b1b; }
-    .tag.quota { background: #0c1a33; color: #93c5fd; border-color: #1d4ed8; }
-    .channel .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 12px; }
-    .channel .actions button { padding: 7px 10px; font-size: .85rem; }
+    .tag.ok { background: var(--success-bg); color: var(--accent2); }
+    .tag.warn { background: var(--warn-bg); color: var(--warn); }
+    .tag.err { background: var(--danger-bg); color: var(--danger); }
+    .tag.quota { background: var(--info-bg); color: var(--accent); }
+    .channel .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(74px, 100%), 1fr)); gap: 6px; }
+    .channel .actions button { min-width: 0; padding: 7px 5px; font-size: .83rem; overflow-wrap: anywhere; }
 
     /* 抽奖弹窗：状态行 + 次数选择 + 逐次结果日志 */
     .lottery-status {
       display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center;
       padding: 10px 12px; margin: 10px 0 12px;
-      background: #0a1120; border: 1px solid var(--border); border-radius: 12px;
+      background: var(--inset); border: 1px solid var(--border); border-radius: 14px;
       font-size: .85rem; color: var(--muted);
     }
-    .lottery-status b { color: #e2e8f0; }
-    .lottery-status .warn-text { color: #fde68a; }
-    .lottery-status .err-text { color: #fca5a5; }
+    .lottery-status b { color: var(--text); }
+    .lottery-status .warn-text { color: var(--warn); }
+    .lottery-status .err-text { color: var(--danger); }
     .lottery-count { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
     .lottery-count input[type="number"] { width: 92px; text-align: center; }
     .lottery-count .chips { display: flex; gap: 6px; flex-wrap: wrap; }
     .lottery-count .chips button { padding: 6px 12px; font-size: .82rem; }
-    .lottery-count .chips button.on { border-color: var(--accent2); color: #fff; }
+    .lottery-count .chips button.on { background: var(--info-bg); color: var(--accent); border: 1px solid var(--accent); }
     #lotteryLog {
       min-height: 132px; max-height: 300px; overflow: auto;
-      background: #070d18; border: 1px solid var(--border); border-radius: 12px;
+      background: var(--inset); border: 1px solid var(--border); border-radius: 14px;
       padding: 12px; font-family: var(--mono); font-size: .82rem; line-height: 1.5;
     }
     #lotteryLog .log-line { margin-bottom: .35rem; }
     #lotteryLog .log-line:last-child { margin-bottom: 0; }
-    .lottery-actions { display: flex; gap: 8px; align-items: center; margin-top: 14px; }
+    .lottery-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 14px; }
     .lottery-actions .spacer { flex: 1; }
     .lottery-progress { font-size: .82rem; color: var(--muted); }
     pre {
       margin: 0; white-space: pre-wrap; word-break: break-word;
       font-family: var(--mono); font-size: .8rem; line-height: 1.45;
       max-height: 420px; overflow: auto;
-      background: #070d18; border: 1px solid var(--border);
+      background: var(--field); border: 1px solid var(--border);
       border-radius: 12px; padding: 12px;
     }
     .log-line { margin-bottom: .6rem; }
-    .log-line .t { color: #64748b; }
-    .log-line .ok { color: #86efac; }
-    .log-line .err { color: #fca5a5; }
-    .log-line .info { color: #93c5fd; }
-    .log-line .warn { color: #fde68a; }
+    .log-line .t { color: var(--muted); }
+    .log-line .ok { color: var(--accent2); }
+    .log-line .err { color: var(--danger); }
+    .log-line .info { color: var(--accent); }
+    .log-line .warn { color: var(--warn); }
     details { margin-top: 14px; }
     summary { cursor: pointer; color: var(--muted); }
     .keepalive-error { min-width: 0; max-width: 100%; }
@@ -356,24 +379,16 @@
     #authGate {
       position: fixed; inset: 0; z-index: 1000;
       display: none; align-items: center; justify-content: center;
-      background:
-        radial-gradient(900px 500px at 20% 0%, #1d4ed855, transparent 55%),
-        radial-gradient(700px 400px at 90% 100%, #0ea5e944, transparent 50%),
-        rgba(7, 12, 22, .92);
-      backdrop-filter: blur(8px);
-      padding: 20px;
+      background: var(--scrim); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+      padding: 12px;
     }
     #authGate.show { display: flex; }
     #authGate .box {
-      min-width: 0;
-      width: min(420px, 100%);
-      background: linear-gradient(180deg, var(--panel), var(--panel2));
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      box-shadow: var(--shadow);
-      padding: 22px;
+      min-width: 0; width: min(440px, 100%); max-height: 92dvh; overflow: auto;
+      padding: clamp(18px, 5vw, 32px);
     }
-    #authGate h2 { margin: 0 0 6px; font-size: 1.2rem; }
+    #authGate h2 { margin: 0 0 8px; font-size: 1.35rem; }
+    #authGate .btns button { flex: 1; }
     #authGate .desc {
       min-width: 0; max-width: 100%; color: var(--muted);
       font-size: .9rem; margin-bottom: 14px; line-height: 1.45;
@@ -381,8 +396,8 @@
     }
     #authGate .err {
       display: none; min-width: 0; max-width: 100%; margin-top: 10px;
-      color: #fecaca; font-size: .85rem; overflow-wrap: anywhere; word-break: break-word;
-      background: #450a0a; border: 1px solid #991b1b; border-radius: 10px; padding: 8px 10px;
+      color: var(--danger); font-size: .85rem; overflow-wrap: anywhere; word-break: break-word;
+      background: var(--danger-bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
     }
     #authGate .err.show { display: block; }
     #appRoot.locked { filter: blur(2px); pointer-events: none; user-select: none; }
@@ -390,60 +405,62 @@
     /* Modal */
     .modal-backdrop, .drawer-backdrop {
       position: fixed; inset: 0; display: none;
-      background: rgba(2, 6, 23, .68);
-      backdrop-filter: blur(6px);
+      background: var(--scrim); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
       z-index: 700;
     }
     .modal-backdrop.show, .drawer-backdrop.show { display: block; }
     .modal {
       position: fixed; inset: 0; display: none;
-      z-index: 720; padding: 22px;
+      z-index: 720; padding: 12px;
       align-items: center; justify-content: center;
       pointer-events: none;
     }
     .modal.show { display: flex; }
     .modal-card {
       width: min(760px, 100%);
-      max-height: min(86vh, 900px);
-      overflow: auto;
-      pointer-events: auto;
-      background: linear-gradient(180deg, var(--panel), var(--panel2));
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      box-shadow: var(--shadow);
-      padding: 18px;
+      max-height: min(90vh, 900px); max-height: min(90dvh, 900px);
+      overflow: auto; pointer-events: auto;
+      padding: clamp(14px, 3vw, 24px);
+    }
+    .modal-card, #authGate .box, .settings-dialog, .exchange-dialog, .log-drawer {
+      color: var(--text); background: linear-gradient(150deg, var(--panel), var(--panel2));
+      border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--rim), var(--shadow);
     }
     .modal.show .modal-card { animation: panelIn .22s cubic-bezier(.2,.8,.2,1) both; }
     @keyframes panelIn { from { opacity: 0; transform: translateY(8px) scale(.985); } to { opacity: 1; transform: none; } }
     .settings-dialog {
       width: min(800px, calc(100% - 24px)); max-height: 90vh; max-height: 90dvh;
-      padding: clamp(14px, 3vw, 22px); color: var(--text); background: var(--panel);
-      border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--rim), var(--shadow);
+      padding: clamp(14px, 3vw, 22px);
     }
-    .settings-dialog::backdrop { background: #040a15bf; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
-    .settings-dialog .proxy-panel { box-shadow: none; }
+    .settings-dialog::backdrop, .exchange-dialog::backdrop { background: var(--scrim); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+    .settings-dialog .proxy-panel { box-shadow: none; background: var(--inset); }
     .settings-dialog .toolbar { grid-template-columns: minmax(0, 1fr); }
-    .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
-    .modal-head h2 { margin: 0; }
+    .settings-dialog .subpanel, .modal-card .subpanel { margin-top: 12px; }
+    .settings-appearance { display: grid; grid-template-columns: minmax(0, 1fr) minmax(132px, 165px); gap: 8px 14px; align-items: center; }
+    .settings-appearance label { color: var(--text); font-size: .95rem; font-weight: 650; margin: 0; }
+    .settings-appearance .hint { margin: 4px 0 0; }
+    .modal-head, .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+    .modal-head h2, .drawer-head h2 { margin: 0; font-size: clamp(1.12rem, 4vw, 1.4rem); }
+    .modal-head .icon, .drawer-head .icon { flex: none; }
+    .subpanel .hint, .modal-card .hint { overflow-wrap: anywhere; }
+    @media (max-width: 380px) { .settings-appearance { grid-template-columns: minmax(0, 1fr); } }
 
     .exchange-dialog {
       width: min(620px, calc(100vw - 24px)); max-height: 92vh; max-height: 92dvh;
-      padding: 0; color: var(--text); background: var(--panel);
-      border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow);
+      padding: 0;
     }
-    .exchange-dialog::backdrop { background: rgba(2, 6, 23, .75); backdrop-filter: blur(6px); }
     .exchange-dialog [hidden] { display: none !important; }
-    .exchange-dialog .modal-card { width: 100%; max-height: none; border: 0; border-radius: 0; padding: 22px; }
+    .exchange-dialog .modal-card { width: 100%; max-height: none; background: transparent; border: 0; border-radius: 0; box-shadow: none; }
     .exchange-dialog button, .exchange-dialog input[type="number"] { min-height: 44px; }
     .exchange-dialog :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-    .exchange-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 20px 0; }
-    .exchange-stat { padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); }
+    .exchange-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 16px 0; }
+    .exchange-stat { padding: 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--inset); overflow-wrap: anywhere; }
     .exchange-stat span { display: block; color: var(--muted); font-size: .82rem; }
     .exchange-stat strong { display: block; margin-top: 6px; font-size: 1.15rem; }
     .exchange-amount { display: flex; gap: 10px; margin-top: 8px; }
     .exchange-amount input { flex: 1; min-width: 0; }
     .exchange-amount button { flex-shrink: 0; }
-    .exchange-receive { margin: 18px 0; padding: 16px; border: 1px solid var(--accent); border-radius: 12px; }
+    .exchange-receive { margin: 14px 0; padding: 14px; background: var(--success-bg); border: 1px solid var(--border); border-radius: 14px; }
     .exchange-receive strong { display: block; font-size: 1.6rem; margin-top: 5px; color: var(--accent2); }
     .exchange-note { color: var(--warn); font-size: .85rem; line-height: 1.6; }
     .exchange-auto { border-top: 1px solid var(--border); padding-top: 16px; margin-top: 20px; }
@@ -457,7 +474,7 @@
     .exchange-orders { padding: 0; margin: 10px 0 0; list-style: none; max-height: 180px; overflow: auto; }
     .exchange-orders li { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: .82rem; }
     .exchange-orders small { display: block; color: var(--muted); margin-top: 4px; }
-    .exchange-actions { display: flex; gap: 10px; margin-top: 20px; }
+    .exchange-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px; }
     .exchange-actions .primary { flex: 1; }
     @media (max-width: 420px) { .exchange-dialog .modal-card { padding: 16px; } .exchange-stats { gap: 8px; } }
 
@@ -466,26 +483,20 @@
       position: fixed; top: 0; right: 0; bottom: 0;
       width: min(520px, 100%);
       z-index: 730;
-      transform: translateX(104%);
+      transform: translateX(104%); visibility: hidden;
       transition: transform .18s ease;
-      background: linear-gradient(180deg, var(--panel), #0b1324);
-      border-left: 1px solid var(--border);
-      box-shadow: var(--shadow);
-      padding: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
+      border-radius: var(--radius) 0 0 var(--radius);
+      padding: clamp(14px, 4vw, 22px);
+      display: flex; flex-direction: column; gap: 10px;
     }
-    .log-drawer.show { transform: translateX(0); }
-    .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-    .drawer-head h2 { margin: 0; font-size: 1.05rem; }
+    .log-drawer.show { transform: translateX(0); visibility: visible; }
     #log {
       min-height: 0;
       flex: 1;
       overflow: auto;
-      background: #070d18;
+      background: var(--inset);
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: 14px;
       padding: 12px;
     }
 
@@ -508,9 +519,7 @@
       width: fit-content;
       min-width: 0;
       max-width: 100%;
-      background: rgba(15, 23, 42, .88);
-      border: 1px solid rgba(148, 163, 184, .28);
-      box-shadow: 0 12px 40px rgba(0, 0, 0, .35);
+      background: var(--glass); border: 1px solid var(--border); box-shadow: var(--rim), var(--shadow);
       border-radius: 16px;
       padding: 10px 18px;
       color: var(--text);
@@ -526,14 +535,13 @@
       gap: 2px;
       overflow-wrap: anywhere;
     }
-    .toast.ok { border-color: rgba(34, 197, 94, .45); background: rgba(6, 40, 22, .9); }
-    .toast.err { border-color: rgba(248, 113, 113, .5); background: rgba(69, 10, 10, .9); }
-    .toast.warn { border-color: rgba(251, 191, 36, .45); background: rgba(66, 32, 6, .9); }
+    .toast.ok { background: var(--success-bg); color: var(--accent2); }
+    .toast.err { background: var(--danger-bg); color: var(--danger); }
+    .toast.warn { background: var(--warn-bg); color: var(--warn); }
     .toast .title, .toast .desc {
       min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word;
     }
-    .toast .desc { color: #cbd5e1; font-size: .8rem; max-width: min(46ch, 100%); }
-    .toast .desc { color: #cbd5e1; font-size: .8rem; max-width: 46ch; }
+    .toast .desc { color: inherit; font-size: .8rem; max-width: min(46ch, 100%); }
     @keyframes toastIn {
       from { opacity: 0; transform: translateY(-10px) scale(.98); }
       to { opacity: 1; transform: translateY(0) scale(1); }
@@ -542,15 +550,17 @@
       *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
     }
     @media (prefers-reduced-transparency: reduce) {
-      .glass, .toast { background: var(--panel2); backdrop-filter: none; -webkit-backdrop-filter: none; }
-      .settings-dialog::backdrop, .modal-backdrop, .drawer-backdrop { background: #040a15; backdrop-filter: none; -webkit-backdrop-filter: none; }
+      .glass { background: var(--panel2); }
+      .glass, .toast, .settings-dialog::backdrop, .exchange-dialog::backdrop, .modal-backdrop, .drawer-backdrop, #authGate { backdrop-filter: none; -webkit-backdrop-filter: none; }
+      .settings-dialog::backdrop, .exchange-dialog::backdrop, .modal-backdrop, .drawer-backdrop, #authGate { background: var(--bg); }
     }
   </style>
 </head>
 <body>
-  <div id="authGate" aria-modal="true" role="dialog">
+  <div id="authGate" aria-modal="true" role="dialog" aria-labelledby="authTitle">
     <div class="box">
-      <h2>访问受保护</h2>
+      <div class="badge">Check-in Hub</div>
+      <h2 id="authTitle" style="margin-top:12px">访问受保护</h2>
       <div class="desc">此 Check-in Hub 已启用访问密码。输入密码后可管理渠道并执行签到。</div>
       <label for="accessPassword">访问密码</label>
       <div class="secret-field">
@@ -560,7 +570,7 @@
       <div class="btns">
         <button id="btnAuthLogin" class="success" type="button">解锁进入</button>
       </div>
-      <div class="err" id="authError"></div>
+      <div class="err" id="authError" role="alert"></div>
       <div class="hint">密码在 Cloudflare 环境变量 <code>ACCESS_PASSWORD</code> 中配置；会话 Cookie 默认 7 天。</div>
     </div>
   </div>
@@ -572,27 +582,27 @@
         <h2 id="modalTitle">新增渠道</h2>
         <button id="btnCloseModal" class="secondary icon" type="button" aria-label="关闭">×</button>
       </div>
-      <div class="hint">新增/编辑渠道在弹窗中完成，保存后会回到首页卡片列表。</div>
       <input type="hidden" id="editId" />
-      <label>显示名称</label>
-      <input id="name" placeholder="例如：林夕公益 / 100x / Free Claude" />
+      <section class="subpanel">
+        <h3>基本信息</h3>
+        <label for="name">显示名称</label>
+        <input id="name" placeholder="例如：林夕公益 / 100x / Free Claude" />
+        <div class="row">
+          <div><label for="type">渠道类型</label><select id="type"></select></div>
+          <div><label for="baseUrl">站点 Base URL</label><input id="baseUrl" placeholder="https://example.com" /></div>
+        </div>
+      </section>
 
+      <section class="subpanel">
+        <h3>渠道配置</h3>
+        <div id="dynamicFields"></div>
+      </section>
+
+      <section class="subpanel">
+      <h3>签到与调度</h3>
       <div class="row">
         <div>
-          <label>渠道类型</label>
-          <select id="type"></select>
-        </div>
-        <div>
-          <label>站点 Base URL</label>
-          <input id="baseUrl" placeholder="https://example.com" />
-        </div>
-      </div>
-
-      <div id="dynamicFields"></div>
-
-      <div class="row">
-        <div>
-          <label>签到通道</label>
+          <label for="runnerSel">签到通道</label>
           <select id="runnerSel">
             <option value="worker">Worker 直连（默认；大多数站点）</option>
             <option value="gha_api">GitHub Actions · 纯 HTTP（被封 CDN-IP 的站）</option>
@@ -600,11 +610,11 @@
           </select>
         </div>
         <div>
-          <label>Turnstile SiteKey（仅浏览器通道；留空用 gorouter 默认）</label>
+          <label for="tsSiteKey">Turnstile SiteKey（仅浏览器通道；留空用 gorouter 默认）</label>
           <input id="tsSiteKey" placeholder="0x4AAAAAAELziOpg1Y2gFtAt" />
         </div>
         <div>
-          <label>该站用 Google reCAPTCHA v2</label>
+          <div class="hint">该站用 Google reCAPTCHA v2</div>
           <div class="check-row" style="margin:0">
             <input type="checkbox" id="rcCheck" />
             <label for="rcCheck">勾选后强制走「点站点签到按钮 + 点勾选框」（留空则自动探测）</label>
@@ -620,6 +630,7 @@
         <input type="checkbox" id="channelEnabled" checked />
         <label for="channelEnabled">启用（参与全部签到 / 定时任务）</label>
       </div>
+      </section>
 
       <div class="btns">
         <button id="btnSave" class="success">保存渠道</button>
@@ -629,7 +640,7 @@
       </div>
       <div class="hint">
         渠道默认自动同步到 Worker <code>CHECKIN_KV</code>（保存/签到/导入等变更会写入远端；打开面板优先从 KV 加载）。浏览器 <code>localStorage</code> 仅作离线缓存。<span id="kvHint"></span><br />
-        点击渠道卡片上的<strong>显示名称</strong>可直接打开对应站点。NewAPI OAuth 站通常无账密登录，需自行维护 Cookie / Token。
+        展开渠道卡片后点击站点地址可打开对应站点。NewAPI OAuth 站通常无账密登录，需自行维护 Cookie / Token。
       </div>
     </section>
   </div>
@@ -717,12 +728,12 @@
     <div class="drawer-head">
       <h2>运行日志</h2>
       <div class="toolbar-actions">
-        <button id="btnClearLog" class="secondary" style="padding:7px 10px;font-size:.82rem">清空</button>
+        <button id="btnClearLog" class="secondary" type="button">清空</button>
         <button id="btnCloseLog" class="secondary icon" type="button" aria-label="关闭日志">×</button>
       </div>
     </div>
     <div class="hint">按钮操作只弹出简短提示；完整请求结果与错误信息会保留在这里。</div>
-    <div id="log"></div>
+    <div id="log" role="region" aria-label="日志记录" tabindex="0"></div>
   </aside>
 
   <div id="toastStack" aria-live="polite" aria-atomic="true"></div>
@@ -742,7 +753,7 @@
     <section class="card hero" aria-labelledby="summaryTitle">
       <div class="hero-info">
         <div class="hero-ring" aria-hidden="true">
-          <svg viewBox="0 0 80 80" fill="none" stroke-width="6"><circle cx="40" cy="40" r="35" stroke="#ffffff22"/><circle id="checkinRing" cx="40" cy="40" r="35" pathLength="100" stroke="var(--accent2)" stroke-linecap="round" stroke-dasharray="0 100" visibility="hidden"/></svg>
+          <svg viewBox="0 0 80 80" fill="none" stroke-width="6"><circle cx="40" cy="40" r="35" stroke="var(--border)"/><circle id="checkinRing" cx="40" cy="40" r="35" pathLength="100" stroke="var(--accent2)" stroke-linecap="round" stroke-dasharray="0 100" visibility="hidden"/></svg>
           <strong id="checkinRate">—</strong>
         </div>
         <div class="hero-stats">
@@ -766,12 +777,26 @@
         <h2 id="settingsTitle">设置</h2>
         <form method="dialog"><button class="icon ghost" type="submit" aria-label="关闭设置" autofocus>×</button></form>
       </div>
-      <div class="toolbar-actions">
-        <div class="badge" id="adapterBadge">加载适配器中…</div>
-        <button id="btnExport" class="secondary" type="button">导出 JSON</button>
-        <button id="btnImport" class="secondary" type="button">导入 JSON</button>
-        <button id="btnLogout" class="ghost" type="button" style="display:none">退出登录</button>
+      <div class="subpanel settings-appearance">
+        <div>
+          <label for="appearanceMode">外观</label>
+          <p class="hint" id="appearanceHint">默认跟随浏览器；手动选择仅保存在当前浏览器。</p>
+        </div>
+        <select id="appearanceMode" aria-describedby="appearanceHint">
+          <option value="system">跟随浏览器</option>
+          <option value="light">浅色</option>
+          <option value="dark">深色</option>
+        </select>
       </div>
+      <section class="subpanel">
+        <h3>数据与会话</h3>
+        <div class="toolbar-actions">
+          <div class="badge" id="adapterBadge">加载适配器中…</div>
+          <button id="btnExport" class="secondary" type="button">导出 JSON</button>
+          <button id="btnImport" class="secondary" type="button">导入 JSON</button>
+          <button id="btnLogout" class="ghost" type="button" style="display:none">退出登录</button>
+        </div>
+      </section>
     <details class="card proxy-panel" id="proxyPanel">
       <summary>
         <h2>
@@ -786,7 +811,7 @@
             在「编辑渠道 → 渠道代理」中可以直接选择已启用的代理。自动模式会优先复用该渠道上次签到成功且仍可用的节点。<br />
             每行一个，支持 <code>socks5://</code>、<code>socks4://</code>、<code>http://</code>、<code>https://</code>，可带 <code>user:pass@</code> 和 <code>#备注</code>；省略协议按 socks5 处理。<br />
             <strong>浏览器兼容性</strong>：固定代理请使用免认证 SOCKS 或 HTTP(S) 代理。浏览器不支持 SOCKS 用户名密码认证。<br />
-            <strong style="color:#fca5a5">安全提示</strong>：签到时会带渠道 Cookie / 访问令牌，运行前会逐个校验代理有没有解密 TLS（对比证书指纹）。<strong>做中间人的代理会被自动拒用</strong>——2026-09-11 实测一批公开「住宅 SOCKS5」全部在换证书，用了等于把凭证明文交给代理方。
+            <strong style="color:var(--danger)">安全提示</strong>：签到时会带渠道 Cookie / 访问令牌，运行前会逐个校验代理有没有解密 TLS（对比证书指纹）。<strong>做中间人的代理会被自动拒用</strong>——2026-09-11 实测一批公开「住宅 SOCKS5」全部在换证书，用了等于把凭证明文交给代理方。
             <br /><strong>检测出口</strong>：推荐 GitHub，验证真实 HTTPS、TLS 证书和出口 IP；Worker 仅测握手，结果不代表 GitHub 可用。检测不会向代理发送渠道凭证，HTTPS 通过也不保证目标站一定能过盾。
             <br /><strong>可用性说明</strong>：绿色「HTTPS 可用」表示本次安全请求已通过；黄色「代理证书告警」不等于断线，现有 HTTPS 中继仍可尝试，但尚未确认可用，也不等于代理身份可信。红色「目标证书异常」会影响安全 HTTPS。未区分证书层级的旧结果请重新检测；所有结果都不保证目标站一定能过盾。
           </div>
@@ -1891,30 +1916,21 @@
                 ? "待确认"
                 : last.ok ? "成功" : "失败";
           const statusText = `${actionLabel(last.action || "")}${last.action ? " · " : ""}${short}`;
-          tag = `<span class="tag ${last.pending ? "compact" : last.ok ? "ok" : "err"}">${escapeHtml(statusText)}</span>`;
+          tag = `<span class="tag ${last.pending ? "warn" : last.ok ? "ok" : "err"}">${escapeHtml(statusText)}</span>`;
         }
         const failedAt = sortBy === "failed" && checkinStateHelpers.failedCheckinAt(ch);
         if (failedAt) {
           const time = new Date(failedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
           tag = `<span class="tag err">签到失败 · ${escapeHtml(time)}</span>` + (last?.at === failedAt ? "" : tag);
         }
-        if (!enabled) {
-          tag = `<span class="tag compact off">未启用</span>` + tag;
-        }
-        if (quotaText) {
-          tag += `<span class="tag quota">${escapeHtml(quotaText)}</span>`;
-        }
-        // 签到通道标签
-        const RUNNER_LABEL = { worker: "Worker", gha_api: "GHA·API", gha_browser: "GHA·浏览器" };
+        let scheduleTags = `<span class="tag compact" title="北京时间；到点后开始调度">每日 ${escapeHtml(ch.options?.checkinTime || "08:30")}（北京）</span>`;
         const runner = routingHelpers.channelRunner(ch);
-        if (runner !== "worker") {
-          tag += `<span class="tag compact" title="签到通过 GitHub Actions 执行">${RUNNER_LABEL[runner]}</span>`;
-        }
+        const runnerLabel = { gha_api: "GHA·API", gha_browser: "GHA·浏览器" }[runner];
+        if (runnerLabel) scheduleTags += `<span class="tag compact" title="签到通过 GitHub Actions 执行">${runnerLabel}</span>`;
         if (!last?.pending && ["fixed", "pool", "direct"].includes(last?.proxyRoute)) {
           const route = { fixed: "固定代理", pool: "自动代理", direct: "直连" }[last.proxyRoute];
-          tag += `<span class="tag compact" title="最近一次签到实际使用的连接方式">上次：${route}</span>`;
+          scheduleTags += `<span class="tag compact" title="最近一次签到实际使用的连接方式">上次：${route}</span>`;
         }
-        tag += `<span class="tag compact" title="北京时间；到点后开始调度">每日 ${escapeHtml(ch.options?.checkinTime || "08:30")}（北京）</span>`;
         const detail = resultDetail(last, resultText, ch);
         const [state, at] = states.get(ch);
         const [status, statusClass] = channelStatus[state];
@@ -1933,47 +1949,49 @@
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
             </summary>
             <div class="channel-body">
-            <div class="top">
-              <div>
-                <div class="meta">${siteHtml}</div>
+              <section class="detail-block">
+                <h3>渠道信息</h3>
+                ${siteHtml ? `<div class="meta">${siteHtml}</div>` : ""}
+                <div class="tags">${scheduleTags}</div>
+                ${quotaText ? `<div class="channel-balance"><small>余额与用量</small><strong>${escapeHtml(quotaText)}</strong></div>` : ""}
                 ${usageMarkup(ch)}
-                ${keepaliveMarkup(ch)}
+              </section>
+              <section class="detail-block">
+                <h3>最近结果</h3>
                 <div class="tags">${tag}</div>
-              </div>
-              <div class="enable-wrap">
-                <label title="关闭后不参与「全部签到」与定时任务；单卡操作仍可用">
-                  <input type="checkbox" data-enable-toggle ${enabled ? "checked" : ""} />
-                  启用
-                </label>
-                ${usageHelpers.supports(ch.type) ? `<label title="开启后同步模型调用时间，并在每日签到报告中汇报；默认关闭">
-                  <input type="checkbox" data-usage-toggle ${usageHelpers.enabled(ch) ? "checked" : ""} />
-                  最近调用
-                </label>` : ""}
-                ${
-                  supportsLottery(ch.type)
-                    ? `<label title="签到成功后自动把今日剩余次数一次抽完；结果随签到一起推送（默认只花免费额度）">
-                  <input type="checkbox" data-lottery-toggle ${autoLotteryOnCh(ch) ? "checked" : ""} />
-                  自动抽奖
-                </label>`
-                    : ""
-                }
-                ${keepaliveHelpers.supports(ch.type) ? `<label title="按设定的空闲时间发送一次配置消息，可能产生模型调用费用">
-                  <input type="checkbox" data-keepalive-toggle ${keepaliveHelpers.enabled(ch) ? "checked" : ""} />
-                  API 保活
-                </label>` : ""}
-              </div>
-            </div>
-            ${detail}
-            <div class="actions">
-              <button data-act="checkin" class="success">签到</button>
-              ${extraButtons(ch.type, ch.id)}
-              <button data-act="me" class="secondary">余额</button>
-              ${keepaliveHelpers.supports(ch.type) ? `<button data-act="keepaliveTest" class="secondary" title="使用已保存的 API Key、模型与消息立即调用一次，可能产生费用" aria-busy="${keepaliveTests.has(ch.id)}" ${keepaliveTests.has(ch.id) ? "disabled" : ""}>${keepaliveTests.has(ch.id) ? "测试中…" : "测试保活"}</button>` : ""}
-              <button data-act="copy" class="secondary" title="复制渠道配置并新建账号">复制</button>
-              <button data-act="log" class="secondary" title="查看该渠道最近一次结果与日志">日志</button>
-              <button data-act="edit" class="secondary" title="编辑 / 状态 / 登录校验">编辑</button>
-              <button data-act="delete" class="danger" title="删除渠道">删除</button>
-            </div>
+                ${detail}
+                ${keepaliveMarkup(ch)}
+              </section>
+              <section class="detail-block">
+                <h3>渠道开关</h3>
+                <div class="enable-wrap">
+                  <label title="关闭后不参与「全部签到」与定时任务；单卡操作仍可用">
+                    <input type="checkbox" data-enable-toggle ${enabled ? "checked" : ""} /> 启用
+                  </label>
+                  ${usageHelpers.supports(ch.type) ? `<label title="开启后同步模型调用时间，并在每日签到报告中汇报；默认关闭">
+                    <input type="checkbox" data-usage-toggle ${usageHelpers.enabled(ch) ? "checked" : ""} /> 最近调用
+                  </label>` : ""}
+                  ${supportsLottery(ch.type) ? `<label title="签到成功后自动把今日剩余次数一次抽完；结果随签到一起推送（默认只花免费额度）">
+                    <input type="checkbox" data-lottery-toggle ${autoLotteryOnCh(ch) ? "checked" : ""} /> 自动抽奖
+                  </label>` : ""}
+                  ${keepaliveHelpers.supports(ch.type) ? `<label title="按设定的空闲时间发送一次配置消息，可能产生模型调用费用">
+                    <input type="checkbox" data-keepalive-toggle ${keepaliveHelpers.enabled(ch) ? "checked" : ""} /> API 保活
+                  </label>` : ""}
+                </div>
+              </section>
+              <section class="detail-block">
+                <h3>渠道操作</h3>
+                <div class="actions">
+                  <button data-act="checkin" class="success">签到</button>
+                  <button data-act="me" class="secondary">余额</button>
+                  <button data-act="log" class="secondary" title="查看该渠道最近一次结果与日志">日志</button>
+                  <button data-act="edit" class="secondary" title="编辑 / 状态 / 登录校验">编辑</button>
+                  ${extraButtons(ch.type, ch.id)}
+                  ${keepaliveHelpers.supports(ch.type) ? `<button data-act="keepaliveTest" class="secondary" title="使用已保存的 API Key、模型与消息立即调用一次，可能产生费用" aria-busy="${keepaliveTests.has(ch.id)}" ${keepaliveTests.has(ch.id) ? "disabled" : ""}>${keepaliveTests.has(ch.id) ? "测试中…" : "测试保活"}</button>` : ""}
+                  <button data-act="copy" class="secondary" title="复制渠道配置并新建账号">复制</button>
+                  <button data-act="delete" class="danger" title="删除渠道">删除</button>
+                </div>
+              </section>
             </div>
           </details>
         `;
@@ -2781,6 +2799,15 @@
     $("btnCloseLog").addEventListener("click", closeLogDrawer);
     $("logBackdrop").addEventListener("click", closeLogDrawer);
     const settingsDialog = $("settingsDialog");
+    const appearanceMode = $("appearanceMode");
+    appearanceMode.value = appearance;
+    appearanceMode.addEventListener("change", () => {
+      applyAppearance(appearanceMode.value);
+      try {
+        if (appearance === "system") localStorage.removeItem(appearanceKey);
+        else localStorage.setItem(appearanceKey, appearance);
+      } catch { /* Still apply the choice until this page closes. */ }
+    });
     $("btnOpenSettings").addEventListener("click", () => {
       settingsDialog.append($("toastStack"));
       settingsDialog.showModal();
