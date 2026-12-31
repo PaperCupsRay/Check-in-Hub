@@ -1,22 +1,26 @@
 /** Shared secret discovery and text/value sanitization; output surfaces supply their own policy. */
 export function collectSecrets(value, { allValues = false } = {}) {
   const secrets = new Set();
-  const add = value => {
-    secrets.add(value);
-    try { secrets.add(encodeURIComponent(value)); } catch { /* malformed unicode still matches literally */ }
-  };
-  const visit = (item, key = "") => {
+  // This function is serialized into the panel. Nested named callbacks would depend on Wrangler's __name helper.
+  const pending = [["", value]];
+  while (pending.length) {
+    const [key, item] = pending.pop();
     if (typeof item === "string") {
       const sensitive = /password|pass|cookie|session|token|secret|username|email|authorization|api.?key/i.test(key);
-      if (item && (sensitive || allValues && item.length >= 4)) add(item);
+      if (item && (sensitive || allValues && item.length >= 4)) secrets.add(item);
       if (/cookie/i.test(key)) for (const pair of item.split(";")) {
         const separator = pair.indexOf("="), token = separator >= 0 ? pair.slice(separator + 1).trim() : "";
-        if (token) add(token);
+        if (token) secrets.add(token);
       }
-    } else if (Array.isArray(item)) item.forEach(child => visit(child, key));
-    else if (item && typeof item === "object") Object.entries(item).forEach(([name, child]) => visit(child, name));
-  };
-  visit(value);
+    } else if (Array.isArray(item)) {
+      for (const child of item) pending.push([key, child]);
+    } else if (item && typeof item === "object") {
+      for (const entry of Object.entries(item)) pending.push(entry);
+    }
+  }
+  for (const secret of [...secrets]) {
+    try { secrets.add(encodeURIComponent(secret)); } catch { /* malformed unicode still matches literally */ }
+  }
   return [...secrets].sort((a, b) => b.length - a.length);
 }
 

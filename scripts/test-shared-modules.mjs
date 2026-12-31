@@ -391,6 +391,7 @@ test("browser helper factories remain self-contained after Worker-style bundling
       export { createRoutingHelpers } from "./src/channel-capabilities.js";
       export { createCheckinStateHelpers } from "./src/channel-state.js";
       export { normalizeCookie } from "./src/cookies.js";
+      export { collectSecrets, redactText, redactValue } from "./src/redaction.js";
     `, resolveDir: fileURLToPath(new URL("../", import.meta.url)) },
     bundle: true, write: false, format: "iife", globalName: "shared", platform: "browser", target: "es2022", keepNames: true, minify });
     const bundled = vm.runInNewContext(result.outputFiles[0].text + "; shared;");
@@ -401,7 +402,14 @@ test("browser helper factories remain self-contained after Worker-style bundling
       routing: (${bundled.createRoutingHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)}),
       state: (${bundled.createCheckinStateHelpers.toString()})(),
       normalize: (${bundled.normalizeCookie.toString()}),
+      collectSecrets: (${bundled.collectSecrets.toString()}),
+      redactText: (${bundled.redactText.toString()}),
+      redactValue: (${bundled.redactValue.toString()}),
     })`);
+    const secrets = isolated.collectSecrets([{ auth: { cookie: "key=private-value", token: ["private token"] } }]);
+    const masked = isolated.redactValue({ nested: [{ message: "private-value private%20token" }] },
+      text => isolated.redactText(text, { secrets }));
+    assert.equal(masked.nested[0].message, "[redacted] [redacted]");
     assert.equal(isolated.quota.formatUsd(0.0005), "$0.0005");
     assert.equal(isolated.quota.extractQuotaInfo("sub2api", { user: { balance: 10 } }).quotaPerUnit, 1);
     assert.equal(isolated.credentials.applyChannelTokens(channel(), { accessToken: "fresh" }).auth.token, "fresh");
