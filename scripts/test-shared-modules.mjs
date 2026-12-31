@@ -367,7 +367,7 @@ test("served panel embeds executable shared helpers, with browser and backend pa
   assert.equal(helpers.routingHelpers.channelRunner(channel({ options: { proxyUrl: "http://proxy.invalid" } })), "gha_api");
   assert.equal(helpers.normalizeCookieValue("Cookie: session=example"), normalizeCookie("Cookie: session=example"));
   const functionSource = name => { const start = script.indexOf(`    function ${name}(`); return script.slice(start, script.indexOf("\n    }", start) + 6); };
-  const ui = vm.runInNewContext(["numOrNull", "pickQuotaPerUnit", "formatUsdAmount", "formatUsdFromQuota", "moneyLabel", "formatQuotaLine", "buildSummary"]
+  const ui = vm.runInNewContext(["numOrNull", "fmtNum", "pickQuotaPerUnit", "formatUsdAmount", "formatUsdFromQuota", "moneyLabel", "formatQuotaLine", "buildSummary"]
     .map(functionSource).join("\n") + "; ({ buildSummary, formatQuotaLine })", { quotaHelpers: helpers.quotaHelpers, actionLabel: x => x });
   const data = { ok: true, result: { reward: 10, balance: 89.99 } };
   const summary = ui.buildSummary("checkin", data, "sub2api");
@@ -375,6 +375,13 @@ test("served panel embeds executable shared helpers, with browser and backend pa
   assert.doesNotMatch(summary, /\$0\.0000/);
   assert.ok(!ui.buildSummary("checkin", { ok: true, result: { balance: 873, rewardPoints: 5 }, message: "5 鸡腿" }, "nodeseek").includes("$"));
   assert.equal(ui.formatQuotaLine("sub2api", extractQuotaInfo("sub2api", { user: { balance: 12.34 } })), "余额 $12.34");
+  const before = extractQuotaInfo("sub2api", { user: { raw: { balance: 9, free_balance: 80, activity_score: 3 } } });
+  const after = extractQuotaInfo("sub2api", { result: { balance: 9, lottery: { result: { status: { balance: 7, freeBalance: 0 } } } } }, before);
+  assert.equal(ui.formatQuotaLine("sub2api", after), "余额 $7.00 · 免费额度 0 · 活动分 3");
+  const vip = extractQuotaInfo("sub2api", { user: { raw: { balance: 0, vip_balance: "10.25", unrelated: "ignore" } } });
+  assert.equal(ui.formatQuotaLine("sub2api", extractQuotaInfo("sub2api", { quotaInfo: vip })), "普通余额 $0.00 · VIP 余额 $10.25");
+  assert.equal(vip.unrelated, undefined);
+  assert.equal(ui.formatQuotaLine("newapi", {walletQuota: 0, giftQuota: 200, totalQuota: 200, quotaPerUnit: 100}), "钱包 $0.00 · 赠送 $2.00 · 总额度 $2.00");
   const standalone = vm.runInNewContext(`(${createQuotaHelpers.toString()})(${JSON.stringify(CHANNEL_CAPABILITIES)})`);
   assert.equal(standalone.extractQuotaInfo("sub2api", data).lastReward, 10);
   assert.equal(createCredentialHelpers().applyChannelTokens(channel(), { token: "fresh" }).auth.accessToken, "fresh");

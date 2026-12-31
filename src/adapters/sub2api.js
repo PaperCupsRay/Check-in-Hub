@@ -1,4 +1,4 @@
-import { formatUsd as sharedFormatUsd } from "../quota.js";
+import { formatUsd as sharedFormatUsd, walletProfile } from "../quota.js";
 import { joinUrl } from "../http-response.js";
 import { channelFetch } from "../channel-transport.js";
 import { readCheckinResponse, classifyCheckinFailure, classifyCheckinException } from "../checkin-errors.js";
@@ -807,10 +807,20 @@ export const sub2apiAdapter = {
           raw: data,
         };
       }
+      const user = normalizeUser(data);
+      if (walletProfile(channel.baseUrl) === "k40" && (user.raw.free_balance == null || user.raw.activity_score == null)) {
+        try {
+          const current = await this.lotteryStatus(channel, { token });
+          if (current.ok) {
+            user.freeBalance = current.status.freeBalance ?? user.raw.free_balance;
+            user.activityScore = current.status.activityScore ?? user.raw.activity_score;
+          }
+        } catch { /* The primary balance is still valid. */ }
+      }
       return {
         ok: true,
         httpStatus: res.status,
-        user: normalizeUser(data),
+        user,
         message: data.message || "ok",
         raw: data,
       };
@@ -1156,6 +1166,29 @@ export const sub2apiAdapter = {
       tokens: r.tokens || null,
       lottery,
     };
+  },
+
+  // Only these forks have separate wallets that the ordinary check-in receipt omits.
+  async afterCheckin(channel, signed) {
+    const profile = walletProfile(channel.baseUrl);
+    const token = pickAuth(channel).accessToken;
+    if (!token || signed.user) return signed;
+    if (profile === "k40") {
+      const snapshot = signed.result?.lottery?.result?.status || signed.result?.raw?.data;
+      if ((snapshot?.freeBalance ?? snapshot?.free_balance) != null && (snapshot.activityScore ?? snapshot.activity_score) != null) return signed;
+      const current = await this.lotteryStatus(channel, { token }); // GET only, never draw here.
+      if (current.ok) {
+        const { balance, freeBalance, activityScore } = current.status;
+        return { ...signed, user: { balance, freeBalance, activityScore } };
+      }
+    } else if (profile === "chatflow" && signed.result?.raw?.data?.vip_balance == null) {
+      const current = await this.request(channel, `/api/v1/auth/me?timezone=${encodeURIComponent(timezoneOf(channel))}`, { token });
+      if (current.ok && current.data?.code === 0) {
+        const { balance, vip_balance: vipBalance } = current.data.data || {};
+        return { ...signed, user: { balance, vipBalance } };
+      }
+    }
+    return signed;
   },
 
   async checkin(channel) {

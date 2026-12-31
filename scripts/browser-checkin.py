@@ -49,8 +49,6 @@ IN_CI = bool(os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI"))
 # 不要图省事改回无头，那等于把浏览器通道废掉。
 HEADLESS = (os.environ.get("CHECKIN_HEADLESS") or "true") != "false"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
-# gorouter 全站默认 sitekey（kppq66 内置值）；其他站用渠道 options.turnstileSiteKey 覆盖
-DEFAULT_SITEKEY = "0x4AAAAAAELziOpg1Y2gFtAt"
 # UA 必须与 CloakBrowser 内核版本一致（chromium-146）：报更高版本号（如 150）会造成
 # UA 与真实指纹不匹配，Cloudflare 静默不签发 challenge（render 成功但永不出 token）。
 
@@ -922,7 +920,7 @@ def quota_usd(quota, per_unit=500000):
     return f"${n:.4f}" if 0 < abs(n) < 0.01 else f"${n:.2f}"
 
 
-ALREADY_RE = re.compile(r"已签到|重复签到|重复领取|重复打卡|already", re.I)
+ALREADY_RE = re.compile(r"已签到|重复签到|重复领取|重复打卡|already\s+(?:checked[ -]?in|signed[ -]?in|claimed)", re.I)
 
 
 def is_already_checked_in(body):
@@ -961,8 +959,10 @@ def checkin_ok(body, status):
     """
     if status != 200 or not isinstance(body, dict):
         return False
-    if body.get("success"):
+    if body.get("success") is True:
         return True
+    if body.get("success") is False:
+        return is_already_checked_in(body)
     data = body.get("data")
     if isinstance(data, dict) and (data.get("quota_awarded") or data.get("checkin_date")):
         return True
@@ -2474,8 +2474,8 @@ async def inpage_checkin_status(page, token, tz="Asia/Shanghai", user_id=""):
                     .find(x => (x.checkin_date || x.check_in_date) === ymd);
                 return {
                     httpStatus: r.status,
-                    ok: r.status < 400 && !(b && b.success === false),
-                    checkedInToday: !!(stats.checked_in_today ?? d.checked_in_today),
+                    ok: r.ok && !!b && b.success !== false,
+                    checkedInToday: [true, 1, 'true', '1'].includes(stats.checked_in_today ?? d.checked_in_today ?? stats.checkedInToday ?? d.checkedInToday ?? !!rec),
                     reward: rec ? (rec.quota_awarded ?? rec.quota ?? null) : null,
                     checkinCount: stats.checkin_count ?? stats.total_checkins ?? d.checkin_count ?? null,
                 };
@@ -2495,7 +2495,7 @@ async def confirm_checked_in(page, token, name, tz="Asia/Shanghai", user_id=""):
         return None
     # 只有「查询本身可信」才采信它：403/挑战页也会返回 checked_in_today 缺省 false，
     # 但那种情况属于查不到，绝不能拿它当结论。
-    if not st.get("ok") or not st.get("checkedInToday"):
+    if not isinstance(st, dict) or not st.get("ok") or not st.get("checkedInToday"):
         return None
     money = quota_usd(st["reward"]) if st.get("reward") else None
     msg = "今日已签到（状态查询确认）" + (f"，今日奖励 {money}" if money else "")
@@ -3329,6 +3329,20 @@ async def recaptcha_site_ui_checkin(page, name, base, token, tz="Asia/Shanghai")
     }
 
 
+def checkin_verification_refusal(body, status):
+    """Only an explicit check-in refusal counts, never a login flag or an outage."""
+    if status not in (200, 400, 403, 422) or not isinstance(body, dict) or body.get("success") is True:
+        return ""
+    nested = body.get("data") if isinstance(body.get("data"), dict) else {}
+    for value in (body.get("code"), body.get("message"), body.get("msg"), body.get("error"), nested.get("message")):
+        if not isinstance(value, str) or re.search(r"登录|注册|login|sign[ -]?in|not required|无需|未启用|disabled|<html", value, re.I):
+            continue
+        vendor = re.search(r"turnstile|hcaptcha|recaptcha|人机验证|人机校验", value, re.I)
+        if vendor and re.search(r"为空|不能为空|缺少|需要|请完成|未通过|失败|无效|过期|required|missing|invalid|failed|empty|expired", value, re.I):
+            return vendor.group().lower()
+    return ""
+
+
 async def checkin_one(channel, proxy=None) -> dict:
     """单渠道：开浏览器 → 先直签 → 按接口要求取验证码再重试。
 
@@ -3347,7 +3361,6 @@ async def checkin_one(channel, proxy=None) -> dict:
     """
     name = channel.get("name", "unnamed")
     base = channel["baseUrl"].rstrip("/")
-    sitekey = (channel.get("options") or {}).get("turnstileSiteKey") or DEFAULT_SITEKEY
     auth = channel.get("auth") or {}
     cookie_raw = auth.get("cookie") or ""
     token = auth.get("token") or ""
@@ -3407,13 +3420,29 @@ async def checkin_one(channel, proxy=None) -> dict:
         log(f"  🧪 {name}: 先不带验证码 token 直签 ...")
         pre = await inpage_checkin(page, token, None, user_id)
         pb = pre.get("body") if isinstance(pre.get("body"), dict) else {}
-        pmsg = str(pb.get("message") or pb.get("code") or "")[:120]
-        if checkin_ok(pb, pre.get("status")):
+        pmsg = str(pb.get("message") or pb.get("msg") or pb.get("code") or "")[:120]
+        code = pre.get("status")
+        if checkin_ok(pb, code) or (code in (400, 409) and is_already_checked_in(pb)):
             res = {"name": name, "ok": True,
                    "message": checkin_message(True, pb, pre.get("status"))}
             await attach_quota(page, res, token, user_id)
             return res
-        log(f"  🧪 {name}: 直签被拒（HTTP {pre.get('status')}：{pmsg or str(pb)[:100]}）")
+        log(f"  {name}: 直签未成功（HTTP {code}）")
+        refusal = checkin_verification_refusal(pb, code)
+        # Future has no check-in-specific declaration. Never substitute a login widget or another site's key.
+        future = urllib.parse.urlsplit(base).hostname == "api.futureppo.top"
+        if future or (not refusal and re.search(r"turnstile|hcaptcha|recaptcha|人机验证|人机校验", pmsg, re.I)):
+            done = await confirm_checked_in(page, token, name, tz, user_id)
+            if done:
+                await attach_quota(page, done, token, user_id)
+                return done
+            if refusal:
+                label = "Turnstile" if refusal == "turnstile" else "人机"
+                return {"name": name, "ok": False, "retryable": False,
+                        "message": f"签到接口明确要求 {label} 验证，请打开站点手动完成签到"}
+            reason = pmsg if not re.search(r"turnstile|captcha|人机验证|人机校验", pmsg, re.I) else "未确认签到需要验证，请检查站点返回状态"
+            return {"name": name, "ok": False, "retryable": code in (403, 429) or (isinstance(code, int) and code >= 500),
+                    "message": f"签到未成功 HTTP {code}：{reason or '未返回有效结果'}"}
         if (re.search(r"recaptcha|g-recaptcha", pmsg, re.I) or
                 (human_verification_missing(pb) == "empty" and
                  (channel.get("options") or {}).get("recaptchaSiteKey"))):
@@ -3526,8 +3555,8 @@ async def checkin_one(channel, proxy=None) -> dict:
             except Exception as e:  # noqa: BLE001
                 log(f"  ⚠️ {name}: sitekey 获取失败 {e}")
         if not sitekey:
-            sitekey = DEFAULT_SITEKEY
-        log(f"  🔑 {name}: 最终 sitekey = {str(sitekey)[:24]}")
+            return {"name": name, "ok": False, "retryable": False,
+                    "message": "签到验证信息不完整，请在站点手动完成签到"}
 
         # 挂载一次（api.js 在 GHA 上可能要几秒才就绪，注入后必须等 onload 触发 render，
         # 否则往下走时 window.turnstile 还不存在 —— 之前 gorouter 的 hasTurnstile:false）

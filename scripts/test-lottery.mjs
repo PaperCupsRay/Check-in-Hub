@@ -857,9 +857,19 @@ try {
     ok(calls.map((call) => call.u.pathname).join(",") === "/api/v1/check-in,/api/v1/redeem/checkin,/api/v1/user/checkin", "星驰按预期请求回退路径");
 
     calls = mockFetch({
+      "GET /api/v1/auth/me": () => json(200, { code: 0, data: { balance: 0 } }),
+      "GET /api/v1/lottery/status": () => json(200, STATUS_BODY({ free_balance: 600, activity_score: 0 })),
+    });
+    const wallets = await sub2apiAdapter.me(ch());
+    ok(wallets.user?.balance === 0 && wallets.user?.freeBalance === 600 && wallets.user?.activityScore === 0,
+      "林夕手动查余额可补齐其余资产");
+    ok(calls.length === 2 && calls.every(call => call.method === "GET"), "查余额只用只读接口");
+
+    calls = mockFetch({
       "POST /api/v1/check-in": () => new Response("Not Found", { status: 404 }),
       "POST /api/v1/redeem/checkin": () => new Response("Not Found", { status: 404 }),
       "POST /api/v1/user/checkin": () => json(400, { code: 400, message: "already checked in today" }),
+      "GET /api/v1/lottery/status": () => json(200, STATUS_BODY({ free_balance: 0, activity_score: 23 })),
       "GET /api/v1/usage": () => json(200, { code: 0, data: { items: [] } }),
     });
     const alreadyCheckedIn = await runAction("sub2api", "checkin", ch({}, { trackUsage: true }));
@@ -867,8 +877,10 @@ try {
     ok(alreadyCheckedIn.result.alreadyCheckedIn === true, "保留已签到标记");
     ok(alreadyCheckedIn.attempts === 1, "已签到不重试、不降级", String(alreadyCheckedIn.attempts));
     ok(calls.filter(call => call.method === "POST").length === 3 && calls.at(-1).u.pathname === "/api/v1/usage", "只探测三种签到路径，再查询一次调用日志", String(calls.length));
+    ok(alreadyCheckedIn.user?.freeBalance === 0 && alreadyCheckedIn.user.activityScore === 23, "林夕同步免费额度与活动分，未执行抽奖");
 
     // chatflowsai 自建签到页（HAR）：POST /api/checkin 无请求体，成功回 amount/balance
+    const chatChannel = { ...ch({}, { trackUsage: true }), baseUrl: "https://ai.chatflowsai.com" };
     const legacy404 = {
       "POST /api/v1/check-in": () => new Response("Not Found", { status: 404 }),
       "POST /api/v1/redeem/checkin": () => new Response("Not Found", { status: 404 }),
@@ -881,21 +893,24 @@ try {
         message: "success",
         data: { user_id: 1, period_key: "2026-11-20", amount: 50, checked_in_at: "2026-11-20T06:30:00Z", balance: 1234.5, next_reset_at: "2026-11-21T04:00:00Z" },
       }),
+      "GET /api/v1/auth/me": () => json(200, { code: 0, data: { balance: 1234.5, vip_balance: 0 } }),
       "GET /api/v1/usage": () => json(200, { code: 0, data: { items: [] } }),
     });
-    const chatflow = await runAction("sub2api", "checkin", ch({}, { trackUsage: true }));
+    const chatflow = await runAction("sub2api", "checkin", chatChannel);
     ok(chatflow.ok === true, "chatflow：三条旧路径 404 后回退 /api/checkin", chatflow.message);
     ok(chatflow.result.reward === 50 && chatflow.result.balance === 1234.5, "chatflow amount/balance 正常解析", JSON.stringify(chatflow.result));
-    ok(calls.map((call) => call.u.pathname).join(",") === "/api/v1/check-in,/api/v1/redeem/checkin,/api/v1/user/checkin,/api/checkin,/api/v1/usage", "chatflow 按预期顺序请求并同步调用日志");
+    ok(chatflow.user?.balance === 1234.5 && chatflow.user.vipBalance === 0, "Chatflow 同步普通和 VIP 余额，包括零值");
+    ok(calls.map((call) => call.u.pathname).join(",") === "/api/v1/check-in,/api/v1/redeem/checkin,/api/v1/user/checkin,/api/checkin,/api/v1/auth/me,/api/v1/usage", "chatflow 签到后只查一次账户和调用日志");
     ok(calls[3].body === undefined, "chatflow POST 不带请求体（与 HAR 一致）");
     ok(calls[3].headers.Authorization === `Bearer ${TOKEN}`, "chatflow 用 Bearer 鉴权", calls[3].headers.Authorization);
 
     calls = mockFetch({
       ...legacy404,
       "POST /api/checkin": () => json(409, { code: 409, message: "本轮已签到" }),
+      "GET /api/v1/auth/me": () => new Response(null, { status: 503 }),
       "GET /api/v1/usage": () => json(200, { code: 0, data: { items: [] } }),
     });
-    const chatflowAgain = await runAction("sub2api", "checkin", ch({}, { trackUsage: true }));
+    const chatflowAgain = await runAction("sub2api", "checkin", chatChannel);
     ok(chatflowAgain.ok === true && chatflowAgain.result.alreadyCheckedIn === true, "chatflow 409 按今日已签到处理", chatflowAgain.message);
     ok(chatflowAgain.attempts === 1 && calls.filter(call => call.method === "POST").length === 4, "chatflow 已签到不重试", `${chatflowAgain.attempts}/${calls.length}`);
 

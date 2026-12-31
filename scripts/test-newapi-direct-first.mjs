@@ -45,7 +45,9 @@ try {
   assert.equal(posts.length, 1);
   console.log('PASS real Turnstile refusal without token requests browser fallback');
 
-  for (const [status, message] of [[401, 'Unauthorized'], [429, 'Too many requests'], [500, 'Internal error'], [200, '余额不足']]) {
+  for (const [status, message] of [[401, 'Unauthorized'], [429, 'Too many requests'], [500, 'Internal error'], [200, '余额不足'],
+    [200, 'turnstile_check: true'], [200, '登录需要 Turnstile'], [200, 'Turnstile not required'],
+    [429, 'Turnstile required'], [503, 'Turnstile service failed']]) {
     mock([json({ success: false, message, data: { turnstile_check: true, turnstile_site_key: 'login-only' } }, status)]);
     result = await adapter.checkin(channel);
     assert.equal(result.ok, false);
@@ -54,6 +56,15 @@ try {
   }
   console.log('PASS authentication/rate-limit/server/business failures never use captcha token');
 
+  mock([json({ success: true })], { already: 'false' });
+  result = await adapter.checkin(channel);
+  assert.equal(posts.length, 1);
+  assert.equal(result.ok, true);
+
+  mock([json({success: false, data: {already_checked_in: true}}, 409)]);
+  result = await adapter.checkin(channel);
+  assert.equal(result.ok, true);
+  assert.equal(posts.length, 1);
   mock([], { already: true });
   result = await adapter.checkin(channel);
   assert.equal(result.ok, true);

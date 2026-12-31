@@ -30,6 +30,8 @@ export function turnstileNotice(result, message = result?.message || result?.sum
   const diagnostic = result.diagnostic;
   if (diagnostic?.code && !["WAF_CHALLENGE", "NETWORK_ERROR"].includes(diagnostic.code)) return "";
   if (diagnostic?.verification !== "turnstile" && !/turnstile/i.test(text)) return "";
+  if (!diagnostic?.verification && /turnstile_check\b|登录.{0,10}turnstile|turnstile.{0,10}(?:登录|disabled|not required)|无需.{0,10}turnstile/i.test(text) && !/签到接口明确要求/.test(text)) return "";
+  if (/签到接口明确要求 Turnstile/.test(text)) return "签到接口要求 Turnstile，请在站点手动签到";
   if (/验证脚本.*加载失败|(?:script|widget) (?:load failed|failed to load)/i.test(text)) return "Turnstile 验证脚本加载失败";
   if (/等待验证组件加载超时|未能确认验证组件|组件未就绪/.test(text)) return "未能确认 Turnstile 验证组件是否就绪";
   if (/等待验证完成超时/.test(text)) return "已检测到 Turnstile 组件，但验证未完成";

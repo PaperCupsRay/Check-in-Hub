@@ -33,7 +33,7 @@ class Page:
 
 
 class DirectFirst(unittest.IsolatedAsyncioTestCase):
-    async def run_case(self, replies, *, site_status=None, already=False, options=None):
+    async def run_case(self, replies, *, site_status=None, already=False, options=None, future=False, confirmed_after=False):
         page = Page()
 
         @contextlib.asynccontextmanager
@@ -57,6 +57,10 @@ class DirectFirst(unittest.IsolatedAsyncioTestCase):
         }
         channel = {'name': 'future', 'baseUrl': 'https://future.example.test',
                    'auth': {'cookie': 'session=fixture'}, 'options': {'turnstileSiteKey': 'fixture-key', **(options or {})}}
+        if future:
+            channel.update(type='newapi', baseUrl='https://api.futureppo.top', options={'runner': 'gha_browser'})
+        if confirmed_after:
+            mocks['confirm_checked_in'].side_effect = [None, {'ok': True}]
         with patch.multiple(mod, **mocks):
             result = await mod.checkin_one(channel)
         return result, page, mocks
@@ -92,6 +96,35 @@ class DirectFirst(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(requests, [(step, expected) for step in ('status', 'checkin', 'balance')])
         for uid in ['', '0', 'bad', '42\r\nX-Other: test']:
             self.assertEqual(json.loads(mod.auth_headers_js('', uid)), {})
+
+    async def test_future_uses_checkin_evidence_not_global_verification(self):
+        cases = [
+            (200, {'success': True, 'data': {'turnstile_check': True}}, True, False),
+            (409, {'success': False, 'data': {'already_checked_in': True}}, True, False),
+            (200, {'success': False, 'message': '登录需要 Turnstile'}, False, False),
+            (200, {'success': False, 'message': 'turnstile_check: true'}, False, False),
+            (200, {'success': False, 'message': '余额不足', 'data': {'checkin_date': '2026-01-01'}}, False, False),
+            (401, {'message': 'Unauthorized'}, False, False),
+            (429, {'message': 'Turnstile required'}, False, False),
+            (503, {'message': 'Turnstile service failed'}, False, False),
+            (200, {'success': False, 'message': 'Turnstile token 为空'}, False, True),
+            (403, {'message': 'Rejected', 'code': 'TURNSTILE_REQUIRED'}, False, True),
+        ]
+        for status, body, ok, manual in cases:
+            with self.subTest(status=status, body=body):
+                result, page, mocks = await self.run_case([{'status': status, 'body': body}], future=True)
+                self.assertEqual(result['ok'], ok)
+                self.assertEqual('手动完成签到' in result.get('message', ''), manual)
+                if manual:
+                    self.assertFalse(mod.browser_retryable(result))
+                self.assertEqual(mocks['inpage_checkin'].await_count, 1)
+                self.assertIsNone(mocks['inpage_checkin'].await_args.args[2])
+                for method in ['read_site_status', 'selfmounted_captcha_checkin', 'captcha_checkin', 'wait_any_token']:
+                    mocks[method].assert_not_awaited()
+                self.assertEqual(page.evaluations, [])
+        result, _, mocks = await self.run_case([{'status': 200, 'body': {'message': 'Turnstile token 为空'}}], future=True, confirmed_after=True)
+        self.assertTrue(result['ok'])
+        self.assertEqual(mocks['inpage_checkin'].await_count, 1)
 
     async def test_direct_success_skips_even_declared_captcha(self):
         for flags in [{'turnstile_check': True}, {'checkin_turnstile_check': True, 'checkin_hcaptcha_check': True}]:

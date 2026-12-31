@@ -24,6 +24,29 @@ export function createQuotaHelpers(capabilities = {}) {
       if (!Number.isFinite(number)) return null;
       return `$${grouped ? number.toLocaleString("en-US", { minimumFractionDigits: Math.min(2, precision), maximumFractionDigits: precision }) : number.toFixed(precision)}`;
     },
+    walletProfile(baseUrl) {
+      try {
+        const origin = new URL(baseUrl).origin;
+        if (origin === "https://ai.chatflowsai.com") return "chatflow";
+        if (origin === "https://k40.shengqainbang.cn") return "k40";
+      } catch { /* No site-specific balance labels. */ }
+      return "";
+    },
+    // Only persist known asset amounts. Draw receipts are newer than check-in results.
+    sub2Assets(data) {
+      const { quotaInfo, user, result, status, raw } = data;
+      const sources = [quotaInfo, user, user?.raw, result?.lottery?.result?.status, data.lottery?.status,
+        result?.status, status, status?.raw, result, result?.raw?.data, raw?.data, raw];
+      const amounts = {};
+      for (const [key, field] of Object.entries({ balance: "balance", vipBalance: "vip_balance",
+        freeBalance: "free_balance", activityScore: "activity_score" })) {
+        for (const source of sources) {
+          const n = helpers.numberOrNull(source?.[key] ?? source?.[field + "_after"] ?? source?.[field]);
+          if (n != null) { amounts[key] = n; break; }
+        }
+      }
+      return amounts;
+    },
     extractQuotaInfo(type, data = {}, previous = null, at = Date.now()) {
       const user = data.user || {}, status = data.status || {}, result = data.result || {};
       const raw = user.raw || data.raw?.data || data.raw || {}, supplied = data.quotaInfo || {};
@@ -40,6 +63,7 @@ export function createQuotaHelpers(capabilities = {}) {
         lastReward: supplied.lastReward ?? result.reward ?? result.quota_awarded ?? status.todayReward,
         rewardPoints: supplied.rewardPoints ?? result.rewardPoints,
         streak: supplied.streak ?? result.currentStreak ?? status.currentStreak,
+        ...(type === "sub2api" ? helpers.sub2Assets(data) : {}),
       };
       let found = false;
       for (const [key, value] of Object.entries(numeric)) {
@@ -59,4 +83,4 @@ export function createQuotaHelpers(capabilities = {}) {
   return helpers;
 }
 
-export const { numberOrNull, quotaPerUnit, formatUsd, extractQuotaInfo } = createQuotaHelpers(CHANNEL_CAPABILITIES);
+export const { numberOrNull, quotaPerUnit, formatUsd, extractQuotaInfo, walletProfile } = createQuotaHelpers(CHANNEL_CAPABILITIES);

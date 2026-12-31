@@ -156,7 +156,7 @@
     input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; flex: none; margin: 0; accent-color: var(--primary); cursor: pointer; }
     textarea { min-height: 88px; resize: vertical; font-family: var(--mono); font-size: .85rem; }
-    .row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+    .row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 10px 12px; }
     @media (max-width: 640px) { .row { grid-template-columns: minmax(0, 1fr); } }
     .btns, .header-actions, .hero-actions, .toolbar-actions {
       display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
@@ -270,25 +270,40 @@
     .channel-panel .filters label { margin: 0 0 4px 5px; }
     .channel-panel .filters select { min-height: 44px; padding: 8px 10px; font-size: .88rem; }
     .list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); align-items: start; gap: 10px; }
+    .list:not(:has(> .channel[open])) { align-items: stretch; }
+    .channel:not([open]) > .channel-summary { height: 100%; grid-template-rows: auto 1fr auto; }
     .channel { min-width: 0; margin: 0; border: 1px solid var(--border); background: var(--panel); border-radius: 16px; }
     .channel.is-disabled { border-style: dashed; }
-    .channel > summary { display: flex; align-items: center; gap: 10px; min-height: 74px; padding: 10px 13px; border-radius: inherit; color: var(--text); list-style: none; }
+    .channel > summary { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; border-radius: inherit; color: var(--text); list-style: none; }
     .channel > summary::-webkit-details-marker { display: none; }
     .channel > summary:hover, .channel[open] > summary { background: var(--hover); }
     .channel[open] { box-shadow: var(--rim), 0 8px 23px var(--hover); }
     .channel-icon { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 12px; color: var(--accent); background: var(--info-bg); }
     .channel-icon.cloud { color: var(--accent2); background: var(--success-bg); }
     .channel-icon.forum { color: var(--forum-fg); background: var(--forum-bg); }
+    .channel-icon img { grid-area: 1 / 1; object-fit: contain; border-radius: 6px; opacity: 0; }
+    .channel-icon svg { grid-area: 1 / 1; }
+    .channel-icon img.loaded { opacity: 1; }
+    .channel-icon img.loaded + svg { display: none; }
     .channel-title { display: grid; flex: 1; min-width: 0; gap: 3px; }
     .channel-title strong, .channel-title small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .channel-title strong { font-weight: 650; }
     .channel-title small { color: var(--muted); font-size: .78rem; }
+    .channel-overview, .channel-timing { grid-column: 1 / -1; min-width: 0; }
+    .channel-overview { display: grid; gap: 7px; min-height: 40px; align-content: center; }
+    .channel-metrics { display: flex; flex-wrap: wrap; gap: 9px 14px; padding-block: 2px; }
+    .channel-metric { display: grid; gap: 2px; min-width: 0; flex: 1 0 auto; max-width: 100%; }
+    .channel-metric small, .channel-timing { color: var(--muted); font-size: .76rem; }
+    .channel-metric b { font-weight: 650; font-size: .96rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .channel-metric:first-child b { color: var(--accent); }
+    .channel-timing { display: flex; align-items: center; justify-content: space-between; gap: 4px 8px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 8px; font-variant-numeric: tabular-nums; }
+    .channel-timing span { display: inline-flex; align-items: center; gap: 5px; }
+    .channel-note { font-size: .82rem; line-height: 1.5; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .channel-note.fail { color: var(--danger); }
+    .channel-note.pending { color: var(--warn); }
     .channel-body { display: grid; gap: 10px; padding: 12px; border-top: 1px solid var(--border); }
     .detail-block, .subpanel { min-width: 0; padding: 12px; background: var(--inset); border: 1px solid var(--border); border-radius: 14px; }
     .detail-block h3, .subpanel h3 { margin: 0 0 8px; font-size: .85rem; font-weight: 650; }
-    .channel-balance { display: grid; gap: 3px; margin-top: 10px; padding: 9px 10px; background: var(--info-bg); border-radius: 10px; color: var(--accent); overflow-wrap: anywhere; }
-    .channel-balance small { font-size: .75rem; }
-    .channel-balance strong { font-size: .86rem; font-variant-numeric: tabular-nums; }
     @media (max-width: 640px) {
       .list { grid-template-columns: minmax(0, 1fr); gap: 6px; }
       .channel-panel .toolbar { gap: 8px; }
@@ -576,7 +591,10 @@
     [hidden], .is-hidden { display: none !important; }
     .field { min-width: 0; }
     .field > label { margin-top: 0; }
-    .field + .field, .field + .row, .row + .field { margin-top: 10px; }
+    :not(.row) > .field + .field, .field + .row, .row + .field { margin-top: 10px; }
+    .row > .field-wide { grid-column: 1 / -1; }
+    #channelModal .field > label { overflow-wrap: anywhere; }
+    #runnerSel { text-overflow: ellipsis; }
     .field > .hint { margin-top: 6px; }
     .field textarea { font-size: .8rem; line-height: 1.45; }
     .subpanel, .detail-block {
@@ -602,7 +620,7 @@
     .lottery-count > label { margin: 0; font-weight: 650; color: var(--text); }
     button.primary { background: var(--primary); color: #fff; }
     button.primary:hover:not(:disabled), button.success:hover:not(:disabled) { filter: brightness(1.1); }
-    .channel > summary.channel-summary { min-height: 78px; padding: 11px 14px; }
+    .channel > summary.channel-summary { padding: 13px 14px 10px; }
     .channel-summary-state { display: flex; align-items: center; gap: 8px; flex: none; }
     .channel-summary-state .tag { max-width: 13ch; overflow: hidden; text-overflow: ellipsis; }
     .channel-chevron { flex: none; color: var(--muted); transition: transform .18s ease; }
@@ -702,14 +720,14 @@
           </select>
         </div>
         <div class="field">
-          <label for="tsSiteKey">Turnstile SiteKey（仅浏览器通道；留空用 gorouter 默认）</label>
-          <input id="tsSiteKey" placeholder="0x4AAAAAAELziOpg1Y2gFtAt" />
+          <label for="tsSiteKey">Turnstile SiteKey</label>
+          <input id="tsSiteKey" placeholder="选填" aria-describedby="tsSiteKeyHint" />
+          <div class="hint" id="tsSiteKeyHint">仅浏览器通道使用，留空按站点配置判断。</div>
         </div>
-        <div class="field">
-          <div class="hint">该站用 Google reCAPTCHA v2</div>
+        <div class="field field-wide">
           <label class="check-row compact field-toggle" for="rcCheck">
             <input type="checkbox" id="rcCheck" />
-            <span>勾选后强制走「点站点签到按钮 + 点勾选框」（留空则自动探测）</span>
+            <span>使用 Google reCAPTCHA v2（仅在签到需要验证时生效，默认自动识别）</span>
           </label>
         </div>
       </div>
@@ -1511,6 +1529,7 @@
         delete merged.lastCheckinResult;
         delete merged.lastCheckinAttempt;
         delete merged.lastResult;
+        delete merged.quotaInfo;
         delete merged.usageInfo;
         delete merged.keepaliveInfo;
       }
@@ -1894,34 +1913,30 @@
       showToast(enabled ? "已开启最近调用统计" : "已关闭最近调用统计", ch.name, "info");
     }
 
-    function formatQuotaLine(type, q) {
-      if (!q || !quotaHelpers.isMonetary(type)) return "";
-      const parts = [];
-      const perUnit = q.quotaPerUnit || 500000;
-      if (type === "newapi" || type === "agentrouter" || type === "anyrouter" || q.quota != null || q.usedQuota != null) {
-        if (q.quota != null) {
-          const usd = moneyLabel(q.quota, perUnit);
-          if (usd) parts.push(`余额 ${usd}`);
+    function formatQuotaLine(type, q, asMetrics = false, profile = "") {
+      const items = [];
+      if (q && quotaHelpers.isMonetary(type)) {
+        const unit = q.quotaPerUnit || quotaHelpers.defaultQuotaPerUnit(type);
+        const split = q.giftQuota != null || q.totalQuota != null;
+        if (split) {
+          items.push(["钱包", moneyLabel(q.walletQuota, unit)], ["赠送", moneyLabel(q.giftQuota, unit)], ["总额度", moneyLabel(q.totalQuota, unit)]);
+          if (q.walletQuota == null && q.quota != null && q.quota !== q.totalQuota && q.quota !== q.giftQuota) items.unshift(["余额", moneyLabel(q.quota, unit)]);
+        } else {
+          const balance = type === "sub2api" ? formatUsdAmount(q.balance ?? q.quota)
+            : q.quota != null ? moneyLabel(q.quota, unit) : formatUsdAmount(q.balance);
+          items.push([q.vipBalance != null || profile === "chatflow" ? "普通余额" : "余额", balance]);
         }
-        if (q.usedQuota != null) {
-          const usd = moneyLabel(q.usedQuota, perUnit);
-          if (usd) parts.push(`已用 ${usd}`);
+        if (type === "sub2api") {
+          const missing = profile === "k40" ? "未同步" : null;
+          items.push(["VIP 余额", formatUsdAmount(q.vipBalance) ?? (profile === "chatflow" ? "未同步" : null)],
+            ["免费额度", fmtNum(q.freeBalance) ?? missing], ["活动分", fmtNum(q.activityScore) ?? missing]);
         }
+        items.push(["已用", moneyLabel(q.usedQuota, unit)], ["最近奖励", moneyLabel(q.lastReward, unit, type === "sub2api")]);
+        if (numOrNull(q.rewardPoints) != null) items.push(["奖励积分", fmtNum(q.rewardPoints)]);
+        if (numOrNull(q.streak) != null) items.push(["连续", `${numOrNull(q.streak)} 天`]);
       }
-      if (q.balance != null && (parts.length === 0 || q.quota == null)) {
-        // Sub2API balance 本身就是金额
-        const usd = type === "sub2api" ? formatUsdAmount(q.balance) : moneyLabel(q.balance, perUnit, true);
-        if (usd) parts.push(`余额 ${usd}`);
-      }
-      if (q.lastReward != null) {
-        const usd =
-          type === "sub2api"
-            ? formatUsdAmount(q.lastReward)
-            : moneyLabel(q.lastReward, perUnit);
-        if (usd) parts.push(`奖励 ${usd}`);
-      }
-      if (q.streak != null) parts.push(`连续 ${q.streak} 天`);
-      return parts.join(" · ");
+      const metrics = items.filter(([, value]) => value != null);
+      return asMetrics ? metrics : metrics.map(([label, value]) => `${label} ${value}`).join(" · ");
     }
 
     function actionLabel(action) {
@@ -2163,7 +2178,8 @@
         const a = adapterOf(ch.type);
         const last = ch.lastResult;
         const enabled = isChannelEnabled(ch);
-        const quotaText = formatQuotaLine(ch.type, ch.quotaInfo);
+        const profile = ch.type === "sub2api" ? quotaHelpers.walletProfile(ch.baseUrl) : "";
+        const metrics = formatQuotaLine(ch.type, ch.quotaInfo, true, profile);
         let tag = `<span class="tag compact">未运行</span>`;
         const resultText = channelResultText(last?.summary || last?.short, ch, last?.data).trim();
         if (last) {
@@ -2196,27 +2212,47 @@
         const detail = resultDetail(last, resultText, ch);
         const [state, at] = states.get(ch);
         const [status, statusClass] = channelStatus[state];
-        const time = failedAt && state !== "fail" ? " · 最近签到失败" : at == null ? "" : ` · ${checkinTimeFormat.format(at)}`;
+        const previous = ch.lastCheckinAttempt || ch.lastCheckinResult;
+        const time = at != null ? `${state === "ok" ? "签到" : state === "fail" ? "失败" : "提交"} ${checkinTimeFormat.format(at)}`
+          : Number.isFinite(previous?.at) ? `上次 ${new Date(previous.at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}` : "尚未签到";
+        const summaryText = resultText.replace(/^(?:gha|checkin|签到|用户|余额)\s*[:：]\s*/i, "");
+        const note = state === "fail" && last?.at !== at ? "最近签到失败，后续操作已更新日志"
+          : state === "pending" ? "等待 Actions 回传结果"
+          : last && !last.ok ? turnstileNotice(last, resultText) || checkinFailureHint(last, resultText) || summaryText || "最近操作失败"
+          : !metrics.length ? summaryText || (enabled ? "暂无运行记录" : "已暂停自动签到")
+          : metrics.some(([, value]) => value === "未同步") ? "展开后点「余额」同步其余资产" : "";
         const glyph = ["forum", "nodeloc", "nodeseek", "linuxsb", "linux.sb"].includes(ch.type) ? "forum" : ["sub2api", "12zx"].includes(ch.type) ? "cloud" : "api";
         const siteUrl = String(ch.baseUrl || "").trim();
+        let icon = "";
+        try {
+          const url = new URL(siteUrl);
+          if (authState.authenticated && /^https?:$/.test(url.protocol) && !url.port && !url.username && !url.password && !/^[\d.]+$|^\[/.test(url.hostname)) {
+            icon = `<img src="/api/site-icon?origin=${encodeURIComponent(url.origin)}" width="28" height="28" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
+          }
+        } catch { /* Keep the category icon. */ }
         const siteHtml = /^https?:\/\//i.test(siteUrl)
           ? `<a href="${escapeHtml(siteUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(siteUrl)}</a>`
           : escapeHtml(siteUrl);
         return `
           <details class="channel${enabled ? "" : " is-disabled"}" data-id="${escapeHtml(ch.id)}"${expanded.has(String(ch.id)) ? " open" : ""}>
             <summary class="channel-summary">
-              <span class="channel-icon ${glyph}"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${channelGlyph[glyph]}</svg></span>
-              <span class="channel-title"><strong title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</strong><small>${escapeHtml(a?.name || ch.type)}${time}</small></span>
+              <span class="channel-icon ${glyph}">${icon}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${channelGlyph[glyph]}</svg></span>
+              <span class="channel-title"><strong title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</strong><small>${escapeHtml(a?.name || ch.type)} · ${runnerLabel || "Worker"}</small></span>
               <span class="channel-summary-state"><span class="tag ${statusClass}" title="今日签到状态">${status}</span>
                 <svg class="channel-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
               </span>
+              <span class="channel-overview">
+                ${metrics.length ? `<span class="channel-metrics">${metrics.map(([label, value]) => `<span class="channel-metric"><small>${label}</small><b>${escapeHtml(value)}</b></span>`).join("")}</span>` : ""}
+                ${note ? `<span class="channel-note ${state}">${escapeHtml(note)}</span>` : ""}
+              </span>
+              <span class="channel-timing"><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>${enabled ? "每日 " + escapeHtml(ch.options?.checkinTime || "08:30") : "定时已停用"}</span><span>${time}</span></span>
             </summary>
             <div class="channel-body">
               <section class="detail-block">
                 <h3>渠道信息</h3>
                 ${siteHtml ? `<div class="meta">${siteHtml}</div>` : ""}
                 <div class="tags">${scheduleTags}</div>
-                ${quotaText ? `<div class="channel-balance"><small>余额与用量</small><strong>${escapeHtml(quotaText)}</strong></div>` : ""}
+                ${metrics.length && Number.isFinite(ch.quotaInfo?.updatedAt) ? `<div class="hint">资产更新于 ${new Date(ch.quotaInfo.updatedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}（北京）</div>` : ""}
                 ${usageMarkup(ch)}
               </section>
               <section class="detail-block">
@@ -2293,6 +2329,7 @@
 
     async function maybeRefreshUser(ch, data, action) {
       if (!data?.ok || ch.type === "12zx") return data;
+      if (action === "checkin" && ch.type === "sub2api" && data.user?.balance != null) return data;
       if (!["checkin", "login", "status"].includes(action)) return data;
       const hasQuota =
         data.user?.quota != null ||
@@ -2918,6 +2955,7 @@
           ch = mergeTokens(ch, data.tokens);
         }
         const r = data.result || {};
+        if (r.status) ch.quotaInfo = extractQuotaInfo(ch.type, data, ch.quotaInfo);
         const draw = (r.draws || [])[0];
         if (data.ok && draw) {
           lotteryState.done += 1;
@@ -3207,6 +3245,10 @@
       resetForm();
       closeChannelModal();
     });
+
+    $("channelList").addEventListener("load", ev => {
+      if (ev.target.matches(".channel-icon img")) ev.target.classList.add("loaded");
+    }, true);
 
     $("channelList").addEventListener("click", async (ev) => {
       const btn = ev.target.closest("button[data-act]");

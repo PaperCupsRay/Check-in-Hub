@@ -50,6 +50,7 @@ import {
 } from "./proxy.js";
 import uiHtml from "./ui.html";
 import { appVersion } from "./version.js";
+import { getSiteIconResponse, normalizeSiteOrigin } from "./site-icons.js";
 import { withExecutionContext, executionContextMatches, executionResultRecord, safeExecutionContext } from "./channel-execution.js";
 import { sendTelegram, formatCheckinReport, redactTelegramText } from "./tg.js";
 import { startProxyTest, getProxyTestStatus, getProxyTestTask, completeProxyTest, proxyRunnerAuthenticated } from "./proxy-test.js";
@@ -1665,6 +1666,18 @@ export default {
         if (pathname === "/" || pathname === "/index.html") return html(appUiHtml);
         return unauthorized();
       }
+    }
+
+    if (pathname === "/api/site-icon" && request.method === "GET") {
+      const origin = normalizeSiteOrigin(url.searchParams.get("origin"));
+      if (!origin || !kvBound(env)) return new Response(null, { status: 404 });
+      try {
+        const saved = await getChannels(env);
+        if (saved.some(ch => normalizeSiteOrigin(ch.baseUrl) === origin)) {
+          return await getSiteIconResponse(origin, env.CHECKIN_KV);
+        }
+      } catch { /* Never surface channel or network details in an image response. */ }
+      return new Response(null, { status: 404 });
     }
 
     if (pathname === "/api/keepalive/test" && request.method === "POST" || pathname === "/api/keepalive/status" && request.method === "GET") {

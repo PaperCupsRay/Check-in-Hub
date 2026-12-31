@@ -254,10 +254,11 @@ function looksLikeHtmlChallenge(data, status) {
 function turnstileRejected(data) {
   const raw = responseTextHint(data);
   if (/<!doctype html|<html[\s>]/i.test(raw)) return false;
-  const message = typeof data === "string" ? data :
-    [data?.message, data?.msg, data?.error, data?.code, data?.data?.message]
-      .filter(value => typeof value === "string").join(" ");
-  return /turnstile/i.test(message);
+  const messages = typeof data === "string" ? [data] :
+    [data?.message, data?.msg, data?.error, data?.code, data?.data?.message];
+  return messages.some(value => typeof value === "string" && /turnstile/i.test(value) &&
+    !/登录|注册|login|sign[ -]?in|not required|无需|未启用|disabled/i.test(value) &&
+    /为空|不能为空|缺少|需要|请完成|未通过|失败|无效|过期|required|missing|invalid|failed|empty|expired/i.test(value));
 }
 
 /**
@@ -367,6 +368,10 @@ function httpErrorMessage(action, res) {
   const data = res?.data || {};
   const status = res?.status;
   const serverMsg = data.message || data.msg || data.error || "";
+  if (action === "签到" && (status === 401 || status === 429 || status >= 500) && /turnstile/i.test(serverMsg)) {
+    const reason = status === 401 ? "登录状态无效" : status === 429 ? "请求受限" : "站点服务异常";
+    return `签到失败 HTTP ${status}：${reason}`;
+  }
   if (status === 404) {
     if (action === "login") {
       return (
@@ -384,14 +389,7 @@ function httpErrorMessage(action, res) {
   // Turnstile 拦截要先判：它是 HTTP 200 + success:false，凭证其实是好的，
   // 不能被下面的凭证/CF 分支误报成「Cookie 失效」或「出口 IP 不匹配」。
   if (turnstileRejected(data)) {
-    return (
-      `${serverMsg || "Turnstile 校验未通过"} · 该站已开启签到人机校验` +
-      `（签到接口实际要求 Turnstile；全局 turnstile_check 不能作为签到判据），纯 HTTP 通道产不出 token。` +
-      `站点前端是「先试签到→被拒→才弹验证框」的惰性挂载，所以页面上平时看不到组件，` +
-      `看不到 ≠ 服务端不校验。注意 gha_browser 通道也未必能解：Cloudflare 对 GitHub ` +
-      `Actions 的机房 IP 常静默不签发挑战（组件能渲染但永远等不到 token），` +
-      `gorouter / SeekAi / JustDoWork 均已实测失败。只能用住宅 IP（本机或家宽 VPS）跑浏览器流程。`
-    );
+    return `${serverMsg || "Turnstile 校验未通过"} · 请在站点完成 Turnstile 验证`;
   }
   // reCAPTCHA 与 Turnstile 同样是「HTTP 200 + success:false」，也必须排在鉴权/CF
   // 分支前面，否则会被误报成「Cookie 失效」，把一条换浏览器通道就能过的失败
@@ -472,13 +470,17 @@ function normalizeUser(payload) {
   };
 }
 
-function normalizeStatus(payload) {
+function normalizeStatus(payload, tz) {
   const d = payload?.data || payload || {};
   const stats = d.stats || d;
+  const records = stats.records || d.records || d.checkins || [];
+  const checked = stats.checked_in_today ?? d.checked_in_today ?? stats.checkedInToday ?? d.checkedInToday;
+  const today = currentDate(tz);
   return {
     enabled: d.enabled !== false,
-    checkedInToday: !!(stats.checked_in_today ?? d.checked_in_today),
-    records: stats.records || d.records || d.checkins || [],
+    checkedInToday: checked == null ? Array.isArray(records) && records.some(r => (r?.checkin_date || r?.check_in_date) === today)
+      : [true, 1, "true", "1"].includes(checked),
+    records: Array.isArray(records) ? records : [],
     checkinCount:
       stats.checkin_count ??
       stats.total_checkins ??
@@ -501,7 +503,7 @@ function normalizeCheckin(payload) {
   const reward = d.quota_awarded ?? d.quota ?? null;
   // 词表故意收窄：裸「重复」会命中「请勿重复提交」这类限流措辞，把**没签到**误报成
   // 已签到，用户就不会去补签。必须与 scripts/browser-checkin.py 的 ALREADY_RE 保持一致。
-  const alreadyCheckedIn = /already|已签到|重复签到|重复领取|重复打卡/i.test(msg);
+  const alreadyCheckedIn = d.already_checked_in === true || /already\s+(?:checked[ -]?in|signed[ -]?in|claimed)|已签到|重复签到|重复领取|重复打卡/i.test(msg);
   let message = msg || "ok";
   if (alreadyCheckedIn) message = msg || "今日已签到";
   else if (reward != null && (!msg || /^(ok|success|签到成功)$/i.test(msg))) {
@@ -981,7 +983,7 @@ export const newapiAdapter = {
         tokens: ensured.tokens,
       };
     }
-    const st = normalizeStatus(data);
+    const st = normalizeStatus(data, channel.options?.timezone);
     return {
       ok: true,
       httpStatus: res.status,
@@ -1066,7 +1068,7 @@ export const newapiAdapter = {
         tokens = { ...(tokens || {}), cookie };
       }
       if (stRes.status < 400 && stRes.data?.success !== false) {
-        preStatus = normalizeStatus(stRes.data);
+        preStatus = normalizeStatus(stRes.data, tz);
         if (preStatus.checkedInToday) {
           const summary = statusSummary(preStatus, tz);
           return {
@@ -1102,8 +1104,11 @@ export const newapiAdapter = {
     }
     let data = res.data || {};
     let normalized = normalizeCheckin(data);
+    if (res.status === 409 && normalized.alreadyCheckedIn) {
+      return { ok: true, httpStatus: res.status, result: normalized, message: normalized.message, tokens };
+    }
     if (turnstile && !normalized.alreadyCheckedIn &&
-        (res.status >= 400 || data.success === false) && turnstileRejected(data)) {
+        [200, 400, 403, 422].includes(res.status) && (res.status >= 400 || data.success === false) && turnstileRejected(data)) {
       res = await this.request(channel, `/api/user/checkin?turnstile=${encodeURIComponent(turnstile)}`, {
         method: "POST", body: {}, cookie,
       });
@@ -1126,7 +1131,7 @@ export const newapiAdapter = {
           { cookie }
         );
         if (stRes.status < 400 && stRes.data?.success !== false) {
-          preStatus = normalizeStatus(stRes.data);
+          preStatus = normalizeStatus(stRes.data, tz);
           if (preStatus.checkedInToday) {
             const summary = statusSummary(preStatus, tz);
             return {
@@ -1165,12 +1170,12 @@ export const newapiAdapter = {
       };
     }
 
-    if (res.status >= 400 || (data.success === false && !normalized.alreadyCheckedIn)) {
+    if (res.status >= 400 || data.success === false && !normalized.alreadyCheckedIn || !normalized.success && turnstileRejected(data)) {
       return {
         ok: false,
         httpStatus: res.status,
         message: httpErrorMessage("签到", res),
-        ...(turnstileRejected(data) || recaptchaRejected(data) || captchaRejected(data) || humanVerificationRejected(data)
+        ...([200, 400, 403, 422].includes(res.status) && (turnstileRejected(data) || recaptchaRejected(data) || captchaRejected(data) || humanVerificationRejected(data))
           ? { needsBrowser: true }
           : {}),
         result: normalized,
