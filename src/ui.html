@@ -132,11 +132,15 @@
       border: 1px solid var(--control-border); border-radius: 12px;
       padding: 9px 12px; font: inherit;
     }
-    /* Keep the channel picker inside the viewport without replacing native select behavior. */
+    /* Both toolbar controls must use the same picker and native fallback. */
     @supports (appearance: base-select) and (position-try-fallbacks: flip-block) and selector(::picker(select)) {
-      :is(#type, #filterType), :is(#type, #filterType)::picker(select) { appearance: base-select; }
-      :is(#type, #filterType) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      :is(#type, #filterType)::picker(select) {
+      :is(#type, .filters select), :is(#type, .filters select)::picker(select) { appearance: base-select; }
+      :is(#type, .filters select) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .filters select::picker-icon {
+        content: ""; flex: none; width: 7px; height: 7px; margin: -4px 3px 0 auto;
+        border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg);
+      }
+      :is(#type, .filters select)::picker(select) {
         box-sizing: border-box; inline-size: anchor-size(width); min-inline-size: 0;
         max-inline-size: calc(100dvw - 16px);
         max-block-size: min(320px, calc((100dvh - 64px) / 2));
@@ -145,12 +149,12 @@
         padding: 4px; border: 1px solid var(--control-border); border-radius: 12px;
         background: var(--panel); color: var(--text); box-shadow: var(--shadow);
       }
-      :is(#type, #filterType) option {
+      :is(#type, .filters select) option {
         min-block-size: 44px; padding: 8px; border-radius: 8px;
         white-space: normal; overflow-wrap: anywhere; line-height: 1.35;
       }
-      :is(#type, #filterType) option:checked { background: var(--info-bg); }
-      :is(#type, #filterType) option:is(:hover, :focus-visible) { background: var(--hover); }
+      :is(#type, .filters select) option:checked { background: var(--info-bg); }
+      :is(#type, .filters select) option:is(:hover, :focus-visible) { background: var(--hover); }
     }
     ::placeholder { color: var(--muted); opacity: 1; }
     input:focus, select:focus, textarea:focus { border-color: var(--accent); }
@@ -268,7 +272,7 @@
     .channel-panel .toolbar h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 1.15rem; }
     .channel-panel .filters { padding: 7px; gap: 7px; border-radius: 15px; }
     .channel-panel .filters label { margin: 0 0 4px 5px; }
-    .channel-panel .filters select { min-height: 44px; padding: 8px 10px; font-size: .88rem; }
+    .channel-panel .filters select { min-height: 44px; padding: 8px 10px; font-size: .88rem; line-height: 1.4; align-items: center; }
     .list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); align-items: start; gap: 10px; }
     .list:not(:has(> .channel[open])) { align-items: stretch; }
     .channel:not([open]) > .channel-summary { height: 100%; grid-template-rows: auto 1fr auto; }

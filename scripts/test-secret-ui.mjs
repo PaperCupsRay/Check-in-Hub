@@ -348,6 +348,16 @@ test("pool selection, manual URL, and automatic mode clear conflicting saved pro
   }
 });
 
+test("channel filter and sort share the toolbar picker, including its arrow and options", () => {
+  const toolbar = html.slice(html.indexOf('<div class="filters glass">'), html.indexOf('</select>', html.indexOf('<select id="sortBy">')));
+  assert.deepEqual([...toolbar.matchAll(/<select id="(\w+)"/g)].map(match => match[1]), ["filterType", "sortBy"]);
+  const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.doesNotMatch(css, /#(?:filterType|sortBy)\b/);
+  assert.match(css, /\.filters select\)::picker\(select\)\s*\{\s*appearance: base-select/);
+  assert.match(css, /\.filters select::picker-icon/);
+  assert.match(css, /\.filters select\) option:checked/);
+});
+
 test("channel type options stay compact while the selected description remains available", () => {
   assert.match(html, /<select id="type" aria-describedby="channelTypeHint">/);
   const adapters = listAdapters();
