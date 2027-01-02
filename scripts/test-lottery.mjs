@@ -965,11 +965,71 @@ try {
     calls = mockFetch({
       ...daily404,
       "POST /api/v1/user/daily-checkin": () => new Response("Not Found", { status: 404 }),
+      "GET /checkin/api/status": () => new Response("Not Found", { status: 404 }),
     });
     const noRoute = await runAction("sub2api", "checkin", ch());
-    ok(noRoute.ok === false && noRoute.httpStatus === 404, "五条路径都 404 → 失败", noRoute.message);
+    ok(noRoute.ok === false && noRoute.httpStatus === 404, "所有候选路径都 404 → 失败", noRoute.message);
     ok(/站点没有签到接口/.test(noRoute.message), "全 404 时说明站点没有签到接口", noRoute.message);
     ok(noRoute.diagnostic?.code === "ENDPOINT_NOT_FOUND", "保留 ENDPOINT_NOT_FOUND 诊断", JSON.stringify(noRoute.diagnostic));
+
+    // API福利站（apixu.online，2027-01-02 HAR）：独立签到服务 /checkin/api/status + /checkin/api/claim。
+    const apixu404 = {
+      ...daily404,
+      "POST /api/v1/user/daily-checkin": () => new Response("Not Found", { status: 404 }),
+    };
+    const apixuStatusBody = (over = {}) => ({
+      code: 0,
+      data: { claimed_today: false, amount_today: 3.0, claimed_at: null, streak: 0, next_amount: 3.0, balance: 17.98,
+        schedule: [{ day: 1, amount: 3.0 }, { day: 2, amount: 6.0 }], cycle_days: 7, rebate: {}, coupon: null, ...over },
+    });
+    calls = mockFetch({
+      ...apixu404,
+      "GET /checkin/api/status": () => json(200, apixuStatusBody()),
+      "POST /checkin/api/claim": () => json(200, { code: 0, data: { amount: 3.0, streak: 1, balance: 20.98 } }),
+    });
+    const apixuCheckin = await sub2apiAdapter.checkin(ch());
+    ok(apixuCheckin.ok === true, "API福利站：回退 /checkin/api/status + /checkin/api/claim", apixuCheckin.message);
+    ok(apixuCheckin.result.reward === 3 && apixuCheckin.result.balance === 20.98 && apixuCheckin.result.currentStreak === 1,
+      "API福利站：amount / balance / streak 正常解析", JSON.stringify(apixuCheckin.result));
+    ok(/签到成功，奖励 \$3\.00，余额 \$20\.98，连续 1 天/.test(apixuCheckin.message), "API福利站：文案带金额与连续天数", apixuCheckin.message);
+    ok(calls.filter((call) => call.method === "POST").map((call) => call.u.pathname).at(-1) === "/checkin/api/claim", "最后才 POST claim");
+    ok(calls.at(-1).body === "{}" && calls.at(-1).headers.Authorization === `Bearer ${TOKEN}`, "claim 发 {} 并带 Bearer");
+
+    calls = mockFetch({
+      ...apixu404,
+      "GET /checkin/api/status": () => json(200, apixuStatusBody({ claimed_today: true, amount_today: 3.0, streak: 1,
+        claimed_at: "2027-01-02T19:03:02+08:00", balance: 20.98 })),
+      "POST /checkin/api/claim": () => { throw new Error("今日已签到不应再 POST claim"); },
+    });
+    const apixuAgain = await sub2apiAdapter.checkin(ch());
+    ok(apixuAgain.ok === true && apixuAgain.result.alreadyCheckedIn === true, "API福利站：claimed_today 时按今日已签到处理", apixuAgain.message);
+    ok(apixuAgain.result.reward === 3 && apixuAgain.result.balance === 20.98 && apixuAgain.result.checkInDate === "2027-01-02",
+      "API福利站：已签到仍带出今日奖励与余额", JSON.stringify(apixuAgain.result));
+    ok(/今日已签到（未重复发放），余额 \$20\.98，连续 1 天/.test(apixuAgain.message), "API福利站：已签到文案", apixuAgain.message);
+    ok(calls.filter((call) => call.u.pathname === "/checkin/api/claim").length === 0, "已签到不再 POST claim");
+
+    calls = mockFetch({
+      ...apixu404,
+      "GET /checkin/api/status": (() => {
+        let n = 0;
+        return () => json(200, apixuStatusBody(n++ === 0 ? {} : { claimed_today: true, amount_today: 3.0, streak: 1, balance: 20.98 }));
+      })(),
+      "POST /checkin/api/claim": () => json(409, { code: 409, message: "今天已经签到过了，明天再来" }),
+    });
+    const apixuConflict = await sub2apiAdapter.checkin(ch());
+    ok(apixuConflict.ok === true && apixuConflict.result.alreadyCheckedIn === true, "API福利站：claim 回 409 也按今日已签到处理", apixuConflict.message);
+    ok(apixuConflict.result.reward === 3 && apixuConflict.result.balance === 20.98, "API福利站：409 后用最新状态补齐奖励与余额", JSON.stringify(apixuConflict.result));
+
+    calls = mockFetch({
+      ...apixu404,
+      "GET /api/v1/check-in/status": () => new Response("Not Found", { status: 404 }),
+      "GET /api/checkin/status": () => new Response("Not Found", { status: 404 }),
+      "GET /api/v1/user/daily-checkin": () => new Response("Not Found", { status: 404 }),
+      "GET /checkin/api/status": () => json(200, apixuStatusBody({ claimed_today: true, amount_today: 3.0, streak: 1, balance: 20.98 })),
+    });
+    const apixuStatus = await sub2apiAdapter.status(ch());
+    ok(apixuStatus.status.todayReward === 3 && apixuStatus.status.balance === 20.98 && apixuStatus.status.currentStreak === 1,
+      "API福利站状态带出奖励 / 余额 / 连续天数", JSON.stringify(apixuStatus.status));
 
     calls = mockFetch({
       "GET /api/v1/check-in/status": () => new Response("Not Found", { status: 404 }),

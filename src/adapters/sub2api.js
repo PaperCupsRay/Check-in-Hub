@@ -318,7 +318,15 @@ function liziAction(adapter, channel, action) {
  * ------------------------------------------------------------------ */
 const DAILY_CHECKIN_PATH = "/api/v1/user/daily-checkin";
 const NO_CHECKIN_ROUTE_MESSAGE =
-  "站点没有签到接口（/api/v1/check-in、/api/v1/redeem/checkin、/api/v1/user/checkin、/api/checkin、/api/v1/user/daily-checkin 均 404）";
+  "站点没有签到接口（/api/v1/check-in、/api/v1/redeem/checkin、/api/v1/user/checkin、/api/checkin、/api/v1/user/daily-checkin、/checkin/api/status 均 404）";
+// 独立签到服务（API福利站 apixu.online，2027-01-02 HAR + 线上实测）：
+//   GET  /checkin/api/status → { code:0, data:{ claimed_today, amount_today, claimed_at, streak,
+//        next_amount, balance, schedule[], cycle_days, rebate, coupon } }
+//   POST /checkin/api/claim  body {} → 首次 { code:0, data:{ amount, streak, ... } }；
+//        当天已领回 HTTP 409 { code:409, message:"今天已经签到过了，明天再来" }。
+// 鉴权与主站同一套 Bearer accessToken（签到页 /checkin?user_id=&token= 也是拿它）。
+const CHECKIN_SERVICE_STATUS_PATH = "/checkin/api/status";
+const CHECKIN_SERVICE_CLAIM_PATH = "/checkin/api/claim";
 
 function tokenAmount(value) {
   const n = numOrNull(value);
@@ -383,6 +391,97 @@ function dailyCheckinOutcome(res, authVia) {
     message: `${AUTH_VIA_LABEL[authVia] || ""}${message}`,
     raw: data, authVia: authVia || null,
   };
+}
+
+function checkInDate(value) {
+  const m = String(value || "").match(/^\d{4}-\d{2}-\d{2}/);
+  return m ? m[0] : null;
+}
+
+/** 独立签到服务的状态归一化（金额单位就是美元，与主站余额一致）。 */
+function checkinServiceStatus(d = {}) {
+  const claimed = d.claimed_today === true;
+  return {
+    enabled: true,
+    checkedInToday: claimed,
+    currentStreak: numOrNull(d.streak),
+    streakBroken: false,
+    todayReward: claimed ? numOrNull(d.amount_today) : null,
+    rewards: Array.isArray(d.schedule) ? d.schedule : [],
+    totalCheckInDays: null,
+    totalReward: null,
+    checkInDate: claimed ? checkInDate(d.claimed_at) : null,
+    turnstileRequired: false,
+    balance: numOrNull(d.balance),
+    raw: d,
+  };
+}
+
+function checkinServiceFailure(res) {
+  const data = res.data || {};
+  if (res.status === 401 || String(data.code) === "401") {
+    return { ok: false, httpStatus: 401, message: data.message || "登录已过期，请重新登录", raw: data };
+  }
+  return null;
+}
+
+async function checkinServiceStatusResult(adapter, channel, token) {
+  const res = await adapter.request(channel, CHECKIN_SERVICE_STATUS_PATH, { token });
+  const authFailure = checkinServiceFailure(res);
+  if (authFailure) return authFailure;
+  const data = res.data || {};
+  if (res.status === 404) {
+    return { ok: false, httpStatus: 404, retryable: false, message: NO_CHECKIN_ROUTE_MESSAGE, raw: data };
+  }
+  if (!res.ok || data.code !== 0 || !data.data || typeof data.data !== "object") {
+    return classifyCheckinFailure(res, channel, { stage: "status" });
+  }
+  const status = checkinServiceStatus(data.data);
+  return { ok: true, httpStatus: res.status, status,
+    message: status.checkedInToday ? "今日已签到" : "今日未签到", raw: data };
+}
+
+/**
+ * 独立签到服务：先 GET /checkin/api/status 看今天领没领，没领才 POST /checkin/api/claim（body {}）。
+ * 已领（status.claimed_today 或 claim 回 409）按「今日已签到」结算，绝不重复提交。
+ */
+async function checkinServiceCheckin(adapter, channel, token, authVia) {
+  const current = await checkinServiceStatusResult(adapter, channel, token);
+  if (!current.ok) return current;
+  const status = current.status;
+  const d = status.raw || {};
+  if (status.checkedInToday) {
+    const result = normalizeCheckin({ success: true, already_checked_in: true, amount: d.amount_today,
+      balance: d.balance, current_streak: d.streak, check_in_date: status.checkInDate });
+    return { ok: true, httpStatus: current.httpStatus, status, result, raw: current.raw, authVia: authVia || null,
+      message: `${AUTH_VIA_LABEL[authVia] || ""}${result.message}` };
+  }
+  const claim = await adapter.request(channel, CHECKIN_SERVICE_CLAIM_PATH, { method: "POST", body: {}, token });
+  const authFailure = checkinServiceFailure(claim);
+  if (authFailure) return authFailure;
+  const claimData = claim.data || {};
+  if (claim.status === 409 || claimData.code === 409) {
+    // 刚好被别处领过：以最新状态为准，不把 409 当失败。
+    const after = await adapter.request(channel, CHECKIN_SERVICE_STATUS_PATH, { token });
+    const fresh = after.data?.data && typeof after.data.data === "object" ? after.data.data : d;
+    const result = normalizeCheckin({ success: true, already_checked_in: true, amount: fresh.amount_today ?? d.amount_today,
+      balance: fresh.balance ?? d.balance, current_streak: fresh.streak ?? d.streak, check_in_date: checkInDate(fresh.claimed_at) });
+    return { ok: true, httpStatus: claim.status, status: checkinServiceStatus(fresh), result, raw: claimData, authVia: authVia || null,
+      message: `${AUTH_VIA_LABEL[authVia] || ""}${result.message}` };
+  }
+  if (!claim.ok || claimData.code !== 0) {
+    return classifyCheckinFailure(claim, channel, { preferDetail: true });
+  }
+  const body = claimData.data && typeof claimData.data === "object" ? claimData.data : {};
+  let balance = numOrNull(body.balance);
+  if (balance == null) {
+    const after = await adapter.request(channel, CHECKIN_SERVICE_STATUS_PATH, { token });
+    balance = numOrNull(after.data?.data?.balance);
+  }
+  const result = normalizeCheckin({ success: true, amount: numOrNull(body.amount ?? body.amount_today) ?? numOrNull(d.amount_today),
+    balance, current_streak: numOrNull(body.streak) ?? numOrNull(d.streak) });
+  return { ok: true, httpStatus: claim.status, result, raw: claimData, authVia: authVia || null,
+    message: `${AUTH_VIA_LABEL[authVia] || ""}${result.message}` };
 }
 
 /* ------------------------------------------------------------------ *
@@ -921,12 +1020,14 @@ export const sub2apiAdapter = {
         daily = true;
         res = await this.request(channel, DAILY_CHECKIN_PATH, { token });
       }
+      // 独立签到服务（API福利站 apixu.online）：GET /checkin/api/status。
+      if (res.status === 404) return checkinServiceStatusResult(this, channel, token);
       const data = res.data || {};
       if (res.status >= 400 || data.code !== 0) {
         return {
           ok: false,
           httpStatus: res.status,
-          message: data.message || (daily && res.status === 404 ? "站点没有签到状态接口" : `获取签到状态失败 HTTP ${res.status}`),
+          message: data.message || `获取签到状态失败 HTTP ${res.status}`,
           raw: data,
         };
       }
@@ -1353,7 +1454,10 @@ export const sub2apiAdapter = {
       // 露娜（freeapi.site）等新版的「每日签到」：POST /api/v1/user/daily-checkin。
       // 走到这里说明前面几条路径都 404，直接按它的 Token 语义结算。
       if (res.status === 404) {
-        return dailyCheckinOutcome(await this.request(channel, DAILY_CHECKIN_PATH, { method: "POST", token }), authVia);
+        const daily = await this.request(channel, DAILY_CHECKIN_PATH, { method: "POST", token });
+        if (daily.status !== 404) return dailyCheckinOutcome(daily, authVia);
+        // 独立签到服务（API福利站 apixu.online）：/checkin/api/status + /checkin/api/claim。
+        return checkinServiceCheckin(this, channel, token, authVia);
       }
       const data = res.data || {};
       const normalized = normalizeCheckin(data, {

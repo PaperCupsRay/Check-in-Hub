@@ -90,7 +90,8 @@ cp .dev.vars.example .dev.vars
 | 类型 | 样例站点 | 鉴权 | 签到方式 |
 |------|----------|------|----------|
 | `sub2api` | Sub2API 系站点（林夕 k40 / 百倍 100xlabs 等）；`jarvisai.to` 福利签到沿用相同 Bearer 令牌 | Bearer JWT | 默认 `POST /api/v1/check-in`；Jarvis 先查 `/perks/api/status`，未签到才向 `/perks/api/checkin` POST 空请求体 |
-| `sub2api` | 露娜（`https://freeapi.site`）等新版「每日签到」站点 | Bearer JWT | 前四条路径 404 时回退 `POST /api/v1/user/daily-checkin`（状态用同路径 GET）；奖励与余额是 Token 数量，`claimed_now=false` 且 `reward>0` 表示今日已领。`apixu.online`（API福利站）这类站点没有签到接口，五条路径全 404 时提示「站点没有签到接口」 |
+| `sub2api` | 露娜（`https://freeapi.site`）等新版「每日签到」站点 | Bearer JWT | 前四条路径 404 时回退 `POST /api/v1/user/daily-checkin`（状态用同路径 GET）；奖励与余额是 Token 数量，`claimed_now=false` 且 `reward>0` 表示今日已领 |
+| `sub2api` | API福利站（`https://apixu.online`）等带独立签到服务的站点 | Bearer JWT（与主站同一个 accessToken） | 上述路径都 404 后查 `GET /checkin/api/status`，未签才 `POST /checkin/api/claim {}`（已签回 409，按今日已签到结算）；奖励/余额/连续天数来自该服务，金额是美元 |
 | `sub2api` | lizi（`https://tokenrouter.cv`） | 主站 Bearer JWT，可用 Refresh Token 续期 | 先查 `/checkin/api/boot`，已签或消费未达标时不提交。浏览器签到优先使用已验证的成功节点，固定代理优先级更高。需要人工验证时请在站点完成签到。发奖后通过 `/checkin/api/me` 复查余额。面板查余额使用独立的 GitHub Actions 只读任务。 |
 | `newapi` | NewAPI / OneAPI 系 | Cookie + `New-Api-User`；带图片验证码的定制站**必须**有 `session=` | `POST /api/user/checkin`（有验证码时先 `POST /api/user/checkin/captcha` 取图） |
 | `agentrouter` | AgentRouter 等同系 | 用户名+密码；Cookie 辅助会话 | 先退出再登录触发签到，用新会话查询余额 |
