@@ -307,6 +307,85 @@ function liziAction(adapter, channel, action) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 「每日签到」变体（露娜 freeapi.site，2027-01-02 线上实测）
+ *
+ *   GET  /api/v1/user/daily-checkin → { code:0, data:{ enabled, min_tokens,
+ *        max_tokens, day, reward, balance, claimed_now } }
+ *   POST /api/v1/user/daily-checkin → 同一结构；首次领取 claimed_now=true，
+ *        当天已领过再 POST 仍回 code 0，但 claimed_now=false、reward 为当天已领数量。
+ * reward / balance 都是 Token 数量（不是美元），reward=0 表示今天还没领。
+ * 这类站点的其它签到候选路径（/api/v1/check-in 等）全部 404。
+ * ------------------------------------------------------------------ */
+const DAILY_CHECKIN_PATH = "/api/v1/user/daily-checkin";
+const NO_CHECKIN_ROUTE_MESSAGE =
+  "站点没有签到接口（/api/v1/check-in、/api/v1/redeem/checkin、/api/v1/user/checkin、/api/checkin、/api/v1/user/daily-checkin 均 404）";
+
+function tokenAmount(value) {
+  const n = numOrNull(value);
+  return n == null ? "" : `${Math.round(n).toLocaleString("en-US")} Token`;
+}
+
+/** 状态与结果都标 unit:"Token"：面板/额度提取据此不把 Token 数量当美元。 */
+function dailyCheckinStatus(payload) {
+  const d = payload?.data || {};
+  const reward = numOrNull(d.reward) ?? 0;
+  return {
+    unit: "Token",
+    enabled: d.enabled !== false,
+    checkedInToday: reward > 0,
+    currentStreak: null,
+    streakBroken: false,
+    todayReward: null,
+    todayRewardTokens: reward > 0 ? reward : null,
+    rewards: [],
+    totalCheckInDays: null,
+    totalReward: null,
+    checkInDate: reward > 0 ? d.day || null : null,
+    turnstileRequired: false,
+    balance: null,
+    balanceTokens: numOrNull(d.balance),
+    raw: d,
+  };
+}
+
+function dailyCheckinOutcome(res, authVia) {
+  const data = res.data || {};
+  const d = data.data || {};
+  const status = res.status;
+  if (status === 404) {
+    return { ok: false, httpStatus: 404, retryable: false, message: NO_CHECKIN_ROUTE_MESSAGE, raw: data };
+  }
+  if (status >= 400 || data.code !== 0) {
+    return { ok: false, httpStatus: status, message: failureMessage(data, `签到失败 HTTP ${status}`), raw: data };
+  }
+  const reward = numOrNull(d.reward) ?? 0;
+  const claimedNow = d.claimed_now === true;
+  const balance = numOrNull(d.balance);
+  if (!claimedNow && !(reward > 0)) {
+    return { ok: false, httpStatus: status, retryable: false, raw: data,
+      message: d.enabled === false ? "站点未开启每日签到" : "签到未发放奖励（接口未返回 reward）" };
+  }
+  const parts = [claimedNow
+    ? (reward > 0 ? `每日签到成功，奖励 ${tokenAmount(reward)}` : "每日签到成功（接口未返回奖励字段）")
+    : `今日已签到（奖励 ${tokenAmount(reward)}）`];
+  if (balance != null) parts.push(`免费余额 ${tokenAmount(balance)}`);
+  const message = parts.join("，");
+  return {
+    ok: true, httpStatus: status,
+    result: {
+      unit: "Token", success: true, message,
+      reward: null, balance: null,
+      rewardTokens: reward > 0 ? reward : null, balanceTokens: balance,
+      currentStreak: null, totalCheckInDays: null, totalReward: null,
+      checkInDate: d.day || null, alreadyCheckedIn: !claimedNow,
+      raw: data,
+    },
+    message: `${AUTH_VIA_LABEL[authVia] || ""}${message}`,
+    raw: data, authVia: authVia || null,
+  };
+}
+
+/* ------------------------------------------------------------------ *
  * 抽奖（林夕 k40 / 百倍 100xlabs 等同系站点）
  *
  * 接口（2026-10-19 线上实测 + 用户 HAR，Bearer 鉴权与签到同一套 token）：
@@ -836,20 +915,36 @@ export const sub2apiAdapter = {
       const tz = encodeURIComponent(timezoneOf(channel));
       let res = await this.request(channel, `/api/v1/check-in/status?timezone=${tz}`, { token });
       if (res.status === 404) res = await this.request(channel, "/api/checkin/status", { token });
+      // 露娜（freeapi.site）等新版「每日签到」：GET /api/v1/user/daily-checkin。
+      let daily = false;
+      if (res.status === 404) {
+        daily = true;
+        res = await this.request(channel, DAILY_CHECKIN_PATH, { token });
+      }
       const data = res.data || {};
       if (res.status >= 400 || data.code !== 0) {
         return {
           ok: false,
           httpStatus: res.status,
-          message: data.message || `获取签到状态失败 HTTP ${res.status}`,
+          message: data.message || (daily && res.status === 404 ? "站点没有签到状态接口" : `获取签到状态失败 HTTP ${res.status}`),
           raw: data,
         };
       }
+      if (!daily) {
+        return {
+          ok: true,
+          httpStatus: res.status,
+          status: normalizeStatus(data),
+          message: data.message || "ok",
+          raw: data,
+        };
+      }
+      const status = dailyCheckinStatus(data);
       return {
         ok: true,
         httpStatus: res.status,
-        status: normalizeStatus(data),
-        message: data.message || "ok",
+        status,
+        message: status.enabled ? (data.message || "ok") : "站点未开启每日签到",
         raw: data,
       };
     });
@@ -1254,6 +1349,11 @@ export const sub2apiAdapter = {
       if (res.status === 404) {
         customRoute = true;
         res = await this.request(channel, "/api/checkin", { method: "POST", token });
+      }
+      // 露娜（freeapi.site）等新版的「每日签到」：POST /api/v1/user/daily-checkin。
+      // 走到这里说明前面几条路径都 404，直接按它的 Token 语义结算。
+      if (res.status === 404) {
+        return dailyCheckinOutcome(await this.request(channel, DAILY_CHECKIN_PATH, { method: "POST", token }), authVia);
       }
       const data = res.data || {};
       const normalized = normalizeCheckin(data, {

@@ -374,6 +374,19 @@ test("served panel embeds executable shared helpers, with browser and backend pa
   assert.match(summary, /奖励 \$10\.00/);
   assert.doesNotMatch(summary, /\$0\.0000/);
   assert.ok(!ui.buildSummary("checkin", { ok: true, result: { balance: 873, rewardPoints: 5 }, message: "5 鸡腿" }, "nodeseek").includes("$"));
+  // 露娜（freeapi.site）每日签到发的是 Token：不能当美元写进 balance / lastReward，
+  // 面板文案也不把它当噪声丢掉。
+  const tokenData = { result: { unit: "Token", reward: null, balance: null, rewardTokens: 1462939, balanceTokens: 64466009,
+    message: "每日签到成功，奖励 1,462,939 Token，免费余额 64,466,009 Token",
+    raw: { code: 0, data: { balance: 64466009, reward: 1462939 } } } };
+  const tokenInfo = extractQuotaInfo("sub2api", tokenData, null);
+  assert.equal(tokenInfo.tokenBalance, 64466009);
+  assert.equal(tokenInfo.balance, undefined);
+  assert.equal(tokenInfo.lastReward, undefined);
+  assert.match(ui.formatQuotaLine("sub2api", tokenInfo), /Token 余额 64,466,009/);
+  const tokenSummary = ui.buildSummary("checkin", { ok: true, message: tokenData.result.message, result: tokenData.result }, "sub2api");
+  assert.match(tokenSummary, /1,462,939 Token/);
+  assert.doesNotMatch(tokenSummary, /\$/);
   assert.equal(ui.formatQuotaLine("sub2api", extractQuotaInfo("sub2api", { user: { balance: 12.34 } })), "余额 $12.34");
   const before = extractQuotaInfo("sub2api", { user: { raw: { balance: 9, free_balance: 80, activity_score: 3 } } });
   const after = extractQuotaInfo("sub2api", { result: { balance: 9, lottery: { result: { status: { balance: 7, freeBalance: 0 } } } } }, before);

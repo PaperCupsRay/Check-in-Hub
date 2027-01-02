@@ -1933,7 +1933,9 @@
         if (type === "sub2api") {
           const missing = profile === "k40" ? "未同步" : null;
           items.push(["VIP 余额", formatUsdAmount(q.vipBalance) ?? (profile === "chatflow" ? "未同步" : null)],
-            ["免费额度", fmtNum(q.freeBalance) ?? missing], ["活动分", fmtNum(q.activityScore) ?? missing]);
+            ["免费额度", fmtNum(q.freeBalance) ?? missing], ["活动分", fmtNum(q.activityScore) ?? missing],
+            // 露娜（freeapi.site）的每日签到发的是 Token，不是美元
+            ["Token 余额", fmtNum(q.tokenBalance)]);
         }
         items.push(["已用", moneyLabel(q.usedQuota, unit)], ["最近奖励", moneyLabel(q.lastReward, unit, type === "sub2api")]);
         if (numOrNull(q.rewardPoints) != null) items.push(["奖励积分", fmtNum(q.rewardPoints)]);
@@ -1995,7 +1997,9 @@
       // 噪声判据整句丢掉、只剩「抽奖成功」——所以抽奖单独放行。
       const isLottery = action === "lottery" || (result.count != null && Array.isArray(result.byPrize));
       // 原始 message 常夹带大数字额度，优先用结构化字段生成 $ 文案
-      const msgLooksNoisy = !isLottery && /\d{5,}|quota|额度\s*[\d,]+/i.test(msg);
+      // 原始 message 常夹带大数字额度，优先用结构化字段生成 $ 文案；
+      // 但 Token 计价的每日签到（露娜）本来就以 Token 数量示人，不算噪声。
+      const msgLooksNoisy = !isLottery && !/\btoken\b/i.test(msg) && /\d{5,}|quota|额度\s*[\d,]+/i.test(msg);
       if (data.ok === false && msg) parts.push(msg);
       else if (msg && !msgLooksNoisy && !/^(ok|success|failed|成功)$/i.test(msg)) {
         parts.push(msg);

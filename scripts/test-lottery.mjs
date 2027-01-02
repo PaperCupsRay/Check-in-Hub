@@ -926,6 +926,65 @@ try {
     ok(chatflowStatus.ok === true && chatflowStatus.status.checkedInToday === true, "chatflow 状态回退 /api/checkin/status", JSON.stringify(chatflowStatus.status));
     ok(chatflowStatus.status.todayReward === 50, "chatflow 状态带出今日奖励", String(chatflowStatus.status.todayReward));
 
+    // 露娜（freeapi.site）：前四条路径全 404，只有 POST /api/v1/user/daily-checkin 能签；
+    // reward / balance 是 Token 数量，不是美元。
+    const daily404 = {
+      "POST /api/v1/check-in": () => new Response("Not Found", { status: 404 }),
+      "POST /api/v1/redeem/checkin": () => new Response("Not Found", { status: 404 }),
+      "POST /api/v1/user/checkin": () => new Response("Not Found", { status: 404 }),
+      "POST /api/checkin": () => new Response("Not Found", { status: 404 }),
+    };
+    calls = mockFetch({
+      ...daily404,
+      "POST /api/v1/user/daily-checkin": () => json(200, {
+        code: 0, message: "success",
+        data: { enabled: true, min_tokens: 1, max_tokens: 3000000, day: "2027-01-02", reward: 1462939, balance: 64466009, claimed_now: true },
+      }),
+    });
+    const lunaCheckin = await sub2apiAdapter.checkin(ch());
+    ok(lunaCheckin.ok === true, "露娜：四条旧路径 404 后回退 /api/v1/user/daily-checkin", lunaCheckin.message);
+    ok(lunaCheckin.result.unit === "Token" && lunaCheckin.result.rewardTokens === 1462939 && lunaCheckin.result.balanceTokens === 64466009,
+      "露娜：Token 奖励与余额写进 *Tokens 字段", JSON.stringify(lunaCheckin.result));
+    ok(lunaCheckin.result.reward === null && lunaCheckin.result.balance === null, "露娜：不把 Token 数量写进美元字段");
+    ok(/奖励 1,462,939 Token/.test(lunaCheckin.message) && /免费余额 64,466,009 Token/.test(lunaCheckin.message), "露娜：文案带 Token 单位", lunaCheckin.message);
+    ok(lunaCheckin.result.alreadyCheckedIn === false, "露娜：首次领取不算已签到");
+    ok(calls.map((call) => call.u.pathname).join(",") === "/api/v1/check-in,/api/v1/redeem/checkin,/api/v1/user/checkin,/api/checkin,/api/v1/user/daily-checkin",
+      "露娜按预期顺序请求回退路径", calls.map((call) => call.u.pathname).join(","));
+
+    calls = mockFetch({
+      ...daily404,
+      "POST /api/v1/user/daily-checkin": () => json(200, {
+        code: 0, message: "success",
+        data: { enabled: true, min_tokens: 1, max_tokens: 3000000, day: "2027-01-02", reward: 1462939, balance: 64466009, claimed_now: false },
+      }),
+    });
+    const lunaAgain = await sub2apiAdapter.checkin(ch());
+    ok(lunaAgain.ok === true && lunaAgain.result.alreadyCheckedIn === true, "露娜：claimed_now=false 且 reward>0 按今日已签到处理", lunaAgain.message);
+    ok(/今日已签到（奖励 1,462,939 Token）/.test(lunaAgain.message), "露娜：已签到文案不写成本次发放", lunaAgain.message);
+
+    calls = mockFetch({
+      ...daily404,
+      "POST /api/v1/user/daily-checkin": () => new Response("Not Found", { status: 404 }),
+    });
+    const noRoute = await runAction("sub2api", "checkin", ch());
+    ok(noRoute.ok === false && noRoute.httpStatus === 404, "五条路径都 404 → 失败", noRoute.message);
+    ok(/站点没有签到接口/.test(noRoute.message), "全 404 时说明站点没有签到接口", noRoute.message);
+    ok(noRoute.diagnostic?.code === "ENDPOINT_NOT_FOUND", "保留 ENDPOINT_NOT_FOUND 诊断", JSON.stringify(noRoute.diagnostic));
+
+    calls = mockFetch({
+      "GET /api/v1/check-in/status": () => new Response("Not Found", { status: 404 }),
+      "GET /api/checkin/status": () => new Response("Not Found", { status: 404 }),
+      "GET /api/v1/user/daily-checkin": () => json(200, {
+        code: 0, message: "success",
+        data: { enabled: true, min_tokens: 1, max_tokens: 3000000, day: "2027-01-02", reward: 1462939, balance: 64466009, claimed_now: false },
+      }),
+    });
+    const lunaStatus = await sub2apiAdapter.status(ch());
+    ok(lunaStatus.ok === true && lunaStatus.status.checkedInToday === true, "露娜状态回退 GET /api/v1/user/daily-checkin", JSON.stringify(lunaStatus.status));
+    ok(lunaStatus.status.todayRewardTokens === 1462939 && lunaStatus.status.balanceTokens === 64466009 && lunaStatus.status.unit === "Token",
+      "露娜状态按 Token 记账", JSON.stringify(lunaStatus.status));
+    ok(lunaStatus.status.todayReward === null && lunaStatus.status.balance === null, "露娜状态不污染美元字段");
+
     calls = mockFetch({
       "POST /api/v1/check-in": () => json(500, { code: 500, message: "server error" }),
     });
