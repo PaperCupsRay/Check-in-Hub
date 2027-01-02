@@ -1394,16 +1394,30 @@ async def sub2api_login_checkin(channel, proxy=None) -> dict:
             return await lizi_browser_checkin(page, name, auth, proxy)
     email = auth.get("email") or auth.get("username") or ""
     password = auth.get("password") or ""
-    if not (email and password):
-        return {"name": name, "ok": False, "message": "缺少邮箱/密码，无法走登录流程"}
+    if not (auth.get("accessToken") or auth.get("token") or auth.get("refreshToken") or (email and password)):
+        return {"name": name, "ok": False, "message": "缺少访问令牌、刷新令牌或邮箱/密码，无法签到"}
 
     if proxy:
         log(f"  🌍 {name}: 走代理 {mask_proxy(proxy)}")
     stack = contextlib.AsyncExitStack()
     try:
         page = await stack.enter_async_context(browser_page(proxy))
-        log(f"  🌐 {name}: 打开登录页 {base}/login（引擎 {ENGINE}）")
+        # 先尝试已保存的访问令牌 / 刷新令牌；不要一开始就打开带 Turnstile 的 /login。
         wait_until, nav_ms = nav_opts(proxy)
+        await page.goto(base + "/", wait_until=wait_until, timeout=nav_ms)
+        await page.wait_for_timeout(PROXY_SETTLE_MS if proxy else 2500)
+        token_result = await sub2api_token_checkin(page, name, base, auth, channel)
+        if token_result is not None:
+            if token_result.get("ok"):
+                lot_note = await auto_lottery_note(page, name, (token_result.get("newTokens") or {}).get("accessToken") or auth.get("accessToken") or auth.get("token") or "", channel)
+                if lot_note:
+                    token_result["message"] = f"{token_result['message']} · {lot_note}"[:300]
+                log(f"  ✅ {name}: {token_result['message']}")
+            return token_result
+        if not (email and password):
+            return {"name": name, "ok": False, "retryable": False,
+                    "message": "访问令牌已失效，且未填写邮箱/密码，无法自动登录；请更新令牌或填写账密"}
+        log(f"  🌐 {name}: 令牌不可用，打开登录页 {base}/login（引擎 {ENGINE}）")
         await page.goto(base + "/login", wait_until=wait_until, timeout=nav_ms)
         await page.wait_for_timeout(PROXY_SETTLE_MS if proxy else 5000)
 
@@ -3329,6 +3343,106 @@ async def recaptcha_site_ui_checkin(page, name, base, token, tz="Asia/Shanghai")
     }
 
 
+SUB2API_CHECKIN_PATHS = ("/api/v1/check-in", "/api/v1/redeem/checkin", "/api/v1/user/checkin")
+
+
+def sub2api_auth_failed(body, status):
+    if status == 401:
+        return True
+    if not isinstance(body, dict):
+        return False
+    code = str(body.get("code") or "")
+    message = str(body.get("message") or body.get("error") or "")
+    return bool(re.search(r"TOKEN_EXPIRED|INVALID_TOKEN|UNAUTHORIZED", code, re.I) or
+                re.search(r"unauthoriz|token.{0,8}(?:expired|invalid|过期|失效)|未登录|请先登录", message, re.I))
+
+
+def sub2api_checkin_ok(body, status):
+    if status != 200 or not isinstance(body, dict):
+        return False
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    message = str(body.get("message") or "")
+    return (body.get("code") == 0 or body.get("success") is True or
+            data.get("already_checked_in") is True or data.get("checked_in_today") is True or
+            bool(re.search(r"已签到|already", message, re.I)))
+
+
+async def _sub2api_page_fetch(page, path, method, token, body=None):
+    return await page.evaluate(
+        """async ([path, method, token, body]) => {
+            const headers = { 'Content-Type': 'application/json' };
+            if (token) headers.Authorization = 'Bearer ' + token;
+            const r = await fetch(path, {
+                method, credentials: 'include', headers,
+                body: body == null ? undefined : JSON.stringify(body),
+            });
+            let b = null; try { b = await r.json(); } catch (e) {}
+            return { status: r.status, body: b };
+        }""",
+        [path, method, token, body],
+    )
+
+
+def sub2api_result_from_body(name, body, status, access, refresh, channel, refreshed=False):
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    message = str(body.get("message") or "")
+    already = bool(re.search(r"已签到|already", message, re.I) or data.get("already_checked_in") is True)
+    reward = data.get("reward_amount", data.get("reward", data.get("amount", data.get("today_reward"))))
+    balance = data.get("balance_after", data.get("new_balance", data.get("balance")))
+    text = "今日已签到" if already else "签到成功"
+    if reward is not None:
+        text += f"，奖励 ${reward}"
+    if balance is not None:
+        text += f"，余额 ${balance}"
+    out = {"name": name, "ok": True, "message": text, "result": {
+        "success": True, "alreadyCheckedIn": already, "reward": reward, "balance": balance,
+    }}
+    if access and (refreshed or not channel.get("auth", {}).get("accessToken")):
+        out["newTokens"] = {"accessToken": access, "refreshToken": refresh or ""}
+    return out
+
+
+async def sub2api_token_checkin(page, name, base, auth, channel):
+    """优先用已保存 token / refreshToken 走签到，只有都失效才回退登录页。"""
+    access = re.sub(r"^Bearer\s+", "", str(auth.get("accessToken") or auth.get("token") or "").strip(), flags=re.I)
+    refresh = str(auth.get("refreshToken") or "").strip()
+    async def attempt(token):
+        last = None
+        for path in SUB2API_CHECKIN_PATHS:
+            res = await _sub2api_page_fetch(page, path, "POST", token, {"timezone": "Asia/Shanghai"})
+            status, body = res.get("status"), res.get("body")
+            if status == 404:
+                last = res
+                continue
+            if sub2api_checkin_ok(body, status):
+                return "ok", res
+            if sub2api_auth_failed(body, status):
+                return "auth", res
+            return "error", res
+        return "not_found", last or {"status": 404, "body": {}}
+    if access:
+        state, res = await attempt(access)
+        if state == "ok":
+            return sub2api_result_from_body(name, res.get("body"), res.get("status"), access, refresh, channel)
+        if state == "error":
+            body = res.get("body") if isinstance(res.get("body"), dict) else {}
+            return {"name": name, "ok": False, "message": f"签到失败 HTTP {res.get('status')}: {str(body.get('message') or body)[:120]}"}
+    if refresh:
+        rr = await _sub2api_page_fetch(page, "/api/v1/auth/refresh", "POST", "", {"refresh_token": refresh})
+        body = rr.get("body") if isinstance(rr.get("body"), dict) else {}
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        new_access = data.get("access_token") or data.get("accessToken")
+        if rr.get("status") == 200 and new_access and body.get("code") in (0, None):
+            access = new_access
+            refresh = data.get("refresh_token") or data.get("refreshToken") or refresh
+            state, res = await attempt(access)
+            if state == "ok":
+                out = sub2api_result_from_body(name, res.get("body"), res.get("status"), access, refresh, channel, refreshed=True)
+                out["newTokens"] = {"accessToken": access, "refreshToken": refresh}
+                return out
+    return None
+
+
 def checkin_verification_refusal(body, status):
     """Only an explicit check-in refusal counts, never a login flag or an outage."""
     if status not in (200, 400, 403, 422) or not isinstance(body, dict) or body.get("success") is True:
@@ -3341,7 +3455,6 @@ def checkin_verification_refusal(body, status):
         if vendor and re.search(r"为空|不能为空|缺少|需要|请完成|未通过|失败|无效|过期|required|missing|invalid|failed|empty|expired", value, re.I):
             return vendor.group().lower()
     return ""
-
 
 async def checkin_one(channel, proxy=None) -> dict:
     """单渠道：开浏览器 → 先直签 → 按接口要求取验证码再重试。
@@ -3411,8 +3524,8 @@ async def checkin_one(channel, proxy=None) -> dict:
             )
 
         await seed_localstorage_auth(page, token, user_id)
-        # First try the endpoint itself, before reading captcha flags or mounting widgets.
-        # Login-only turnstile_check (e.g. Future) must not force a check-in challenge.
+        # 先按站点原有顺序尝试：查今日状态 → 不带 token 直签。
+        # 只有签到接口自己明确拒绝时才进入验证码流程；全局 turnstile_check / 登录页提示不算。
         done = await confirm_checked_in(page, token, name, tz, user_id)
         if done:
             await attach_quota(page, done, token, user_id)
@@ -3427,23 +3540,15 @@ async def checkin_one(channel, proxy=None) -> dict:
                    "message": checkin_message(True, pb, pre.get("status"))}
             await attach_quota(page, res, token, user_id)
             return res
-        log(f"  {name}: 直签未成功（HTTP {code}）")
         refusal = checkin_verification_refusal(pb, code)
-        # Future has no check-in-specific declaration. Never substitute a login widget or another site's key.
-        future = urllib.parse.urlsplit(base).hostname == "api.futureppo.top"
-        if future or (not refusal and re.search(r"turnstile|hcaptcha|recaptcha|人机验证|人机校验", pmsg, re.I)):
+        log(f"  🧪 {name}: 直签被拒（HTTP {code}：{pmsg or str(pb)[:100]}；验证={refusal or '无'}）")
+        if refusal:
             done = await confirm_checked_in(page, token, name, tz, user_id)
             if done:
                 await attach_quota(page, done, token, user_id)
                 return done
-            if refusal:
-                label = "Turnstile" if refusal == "turnstile" else "人机"
-                return {"name": name, "ok": False, "retryable": False,
-                        "message": f"签到接口明确要求 {label} 验证，请打开站点手动完成签到"}
-            reason = pmsg if not re.search(r"turnstile|captcha|人机验证|人机校验", pmsg, re.I) else "未确认签到需要验证，请检查站点返回状态"
-            return {"name": name, "ok": False, "retryable": code in (403, 429) or (isinstance(code, int) and code >= 500),
-                    "message": f"签到未成功 HTTP {code}：{reason or '未返回有效结果'}"}
-        if (re.search(r"recaptcha|g-recaptcha", pmsg, re.I) or
+        login_only = re.search(r"登录|注册|login|sign[ -]?in", pmsg, re.I)
+        if ((not login_only and re.search(r"recaptcha|g-recaptcha", pmsg, re.I)) or
                 (human_verification_missing(pb) == "empty" and
                  (channel.get("options") or {}).get("recaptchaSiteKey"))):
             return await recaptcha_site_ui_checkin(page, name, base, token, tz)
@@ -3453,7 +3558,7 @@ async def checkin_one(channel, proxy=None) -> dict:
             if res.get("ok"):
                 await attach_quota(page, res, token, user_id)
             return res
-        if (not re.search(r"turnstile|hcaptcha", pmsg, re.I) and
+        if (not login_only and not re.search(r"turnstile|hcaptcha", pmsg, re.I) and
                 (channel.get("options") or {}).get("captchaCheckin") is not False and
                 (re.search(r"验证码", pmsg) or CAPTCHA_NEEDS_SESSION_RE.search(pmsg)
                  or CAPTCHA_WRONG_RE.search(pmsg) or CAPTCHA_EXPIRED_RE.search(pmsg))):
@@ -3461,24 +3566,22 @@ async def checkin_one(channel, proxy=None) -> dict:
             if res.get("ok"):
                 await attach_quota(page, res, token, user_id)
             return res
-        if not re.search(r"turnstile|hcaptcha|人机验证|人机校验", pmsg, re.I):
+        if not refusal:
             # 与 Turnstile 无关的失败：认证/限流/网络失败不通过挂组件解决。
             done = await confirm_checked_in(page, token, name, tz, user_id)
             if done:
                 await attach_quota(page, done, token, user_id)
                 return done
-            code = pre.get("status")
             return {"name": name, "ok": False,
                     "retryable": code in (403, 429) or (isinstance(code, int) and code >= 500),
                     "message": f"空 token 直签 HTTP {code}：{checkin_message(False, pb, code)}"[:300]}
-        # A captcha refusal, not /api/status, is the gate to all captcha paths below.
         # 图片验证码闸门（jianzhile.vip 这类 NewAPI 定制站）必须排在 Turnstile 前面：
         # 它们的 /api/status 里 turnstile_check 是 false，下面那套自挂组件 + 空 token
         # 探针在它们身上只会白等 45s，最后把「请打开网站后再签到」当成不可重试的失败。
         # 判据取 /api/user/checkin 状态里的 captcha_enabled —— 只读、不消耗验证码。
         # 渠道可用 options.captchaCheckin 显式覆盖（true 强制走、false 强制跳过）。
         captcha_hint = (channel.get("options") or {}).get("captchaCheckin")
-        if captcha_hint is not True:
+        if captcha_hint is not True and refusal:
             cst = await captcha_status_enabled(page, token)
             want_captcha = bool(cst and cst.get("captcha"))
             if captcha_hint is False:
@@ -3489,8 +3592,6 @@ async def checkin_one(channel, proxy=None) -> dict:
                 if res.get("ok"):
                     await attach_quota(page, res, token, user_id)
                 return res
-
-
         # 直签明确要求验证码后，才按签到专用开关选择需要的厂商。
         # 这条路比驱动站点 UI 确定：页面可能崩溃，而接口本身是好的，只差 token。
         # 2026-10-15 星见雅实测 checkin_turnstile_check 与 checkin_hcaptcha_check 同时为真，

@@ -129,6 +129,92 @@ class BrowserRetry(unittest.IsolatedAsyncioTestCase):
                 browser.assert_not_called()
             self.assertFalse(result['retryable'])
             self.assertIn('专用签到接口', result['message'])
+    async def test_sub2api_browser_uses_saved_token_before_login_page(self):
+        page = unittest.mock.MagicMock()
+        page.goto = AsyncMock()
+        page.wait_for_timeout = AsyncMock()
+        page.evaluate = AsyncMock(return_value={'status': 200, 'body': {'code': 0, 'message': 'success',
+            'data': {'amount': 2.5, 'balance_after': 18.75}}})
+        browser = unittest.mock.MagicMock()
+        browser.__aenter__ = AsyncMock(return_value=page)
+        browser.__aexit__ = AsyncMock(return_value=None)
+        channel = {'name': '星驰2', 'type': 'sub2api', 'baseUrl': 'https://xingchiapi.com',
+                   'auth': {'email': 'fixture@example.invalid', 'password': 'fixture-password',
+                            'accessToken': 'fresh-access-token', 'refreshToken': 'fixture-refresh'}, 'options': {}}
+        with patch.object(mod, 'browser_page', return_value=browser), patch.object(mod, 'log'):
+            result = await mod.sub2api_login_checkin(channel)
+        self.assertTrue(result['ok'])
+        self.assertIn('2.5', result['message'])
+        paths = [call.args[0] for call in page.goto.await_args_list]
+        self.assertEqual(paths, ['https://xingchiapi.com/'])
+        self.assertFalse(any('/login' in path for path in paths))
+        self.assertGreaterEqual(page.evaluate.await_count, 1)
+
+    async def test_sub2api_browser_refreshes_expired_token_without_login_turnstile(self):
+        page = unittest.mock.MagicMock()
+        page.goto = AsyncMock()
+        page.wait_for_timeout = AsyncMock()
+        responses = [
+            {'status': 401, 'body': {'code': 'TOKEN_EXPIRED', 'message': 'token expired'}},
+            {'status': 200, 'body': {'code': 0, 'data': {'access_token': 'rotated-token', 'refresh_token': 'rotated-refresh'}}},
+            {'status': 200, 'body': {'code': 0, 'message': 'success', 'data': {'amount': 3, 'balance_after': 20}}},
+        ]
+        page.evaluate = AsyncMock(side_effect=responses)
+        browser = unittest.mock.MagicMock()
+        browser.__aenter__ = AsyncMock(return_value=page)
+        browser.__aexit__ = AsyncMock(return_value=None)
+        channel = {'name': '星驰2', 'type': 'sub2api', 'baseUrl': 'https://xingchiapi.com',
+                   'auth': {'email': 'fixture@example.invalid', 'password': 'fixture-password',
+                            'accessToken': 'expired-access-token', 'refreshToken': 'fixture-refresh'}, 'options': {}}
+        with patch.object(mod, 'browser_page', return_value=browser), patch.object(mod, 'log'):
+            result = await mod.sub2api_login_checkin(channel)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['newTokens']['accessToken'], 'rotated-token')
+        self.assertEqual(result['newTokens']['refreshToken'], 'rotated-refresh')
+        paths = [call.args[0] for call in page.goto.await_args_list]
+        self.assertEqual(paths, ['https://xingchiapi.com/'])
+        self.assertFalse(any('/login' in path for path in paths))
+
+    async def test_sub2api_browser_falls_back_to_login_only_after_tokens_fail(self):
+        page = unittest.mock.MagicMock()
+        page.goto = AsyncMock()
+        page.wait_for_timeout = AsyncMock()
+        page.evaluate = AsyncMock(side_effect=[
+            {'status': 401, 'body': {'code': 'TOKEN_EXPIRED'}},
+            {'status': 401, 'body': {'code': 'TOKEN_EXPIRED'}},
+            {'ok': False},
+        ])
+        browser = unittest.mock.MagicMock()
+        browser.__aenter__ = AsyncMock(return_value=page)
+        browser.__aexit__ = AsyncMock(return_value=None)
+        channel = {'name': '星驰2', 'type': 'sub2api', 'baseUrl': 'https://xingchiapi.com',
+                   'auth': {'email': 'fixture@example.invalid', 'password': 'fixture-password',
+                            'accessToken': 'expired-access-token', 'refreshToken': 'expired-refresh'}, 'options': {}}
+        with patch.object(mod, 'browser_page', return_value=browser), patch.object(mod, 'log'):
+            result = await mod.sub2api_login_checkin(channel)
+        self.assertFalse(result['ok'])
+        paths = [call.args[0] for call in page.goto.await_args_list]
+        self.assertEqual(paths, ['https://xingchiapi.com/', 'https://xingchiapi.com/login'])
+
+    async def test_sub2api_browser_without_password_reports_expired_token(self):
+        channel = {'name': '星驰2', 'type': 'sub2api', 'baseUrl': 'https://xingchiapi.com',
+                   'auth': {'accessToken': 'fixture', 'refreshToken': 'fixture'}, 'options': {}}
+        page = unittest.mock.MagicMock()
+        page.goto = AsyncMock()
+        page.wait_for_timeout = AsyncMock()
+        page.evaluate = AsyncMock(side_effect=[
+            {'status': 401, 'body': {'code': 'TOKEN_EXPIRED'}},
+            {'status': 401, 'body': {'code': 'TOKEN_EXPIRED'}},
+        ])
+        browser = unittest.mock.MagicMock()
+        browser.__aenter__ = AsyncMock(return_value=page)
+        browser.__aexit__ = AsyncMock(return_value=None)
+        with patch.object(mod, 'browser_page', return_value=browser), patch.object(mod, 'log'):
+            result = await mod.sub2api_login_checkin(channel)
+        self.assertFalse(result['ok'])
+        self.assertFalse(result['retryable'])
+        self.assertIn('令牌', result['message'])
+
 
     def test_config_matches_js(self):
         for value in [None,'',' ',True,False,[],{},'bad',float('nan'),float('inf'),-1,1.5]:

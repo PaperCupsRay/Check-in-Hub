@@ -29,6 +29,8 @@ class Page:
         self.evaluations.append(expression)
         if 'rendered: !!window._tsRendered' in expression:
             return {'rendered': True}
+        if 'turnstile_site_key' in expression:
+            return {'key': 'fixture-sitekey', 'src': 'api'}
         return {}
 
 
@@ -98,33 +100,62 @@ class DirectFirst(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(mod.auth_headers_js('', uid)), {})
 
     async def test_future_uses_checkin_evidence_not_global_verification(self):
-        cases = [
-            (200, {'success': True, 'data': {'turnstile_check': True}}, True, False),
-            (409, {'success': False, 'data': {'already_checked_in': True}}, True, False),
-            (200, {'success': False, 'message': '登录需要 Turnstile'}, False, False),
-            (200, {'success': False, 'message': 'turnstile_check: true'}, False, False),
-            (200, {'success': False, 'message': '余额不足', 'data': {'checkin_date': '2026-01-01'}}, False, False),
-            (401, {'message': 'Unauthorized'}, False, False),
-            (429, {'message': 'Turnstile required'}, False, False),
-            (503, {'message': 'Turnstile service failed'}, False, False),
-            (200, {'success': False, 'message': 'Turnstile token 为空'}, False, True),
-            (403, {'message': 'Rejected', 'code': 'TURNSTILE_REQUIRED'}, False, True),
-        ]
-        for status, body, ok, manual in cases:
+        # 非验证类失败：不得挂验证码组件，也不得触发 Turnstile 流程。
+        for status, body in [
+            (200, {'success': False, 'message': '登录需要 Turnstile'}),
+            (200, {'success': False, 'message': 'turnstile_check: true'}),
+            (200, {'success': False, 'message': '余额不足', 'data': {'checkin_date': '2026-01-01'}}),
+            (401, {'message': 'Unauthorized'}),
+            (429, {'message': 'Turnstile required'}),
+            (503, {'message': 'Turnstile service failed'}),
+        ]:
             with self.subTest(status=status, body=body):
                 result, page, mocks = await self.run_case([{'status': status, 'body': body}], future=True)
-                self.assertEqual(result['ok'], ok)
-                self.assertEqual('手动完成签到' in result.get('message', ''), manual)
-                if manual:
-                    self.assertFalse(mod.browser_retryable(result))
+                self.assertFalse(result['ok'])
+                self.assertNotIn('手动完成签到', result.get('message', ''))
                 self.assertEqual(mocks['inpage_checkin'].await_count, 1)
                 self.assertIsNone(mocks['inpage_checkin'].await_args.args[2])
                 for method in ['read_site_status', 'selfmounted_captcha_checkin', 'captcha_checkin', 'wait_any_token']:
                     mocks[method].assert_not_awaited()
                 self.assertEqual(page.evaluations, [])
-        result, _, mocks = await self.run_case([{'status': 200, 'body': {'message': 'Turnstile token 为空'}}], future=True, confirmed_after=True)
+
+        # 明确的人机验证拒绝：先复查今日状态，再走“获取 token 后重试”的挑战流程，
+        # 不能像 v1.1.36 那样直接判死（那会让 Future 每天都失败）。
+        for status, body in [
+            (200, {'success': False, 'message': 'Turnstile token 为空'}),
+            (403, {'message': 'Rejected', 'code': 'TURNSTILE_REQUIRED'}),
+        ]:
+            with self.subTest(status=status, body=body):
+                result, page, mocks = await self.run_case([
+                    {'status': status, 'body': body},
+                    {'status': 200, 'body': {'success': True}},
+                ], future=True)
+                self.assertTrue(result['ok'])
+                self.assertEqual([c.args[2] for c in mocks['inpage_checkin'].await_args_list], [None, 'fresh-token'])
+                mocks['wait_any_token'].assert_awaited_once()
+                self.assertEqual(mocks['inpage_checkin'].await_count, 2)
+                mocks['read_site_status'].assert_awaited_once()
+                self.assertTrue(page.evaluations)
+
+        # 已签到：复查状态即可确认成功，不再发第二次 POST。
+        result, _, mocks = await self.run_case([{'status': 200, 'body': {'message': 'Turnstile token 为空'}}],
+                                              future=True, confirmed_after=True)
         self.assertTrue(result['ok'])
         self.assertEqual(mocks['inpage_checkin'].await_count, 1)
+
+        # 直接成功/已签到仍跳过一切验证流程。
+        for status, body in [
+            (200, {'success': True, 'data': {'turnstile_check': True}}),
+            (409, {'success': False, 'data': {'already_checked_in': True}}),
+        ]:
+            with self.subTest(status=status, body=body):
+                result, page, mocks = await self.run_case([{'status': status, 'body': body}], future=True)
+                self.assertTrue(result['ok'])
+                self.assertEqual(mocks['inpage_checkin'].await_count, 1)
+                self.assertIsNone(mocks['inpage_checkin'].await_args.args[2])
+                mocks['wait_any_token'].assert_not_awaited()
+                mocks['read_site_status'].assert_not_awaited()
+                self.assertEqual(page.evaluations, [])
 
     async def test_direct_success_skips_even_declared_captcha(self):
         for flags in [{'turnstile_check': True}, {'checkin_turnstile_check': True, 'checkin_hcaptcha_check': True}]:
